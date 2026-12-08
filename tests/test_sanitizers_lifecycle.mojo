@@ -49,6 +49,7 @@ from perno.sched.runtime import (
 )
 from perno.service import Service
 from perno.sys.thread import Thread
+from perno_tls.backend.openssl3 import OpenSsl3Backend
 from perno_tls import (
     CertKeyPair,
     MaybeTlsStream,
@@ -308,6 +309,7 @@ def test_lifecycle_slab_unread_body_and_client_pool_churn() raises:
         var l_plain = TcpListener.bind(io, SockAddr.loopback(0))
         var addr_plain = l_plain.local_addr()
 
+        var backend = OpenSsl3Backend()
         var chain = server_chain_pem()
         var alpn = List[String]()
         alpn.append(String("h2"))
@@ -315,15 +317,18 @@ def test_lifecycle_slab_unread_body_and_client_pool_churn() raises:
         var acc = TlsAcceptor(
             TlsServerConfig(
                 CertKeyPair.from_pem_bytes(
-                    chain.as_bytes(), SERVER_KEY_PEM.as_bytes()
+                    chain.as_bytes(),
+                    SERVER_KEY_PEM.as_bytes(),
+                    Optional(backend.copy()),
                 ),
                 tls_config=TlsConfig(
                     preset=TlsProtocolPreset.TLS_1_3_ONLY,
                     alpn_protocols=alpn.copy(),
                 ),
-            )
+            ),
+            backend=Optional(backend.copy()),
         )
-        var roots = RootCertStore.empty()
+        var roots = RootCertStore.empty(Optional(backend.copy()))
         _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
         var conn = TlsConnector(
             TlsClientConfig(
@@ -332,7 +337,8 @@ def test_lifecycle_slab_unread_body_and_client_pool_churn() raises:
                     preset=TlsProtocolPreset.TLS_1_3_ONLY,
                     alpn_protocols=alpn^,
                 ),
-            )
+            ),
+            backend=Optional(backend.copy()),
         )
         var srv_tls = HttpServer(ServerConfig(tls_acceptor=Optional(acc^)))
         var l_tls = TcpListener.bind(io, SockAddr.loopback(0))
@@ -476,21 +482,27 @@ def test_lifecycle_slab_unread_body_and_client_pool_churn() raises:
             retained.clear()
             _ = ss.request_stop(io.worker())
             _ = grp^.wait_all(io)
+            conn.clear_cache()
+            _ = conn^
             _ = tok^
             _ = srv^
             _ = srv_tls^
             _ = svc^
             _ = dc^
+            _ = backend^
             raise e^
 
         retained.clear()
         _ = ss.request_stop(io.worker())
         _ = grp^.wait_all(io)
+        conn.clear_cache()
+        _ = conn^
         _ = tok^
         _ = srv^
         _ = srv_tls^
         _ = svc^
         _ = dc^
+        _ = backend^
 
         assert_equal(
             ext_ctr.constructed.load[ordering=Ordering.acquire](),
@@ -534,6 +546,7 @@ struct _TsanClientArg[P: Proactor](not Movable):
     var ready_ptr: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
     var addr_ptr: MutPointer[SockAddr, MutUntrackedOrigin]
     var connector: Optional[TlsConnector]
+    var use_tls: Bool
     var use_h2_prior: Bool
     var iters: Int
     var ok_count: Atomic[Int]
@@ -543,12 +556,14 @@ struct _TsanClientArg[P: Proactor](not Movable):
         ready_ptr: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
         addr_ptr: MutPointer[SockAddr, MutUntrackedOrigin],
         var connector: Optional[TlsConnector],
+        use_tls: Bool,
         use_h2_prior: Bool,
         iters: Int,
     ):
         self.ready_ptr = ready_ptr
         self.addr_ptr = addr_ptr
         self.connector = connector^
+        self.use_tls = use_tls
         self.use_h2_prior = use_h2_prior
         self.iters = iters
         self.ok_count = Atomic[Int](0)
@@ -563,7 +578,7 @@ def _tsan_client_worker[
     while arg[].ready_ptr[].load[ordering=Ordering.acquire]() == 0:
         sleep(0.001)
     var addr = arg[].addr_ptr[].copy()
-    var use_tls = Bool(arg[].connector)
+    var use_tls = arg[].use_tls
     var use_h2_prior = arg[].use_h2_prior
     var iters = arg[].iters
     var ok_ptr = Pointer(to=arg[].ok_count).unsafe_origin_cast[
@@ -587,12 +602,13 @@ def _tsan_client_worker[
             imm conn_ptr,
         }:
             var builder = ClientBuilder()
-            if use_tls:
+            if conn_ptr[]:
                 builder = builder^.tls_connector(conn_ptr[].unsafe_take())
-            elif use_h2_prior:
-                builder = builder^.http2_prior_knowledge()
-            else:
-                builder = builder^.http1_only()
+            if not use_tls:
+                if use_h2_prior:
+                    builder = builder^.http2_prior_knowledge()
+                else:
+                    builder = builder^.http1_only()
 
             var cli = builder.build_local(io)
             with cli^.closing(io) as c:
@@ -618,12 +634,14 @@ def _tsan_client_worker[
 
 def test_multishard_serve_all_shards_shared_make_service_and_h2_client() raises:
     comptime P = KqueueProactor if CompilationTarget.is_macos() else EpollProactor
-    _run_multishard_tsan_pass[P](use_tls=False, num_shards=2)
+    var backend = OpenSsl3Backend()
+    _run_multishard_tsan_pass[P](backend, use_tls=False, num_shards=2)
     # Single-shard TLS 1.3 H2 pass keeps `enable_tickets=True` even under TSan
     # to cover TLS 1.3 NewSessionTicket + SessionCache + split H2 reader/writer fibers.
-    _run_multishard_tsan_pass[P](use_tls=True, num_shards=1)
+    _run_multishard_tsan_pass[P](backend, use_tls=True, num_shards=1)
     # Multi-shard TLS 1.3 H2 pass exercises concurrent accept/serve across 2 shards.
-    _run_multishard_tsan_pass[P](use_tls=True, num_shards=2)
+    _run_multishard_tsan_pass[P](backend, use_tls=True, num_shards=2)
+    _ = backend^
 
 
 struct _CoordArg[P: Proactor](not Movable):
@@ -664,10 +682,10 @@ def _coord_worker[
     try:
         if arg[].use_tls:
             var c1 = _TsanClientArg[P](
-                rptr, aptr, arg[].connector.copy(), False, 8
+                rptr, aptr, arg[].connector.copy(), True, False, 8
             )
             var c2 = _TsanClientArg[P](
-                rptr, aptr, arg[].connector.copy(), False, 8
+                rptr, aptr, arg[].connector.copy(), True, False, 8
             )
             var t1 = Thread.spawn(
                 _tsan_client_worker[P],
@@ -683,13 +701,21 @@ def _coord_worker[
             )
             _ = t1.join()
             _ = t2.join()
+            if case .some(ref cc1) = c1.connector:
+                cc1.clear_cache()
+            if case .some(ref cc2) = c2.connector:
+                cc2.clear_cache()
             _ = arg[].ok_total.fetch_add[ordering=Ordering.relaxed](
                 c1.ok_count.load[ordering=Ordering.acquire]()
                 + c2.ok_count.load[ordering=Ordering.acquire]()
             )
         else:
-            var c1 = _TsanClientArg[P](rptr, aptr, None, False, 10)
-            var c2 = _TsanClientArg[P](rptr, aptr, None, True, 10)
+            var c1 = _TsanClientArg[P](
+                rptr, aptr, arg[].connector.copy(), False, False, 10
+            )
+            var c2 = _TsanClientArg[P](
+                rptr, aptr, arg[].connector.copy(), False, True, 10
+            )
             var t1 = Thread.spawn(
                 _tsan_client_worker[P],
                 Pointer(to=c1)
@@ -704,6 +730,10 @@ def _coord_worker[
             )
             _ = t1.join()
             _ = t2.join()
+            if case .some(ref cc1) = c1.connector:
+                cc1.clear_cache()
+            if case .some(ref cc2) = c2.connector:
+                cc2.clear_cache()
             _ = arg[].ok_total.fetch_add[ordering=Ordering.relaxed](
                 c1.ok_count.load[ordering=Ordering.acquire]()
                 + c2.ok_count.load[ordering=Ordering.acquire]()
@@ -717,9 +747,9 @@ def _coord_worker[
 
 def _run_multishard_tsan_pass[
     P: Proactor
-](use_tls: Bool, num_shards: Int = 2) raises:
+](backend: OpenSsl3Backend, use_tls: Bool, num_shards: Int = 2) raises:
     var scfg = ServerConfig()
-    var cli_conn: Optional[TlsConnector] = None
+    var cli_conn: Optional[TlsConnector]
     if use_tls:
         comptime IS_TSAN = (
             get_defined_int["__SANITIZE_THREAD", 0]() != 0
@@ -736,17 +766,20 @@ def _run_multishard_tsan_pass[
         var acc = TlsAcceptor(
             TlsServerConfig(
                 CertKeyPair.from_pem_bytes(
-                    chain.as_bytes(), SERVER_KEY_PEM.as_bytes()
+                    chain.as_bytes(),
+                    SERVER_KEY_PEM.as_bytes(),
+                    Optional(backend.copy()),
                 ),
                 enable_tickets=use_tickets,
                 tls_config=TlsConfig(
                     preset=TlsProtocolPreset.TLS_1_3_ONLY,
                     alpn_protocols=alpn.copy(),
                 ),
-            )
+            ),
+            backend=Optional(backend.copy()),
         )
         scfg.tls_acceptor = Optional(acc^)
-        var roots = RootCertStore.empty()
+        var roots = RootCertStore.empty(Optional(backend.copy()))
         _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
         cli_conn = Optional(
             TlsConnector(
@@ -756,7 +789,15 @@ def _run_multishard_tsan_pass[
                         preset=TlsProtocolPreset.TLS_1_3_ONLY,
                         alpn_protocols=alpn^,
                     ),
-                )
+                ),
+                backend=Optional(backend.copy()),
+            )
+        )
+    else:
+        cli_conn = Optional(
+            TlsConnector(
+                TlsClientConfig(),
+                backend=Optional(backend.copy()),
             )
         )
 
@@ -799,9 +840,13 @@ def _run_multishard_tsan_pass[
             ),
         )
         assert_equal(th.join(), Int32(0))
+        if case .some(ref cc) = coord.connector:
+            cc.clear_cache()
         var expected = 16 if use_tls else 20
         assert_equal(coord.ok_total.load[ordering=Ordering.acquire](), expected)
         assert_equal(req_cnt.load[ordering=Ordering.acquire](), expected)
+        _ = coord^
+        _ = srv^
 
 
 def main() raises:

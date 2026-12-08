@@ -127,21 +127,10 @@ jobs:
       - name: Ensure clang, curl & h2spec are installed
         run: |
           if [ "$(uname -s)" = "Linux" ]; then
-            if ! command -v clang >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
-              sudo apt-get update
-              sudo apt-get install -y --no-install-recommends clang curl ca-certificates
-            fi
-            if ! command -v h2spec >/dev/null 2>&1; then
-              arch="$(uname -m)"
-              case "$arch" in
-                x86_64|amd64) h2_arch="amd64" ;;
-                aarch64|arm64) h2_arch="arm64" ;;
-                *) echo "Unsupported arch: $arch"; exit 1 ;;
-              esac
-              h2_url="https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_${h2_arch}.tar.gz"
-              curl -fsSL "$h2_url" | sudo tar -xz -C /usr/local/bin h2spec
-              sudo chmod +x /usr/local/bin/h2spec
-            fi
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang curl ca-certificates golang-go
+            sudo env GOBIN=/usr/local/bin GOPATH=/tmp/gopath go install github.com/summerwind/h2spec/cmd/h2spec@v2.6.0
+            sudo rm -rf /tmp/gopath
           else
             if ! command -v h2spec >/dev/null 2>&1; then
               brew install h2spec
@@ -217,11 +206,16 @@ jobs:
 
       - name: Install minimal container prerequisites & h2spec
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends curl ca-certificates git clang
+          SUDO=""
+          if command -v sudo >/dev/null 2>&1; then
+            SUDO="sudo"
+          fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends curl ca-certificates git clang golang-go
+          $SUDO env GOBIN=/usr/local/bin GOPATH=/tmp/gopath go install github.com/summerwind/h2spec/cmd/h2spec@v2.6.0
+          $SUDO rm -rf /tmp/gopath
+          curl --version
           curl --version | grep -qiE 'HTTP2|nghttp2'
-          curl -fsSL "https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz" | tar -xz -C /usr/local/bin h2spec
-          chmod +x /usr/local/bin/h2spec
           h2spec --version
 
       - name: Install CI diagnostic wrapper

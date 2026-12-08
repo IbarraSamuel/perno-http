@@ -205,26 +205,36 @@ def _h2_read_half_with[
 
 @fieldwise_init
 struct _H2OutboundItem(Defaultable, Deinitable, Movable):
-    var seg0: Bytes
+    var seg0: BytesMut
     var seg1: Bytes
 
     def __init__(out self):
-        self.seg0 = Bytes()
+        self.seg0 = BytesMut()
         self.seg1 = Bytes()
 
 
 struct _H2OutboundQueue(Deinitable, not Movable):
     """Shard-local dual-ring queue prioritizing control frames ahead of `DATA`/`HEADERS`.
+
+    Owns recycled `BytesMut` pools (`free_ctrl_bufs` and `free_frame_bufs`) so
+    producers never mutate or clear a `BytesMut` while `_h2_writer_fiber` still
+    holds a frozen `Bytes` reference in `wbuf.chain` (`refcount == 2`).
     """
 
-    var ctrl_queue: List[Bytes]
+    var ctrl_ring: List[BytesMut]
+    var ctrl_cap: Int
     var ctrl_head: Int
+    var ctrl_tail: Int
+    var ctrl_len: Int
 
     var data_ring: List[_H2OutboundItem]
     var data_cap: Int
     var data_head: Int
     var data_tail: Int
     var data_len: Int
+
+    var free_ctrl_bufs: List[BytesMut]
+    var free_frame_bufs: List[BytesMut]
 
     var writer_notify: LocalNotify
     var space_notify: LocalNotify
@@ -234,8 +244,15 @@ struct _H2OutboundQueue(Deinitable, not Movable):
 
     def __init__(out self, data_capacity: Int = 64):
         var cap = data_capacity if data_capacity > 0 else 64
-        self.ctrl_queue = List[Bytes](capacity=16)
+        var ccap = 64
+        self.ctrl_ring = List[BytesMut](capacity=ccap)
+        for _ in range(ccap):
+            self.ctrl_ring.append(BytesMut())
+        self.ctrl_cap = ccap
         self.ctrl_head = 0
+        self.ctrl_tail = 0
+        self.ctrl_len = 0
+
         self.data_ring = List[_H2OutboundItem](capacity=cap)
         for _ in range(cap):
             self.data_ring.append(_H2OutboundItem())
@@ -243,6 +260,14 @@ struct _H2OutboundQueue(Deinitable, not Movable):
         self.data_head = 0
         self.data_tail = 0
         self.data_len = 0
+
+        self.free_ctrl_bufs = List[BytesMut](capacity=64)
+        for _ in range(16):
+            self.free_ctrl_bufs.append(BytesMut(capacity=512))
+        self.free_frame_bufs = List[BytesMut](capacity=64)
+        for _ in range(16):
+            self.free_frame_bufs.append(BytesMut(capacity=4096))
+
         self.writer_notify = LocalNotify()
         self.space_notify = LocalNotify()
         self.window_notify = LocalNotify()
@@ -251,45 +276,95 @@ struct _H2OutboundQueue(Deinitable, not Movable):
 
     @inline(.always)
     def has_pending_ctrl(self) -> Bool:
-        return self.ctrl_head < len(self.ctrl_queue)
+        return self.ctrl_len > 0
 
     @inline(.always)
     def has_pending_data(self) -> Bool:
         return self.data_len > 0
 
-    def enqueue_ctrl(mut self, var frame_bytes: Bytes):
-        if len(frame_bytes) == 0 or self.write_failed:
+    def borrow_ctrl_buf(mut self) -> BytesMut:
+        if len(self.free_ctrl_bufs) > 0:
+            var b = self.free_ctrl_bufs.pop()
+            b.clear()
+            return b^
+        return BytesMut(capacity=512)
+
+    def return_ctrl_buf(mut self, var buf: BytesMut):
+        buf.clear()
+        if buf.capacity() == 0:
             return
-        if self.ctrl_head >= len(self.ctrl_queue):
-            self.ctrl_queue.clear()
-            self.ctrl_head = 0
-        self.ctrl_queue.append(frame_bytes^)
+        if buf.capacity() < 512:
+            buf.reserve(512)
+        if len(self.free_ctrl_bufs) < 64:
+            self.free_ctrl_bufs.append(buf^)
+
+    def borrow_frame_buf(mut self) -> BytesMut:
+        if len(self.free_frame_bufs) > 0:
+            var b = self.free_frame_bufs.pop()
+            b.clear()
+            return b^
+        return BytesMut(capacity=4096)
+
+    def return_frame_buf(mut self, var buf: BytesMut):
+        buf.clear()
+        if buf.capacity() == 0:
+            return
+        if buf.capacity() < 4096:
+            buf.reserve(4096)
+        if len(self.free_frame_bufs) < 64:
+            self.free_frame_bufs.append(buf^)
+
+    def _grow_ctrl_ring(mut self):
+        var new_cap = self.ctrl_cap * 2
+        var new_ring = List[BytesMut](capacity=new_cap)
+        for i in range(self.ctrl_len):
+            var idx = (self.ctrl_head + i) % self.ctrl_cap
+            var b = BytesMut()
+            swap(b, self.ctrl_ring[idx])
+            new_ring.append(b^)
+        for _ in range(self.ctrl_len, new_cap):
+            new_ring.append(BytesMut())
+        self.ctrl_ring = new_ring^
+        self.ctrl_head = 0
+        self.ctrl_tail = self.ctrl_len
+        self.ctrl_cap = new_cap
+
+    def enqueue_ctrl_buf(mut self, var frame_buf: BytesMut):
+        if len(frame_buf) == 0 or self.write_failed:
+            self.return_ctrl_buf(frame_buf^)
+            return
+        if self.ctrl_len >= self.ctrl_cap:
+            self._grow_ctrl_ring()
+        swap(self.ctrl_ring[self.ctrl_tail], frame_buf)
+        self.ctrl_tail += 1
+        if self.ctrl_tail == self.ctrl_cap:
+            self.ctrl_tail = 0
+        self.ctrl_len += 1
         self.writer_notify.notify_one()
 
-    def try_pop_ctrl(mut self) -> Optional[Bytes]:
-        if self.ctrl_head >= len(self.ctrl_queue):
-            self.ctrl_queue.clear()
-            self.ctrl_head = 0
+    def try_pop_ctrl_buf(mut self) -> Optional[BytesMut]:
+        if self.ctrl_len == 0:
             return None
-        var out = self.ctrl_queue[self.ctrl_head].copy()
-        self.ctrl_queue[self.ctrl_head] = Bytes()
+        var out = BytesMut()
+        swap(out, self.ctrl_ring[self.ctrl_head])
         self.ctrl_head += 1
-        if self.ctrl_head >= len(self.ctrl_queue):
-            self.ctrl_queue.clear()
+        if self.ctrl_head == self.ctrl_cap:
             self.ctrl_head = 0
+        self.ctrl_len -= 1
         return Optional(out^)
 
-    def enqueue_data[
+    def enqueue_data_buf[
         I: Io
     ](
         mut self,
         mut io: I,
-        var seg0: Bytes,
+        var seg0: BytesMut,
         var seg1: Bytes,
         stop_token: StopToken,
     ) -> Bool:
         while self.data_len >= self.data_cap:
             if self.closed or self.write_failed:
+                self.return_frame_buf(seg0^)
                 return False
             try:
                 if stop_token.stop_possible():
@@ -300,8 +375,10 @@ struct _H2OutboundQueue(Deinitable, not Movable):
                 else:
                     _ = io.async_op(self.space_notify.notified())
             except:
+                self.return_frame_buf(seg0^)
                 return False
         if self.closed or self.write_failed:
+            self.return_frame_buf(seg0^)
             return False
         self.data_ring[self.data_tail] = _H2OutboundItem(seg0^, seg1^)
         self.data_tail += 1
@@ -342,7 +419,6 @@ struct _H2StreamSlot(Deinitable, not Movable):
     var stream_id: UInt32
     var conn_ptr: MutOpaquePointer[MutUntrackedOrigin]
     var hpack_scratch: BytesMut
-    var frame_scratch: BytesMut
     var req_headers: HeaderMap
     var pending_overflow: List[BodyEvent]
     var pool_next: Optional[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
@@ -363,7 +439,6 @@ struct _H2StreamSlot(Deinitable, not Movable):
         self.stream_id = 0
         self.conn_ptr = conn_ptr
         self.hpack_scratch = BytesMut(capacity=4096)
-        self.frame_scratch = BytesMut(capacity=4096)
         self.req_headers = HeaderMap()
         self.pending_overflow = List[BodyEvent]()
         self.pool_next = None
@@ -435,7 +510,7 @@ struct _H2ConnCore(Deinitable, not Movable):
         self.queue = _H2OutboundQueue(
             data_capacity=config.h2.outbound_data_queue_capacity
         )
-        self.ctrl_scratch = BytesMut(capacity=4096)
+        self.ctrl_scratch = BytesMut(capacity=512)
         self.conn_info = conn_info.copy()
         self.date_cache = date_cache
         self.config = config.copy()
@@ -458,7 +533,9 @@ struct _H2ConnCore(Deinitable, not Movable):
     @inline(.always)
     def flush_ctrl(mut self):
         if len(self.ctrl_scratch) > 0:
-            self.queue.enqueue_ctrl(self.ctrl_scratch.split().freeze())
+            var to_send = self.queue.borrow_ctrl_buf()
+            swap(to_send, self.ctrl_scratch)
+            self.queue.enqueue_ctrl_buf(to_send^)
 
     def acquire_slot(
         mut self, stream_id: UInt32
@@ -491,7 +568,6 @@ struct _H2ConnCore(Deinitable, not Movable):
         sp[].reader_open = False
         sp[].abort_req_after_resp = False
         sp[].hpack_scratch.clear()
-        sp[].frame_scratch.clear()
         sp[].req_headers.clear()
         return sp
 
@@ -583,7 +659,6 @@ def _h2_slot_free(slot_opaque: MutOpaquePointer[MutUntrackedOrigin]):
     sp[].pending_overflow.clear()
     sp[].req_headers.clear()
     sp[].hpack_scratch.clear()
-    sp[].frame_scratch.clear()
     sp[].reader_open = False
     sp[].abort_req_after_resp = False
     sp[].stream_id = 0
@@ -626,11 +701,10 @@ def _send_h2_data_slice[
                 or st == H2StreamState.HALF_CLOSED_LOCAL
             ):
                 return False
-            slot[].frame_scratch.clear()
-            encode_data_frame_header(slot[].frame_scratch, stream_id, 0, True)
-            var hdr = slot[].frame_scratch.split().freeze()
+            var fbuf = core[].queue.borrow_frame_buf()
+            encode_data_frame_header(fbuf, stream_id, 0, True)
             core[].codec.mark_local_end_stream(stream_id)
-            return core[].queue.enqueue_data(io, hdr^, Bytes(), stop_token)
+            return core[].queue.enqueue_data_buf(io, fbuf^, Bytes(), stop_token)
         return True
 
     var offset = 0
@@ -675,17 +749,14 @@ def _send_h2_data_slice[
 
         var is_last = (offset + chunk_len) == total
         var flag_end = end_stream and is_last
-        slot[].frame_scratch.clear()
-        encode_data_frame_header(
-            slot[].frame_scratch, stream_id, chunk_len, flag_end
-        )
-        var hdr = slot[].frame_scratch.split().freeze()
+        var fbuf = core[].queue.borrow_frame_buf()
+        encode_data_frame_header(fbuf, stream_id, chunk_len, flag_end)
         var seg = data.copy() if (
             offset == 0 and chunk_len == total
         ) else data.slice(offset, offset + chunk_len)
         if flag_end:
             core[].codec.mark_local_end_stream(stream_id)
-        if not core[].queue.enqueue_data(io, hdr^, seg^, stop_token):
+        if not core[].queue.enqueue_data_buf(io, fbuf^, seg^, stop_token):
             return False
         offset += chunk_len
     return True
@@ -743,21 +814,20 @@ def _send_h2_response[
             auto_content_length=not is_stream_resp,
         )
 
-    slot[].frame_scratch.clear()
+    var fbuf = core[].queue.borrow_frame_buf()
     encode_headers_and_continuations(
-        slot[].frame_scratch,
+        fbuf,
         stream_id,
         slot[].hpack_scratch.as_span(),
         end_stream=send_end_on_headers,
         max_frame_size=core[].codec.peer_max_frame_size,
     )
     slot[].hpack_scratch.clear()
-    var hdr_frames = slot[].frame_scratch.split().freeze()
 
     if send_end_on_headers:
         core[].codec.mark_local_end_stream(stream_id)
 
-    if not core[].queue.enqueue_data(io, hdr_frames^, Bytes(), stop_token):
+    if not core[].queue.enqueue_data_buf(io, fbuf^, Bytes(), stop_token):
         _ = resp^
         return
 
@@ -801,19 +871,18 @@ def _send_h2_response[
                     core[].codec.hpack_encoder.encode_headers_map(
                         trailers, slot[].hpack_scratch
                     )
-                    slot[].frame_scratch.clear()
+                    var tr_fbuf = core[].queue.borrow_frame_buf()
                     encode_headers_and_continuations(
-                        slot[].frame_scratch,
+                        tr_fbuf,
                         stream_id,
                         slot[].hpack_scratch.as_span(),
                         end_stream=True,
                         max_frame_size=core[].codec.peer_max_frame_size,
                     )
                     slot[].hpack_scratch.clear()
-                    var tr_frames = slot[].frame_scratch.split().freeze()
                     core[].codec.mark_local_end_stream(stream_id)
-                    _ = core[].queue.enqueue_data(
-                        io, tr_frames^, Bytes(), stop_token
+                    _ = core[].queue.enqueue_data_buf(
+                        io, tr_fbuf^, Bytes(), stop_token
                     )
                 return
 
@@ -965,12 +1034,9 @@ def _h2_stream_fiber[
         and not core[].codec.is_connection_closed()
         and (st == H2StreamState.OPEN or st == H2StreamState.HALF_CLOSED_LOCAL)
     ):
-        slot[].frame_scratch.clear()
-        core[].codec.mark_local_rst_stream(
-            sid, H2ErrorCode.NO_ERROR, slot[].frame_scratch
-        )
-        var rst_frame = slot[].frame_scratch.split().freeze()
-        _ = core[].queue.enqueue_data(io, rst_frame^, Bytes(), StopToken())
+        var rst_fbuf = core[].queue.borrow_frame_buf()
+        core[].codec.mark_local_rst_stream(sid, H2ErrorCode.NO_ERROR, rst_fbuf)
+        _ = core[].queue.enqueue_data_buf(io, rst_fbuf^, Bytes(), StopToken())
 
     H2BodySlot.release(
         Pointer(to=slot[].body_slot).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -1003,16 +1069,22 @@ struct _H2WriterArg(Deinitable, Movable):
 def _h2_writer_fiber[I: Io](mut io: I, var arg: _H2WriterArg) raises:
     var core = arg.core
     var w_half = arg^.into_write_half()
-    var wbuf = ConnWriteBuf(scratch_size=4096, chain_capacity=64)
+    var wbuf = ConnWriteBuf(scratch_size=4096, chain_capacity=128)
+    var in_batch_ctrl = List[BytesMut](capacity=64)
+    var in_batch_frame = List[BytesMut](capacity=64)
     var force_abort = False
 
     while True:
         # 1. Control frames ALWAYS take strict priority ahead of DATA/HEADERS
-        while True:
-            var ctrl_opt = core[].queue.try_pop_ctrl()
+        while len(in_batch_ctrl) < 64:
+            var ctrl_opt = core[].queue.try_pop_ctrl_buf()
             if not ctrl_opt:
                 break
-            wbuf.push_bytes(ctrl_opt.unsafe_take())
+            var bm = ctrl_opt.unsafe_take()
+            var seg = bm.split().freeze()
+            if len(seg) > 0:
+                wbuf.push_bytes(seg^)
+            in_batch_ctrl.append(bm^)
 
         # 2. Only pop DATA/HEADERS when no control frames were queued, or flush
         #    control frames immediately first
@@ -1025,17 +1097,23 @@ def _h2_writer_fiber[I: Io](mut io: I, var arg: _H2WriterArg) raises:
                 if not item_opt:
                     break
                 var item = item_opt.unsafe_take()
-                var s0 = Bytes()
-                swap(s0, item.seg0)
-                var s1 = Bytes()
-                swap(s1, item.seg1)
+                var fbuf = BytesMut()
+                swap(fbuf, item.seg0)
+                var s0 = fbuf.split().freeze()
                 if len(s0) > 0:
                     wbuf.push_bytes(s0^)
+                in_batch_frame.append(fbuf^)
+                var s1 = Bytes()
+                swap(s1, item.seg1)
                 if len(s1) > 0:
                     wbuf.push_bytes(s1^)
                 batch_items += 1
 
         if wbuf.total_len() == 0:
+            while len(in_batch_ctrl) > 0:
+                core[].queue.return_ctrl_buf(in_batch_ctrl.pop())
+            while len(in_batch_frame) > 0:
+                core[].queue.return_frame_buf(in_batch_frame.pop())
             if core[].queue.closed:
                 break
             try:
@@ -1048,11 +1126,19 @@ def _h2_writer_fiber[I: Io](mut io: I, var arg: _H2WriterArg) raises:
             _ = w_half.write_chain(io, wbuf.chain)
         except:
             wbuf.reset_after_write()
+            while len(in_batch_ctrl) > 0:
+                core[].queue.return_ctrl_buf(in_batch_ctrl.pop())
+            while len(in_batch_frame) > 0:
+                core[].queue.return_frame_buf(in_batch_frame.pop())
             core[].queue.write_failed = True
             core[].queue.mark_closed()
             force_abort = True
             break
         wbuf.reset_after_write()
+        while len(in_batch_ctrl) > 0:
+            core[].queue.return_ctrl_buf(in_batch_ctrl.pop())
+        while len(in_batch_frame) > 0:
+            core[].queue.return_frame_buf(in_batch_frame.pop())
 
     if force_abort or w_half.is_poisoned():
         w_half^.abort(io)
