@@ -19,7 +19,7 @@ build:
 
 requirements:
   host:
-    - mojo-compiler ==1.3.0.dev2026120718
+    - mojo-compiler ==1.3.0.dev2026120805
     - perno
     - perno-tls
   run:

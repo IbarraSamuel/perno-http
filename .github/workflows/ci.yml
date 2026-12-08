@@ -550,7 +550,7 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno" dist-conda
           git clone https://github.com/IbarraSamuel/perno.git "$RUNNER_TEMP/_perno"
-          git -C "$RUNNER_TEMP/_perno" checkout 29bcc7cbb6429df5a88731b82ffdefc156686547
+          git -C "$RUNNER_TEMP/_perno" checkout ac7cc50178a51e2e0470addec370e7dcdba6c921
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno/conda.recipe/recipe.yaml" \
@@ -562,7 +562,7 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno_tls"
           git clone https://github.com/IbarraSamuel/perno-tls.git "$RUNNER_TEMP/_perno_tls"
-          git -C "$RUNNER_TEMP/_perno_tls" checkout 5deeb5867bd5d6e9327953bafa0087db831b99c2
+          git -C "$RUNNER_TEMP/_perno_tls" checkout c1c1f154381430b67554dbcd243e71c448c65790
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-tls" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno_tls/conda.recipe/recipe.yaml" \
@@ -604,7 +604,7 @@ jobs:
           import json, sys
           data = json.load(open(sys.argv[1]))
           deps = data.get("depends", [])
-          assert any(d.startswith("mojo-compiler ==1.3.0.dev2026120718") for d in deps), f"missing exact mojo-compiler ==1.3.0.dev2026120718 in {deps}"
+          assert any(d.startswith("mojo-compiler ==1.3.0.dev2026120805") for d in deps), f"missing exact mojo-compiler ==1.3.0.dev2026120805 in {deps}"
           assert any(d.startswith("openssl >=3.0,<4") for d in deps), f"missing openssl >=3.0,<4 in {deps}"
           assert any(d == "ca-certificates" or d.startswith("ca-certificates ") for d in deps), f"missing ca-certificates in {deps}"
           assert any(d == "perno" or d.startswith("perno ") for d in deps), f"missing perno in {deps}"
@@ -669,7 +669,7 @@ jobs:
           preview = ["pixi-build"]
 
           [dependencies]
-          mojo = "==1.3.0.dev2026120718"
+          mojo = "==1.3.0.dev2026120805"
           perno-http = { git = "$REPO_URL", rev = "$REV_SHA" }
           EOF
 

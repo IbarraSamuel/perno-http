@@ -1,6 +1,6 @@
 # Compatibility, Stability Tiers & Packaging Policy
 
-`perno-http` targets Unix platforms natively on exact Mojo nightly **`==1.3.0.dev2026120718`**, pinned [`perno`](https://github.com/IbarraSamuel/perno) (`29bcc7cbb6429df5a88731b82ffdefc156686547`), and pinned [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`5deeb5867bd5d6e9327953bafa0087db831b99c2`).
+`perno-http` targets Unix platforms natively on exact Mojo nightly **`==1.3.0.dev2026120805`**, pinned [`perno`](https://github.com/IbarraSamuel/perno) (`ac7cc50178a51e2e0470addec370e7dcdba6c921`), and pinned [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`c1c1f154381430b67554dbcd243e71c448c65790`).
 
 > **Related Guides:** [Getting Started](getting-started.md) · [Testing & DST](testing-dst-and-sanitizers.md) · [Benchmarks](benchmarks.md)
 
@@ -14,10 +14,10 @@
 | **Linux** | `x86_64` (`linux-64`) | `IoUringProactor` *(fallback `EpollProactor`)* | `openssl >=3.0,<4` (`libssl.so.3`) | `ubuntu-24.04` native + Docker seccomp `epoll` + Sanitizers + Package + Consumer |
 | **Linux** | `aarch64` (`linux-aarch64`) | `IoUringProactor` *(fallback `EpollProactor`)* | `openssl >=3.0,<4` (`libssl.so.3`) | `ubuntu-24.04-arm` native + Package + Consumer |
 
-### Exact Mojo Pin Policy (`==1.3.0.dev2026120718`)
+### Exact Mojo Pin Policy (`==1.3.0.dev2026120805`)
 
 - Precompiled `.mojoc` archives preserve non-elaborated IR and require an **exact `mojo-compiler` version match** between build and consumption.
-- All manifests (`pixi.toml`, `conda.recipe/recipe.yaml`, CI consumer workflows) pin **`==1.3.0.dev2026120718`** with zero version ranges (`pin_compatible('mojo-compiler', exact=true)` in `conda.recipe/recipe.yaml` `requirements.run`).
+- All manifests (`pixi.toml`, `conda.recipe/recipe.yaml`, CI consumer workflows) pin **`==1.3.0.dev2026120805`** with zero version ranges (`pin_compatible('mojo-compiler', exact=true)` in `conda.recipe/recipe.yaml` `requirements.run`).
 
 ---
 
@@ -28,7 +28,7 @@
 | **Tier 1** | `perno_http` | Curated application prelude (`54` symbols, `<= 55` gated by `pixi run test-prelude`; zero `perno_http.spi` leaks). |
 | **Tier 2** | `perno_http.spi` | Sans-I/O SIMD codecs (`H1Parser`, `H1Encoder`, `HpackDecoder`, `HpackEncoder`, `H2Codec`, SIMD scanners). ABI-locked within minor `0.x` releases. |
 | **Tier 3** | `perno_http.experimental` | Evolving shard-local diagnostics (`HttpRuntimeStats`). |
-| **Internal** | `perno_http._compat` | Private compiler/stdlib shims (`TESTED_MOJO_MIN_VERSION = "1.3.0.dev2026120718"`). |
+| **Internal** | `perno_http._compat` | Private compiler/stdlib shims (`TESTED_MOJO_MIN_VERSION = "1.3.0.dev2026120805"`). |
 
 ---
 
@@ -44,12 +44,12 @@
 
 ```bash
 git clone https://github.com/IbarraSamuel/perno.git /tmp/_perno
-git -C /tmp/_perno checkout 29bcc7cbb6429df5a88731b82ffdefc156686547
+git -C /tmp/_perno checkout ac7cc50178a51e2e0470addec370e7dcdba6c921
 pixi exec rattler-build build --recipe /tmp/_perno/conda.recipe/recipe.yaml \
   -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
 
 git clone https://github.com/IbarraSamuel/perno-tls.git /tmp/_perno_tls
-git -C /tmp/_perno_tls checkout 5deeb5867bd5d6e9327953bafa0087db831b99c2
+git -C /tmp/_perno_tls checkout c1c1f154381430b67554dbcd243e71c448c65790
 pixi exec rattler-build build --recipe /tmp/_perno_tls/conda.recipe/recipe.yaml \
   -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
 
