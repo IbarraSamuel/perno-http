@@ -1,0 +1,1665 @@
+"""Sans-I/O RFC 9113 HTTP/2 connection & stream state machine (`perno_http.spi.h2_codec`).
+
+Implements:
+  - Client & server roles with `SETTINGS_ENABLE_PUSH=0` enforcement
+  - Deprecated `PRIORITY` frame validation/ignore
+  - Connection & per-stream send/recv flow control + auto `WINDOW_UPDATE`
+  - Pseudo-header, connection-header, trailer, `CONNECT` (RFC 9113 §8.5), and
+    `Content-Length` sum validation
+  - Two-phase graceful `GOAWAY` state tracking
+  - CVE-2024-27316 (`CONTINUATION` frame count & header-block byte caps)
+  - CVE-2023-44487 (`RST_STREAM`, `PING`, `SETTINGS`, zero-len `DATA` flood guards)
+"""
+
+from std.collections import Array, List, Span
+
+from perno.bytes import Bytes, BytesMut
+from perno_http.error import H2ErrorCode, HttpError, HttpErrorCode
+from perno_http.headers import HeaderId, HeaderMap
+from perno_http.method import Method
+from perno_http.spi.h2_frame import (
+    H2_DEFAULT_INITIAL_WINDOW_SIZE,
+    H2_DEFAULT_MAX_FRAME_SIZE,
+    H2_FRAME_HEADER_LEN,
+    H2_MAX_FRAME_SIZE_CEILING,
+    H2_MAX_WINDOW_SIZE,
+    H2Flags,
+    H2FrameHeader,
+    H2FrameType,
+    H2GoawayPayload,
+    H2Setting,
+    H2SettingId,
+    encode_goaway,
+    encode_ping,
+    encode_rst_stream,
+    encode_settings_ack,
+    encode_settings_frame,
+    encode_window_update,
+    parse_continuation_payload,
+    parse_data_payload,
+    parse_goaway_payload,
+    parse_headers_payload,
+    parse_ping_payload,
+    parse_rst_stream_payload,
+    parse_settings_frame,
+    parse_window_update_payload,
+    validate_priority_frame,
+)
+from perno_http.spi.hpack import (
+    HpackDecoder,
+    HpackDynamicTable,
+    HpackEncoder,
+    HpackPseudoHeaders,
+)
+from perno_http.spi.simd_scan import (
+    H2_CLIENT_PREFACE,
+    PrefaceMatch,
+    is_h2_preface_prefix,
+)
+from perno_http.status import StatusCode
+
+
+# ===-----------------------------------------------------------------------===#
+# Role, Config, Stream State & Events
+# ===-----------------------------------------------------------------------===#
+
+
+@fieldwise_init
+struct H2Role(Equatable, TrivialRegisterPassable, Writable):
+    var code: UInt8
+
+    comptime SERVER = Self(0)
+    comptime CLIENT = Self(1)
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write("SERVER" if self.code == 0 else "CLIENT")
+
+
+@fieldwise_init
+struct H2Config(Copyable, Defaultable, Movable, TrivialRegisterPassable):
+    """RFC 9113 HTTP/2 connection limits and DoS/CVE hardening configuration."""
+
+    var max_concurrent_streams: UInt32
+    var initial_window_size: UInt32
+    var connection_window_size: UInt32
+    var max_frame_size: UInt32
+    var max_header_list_size: UInt32
+    var header_table_size: UInt32
+    var max_continuation_frames: Int
+    var max_header_block_bytes: Int
+    var flood_window_ns: UInt64
+    var max_rst_streams_per_window: Int
+    var max_pings_per_window: Int
+    var max_settings_per_window: Int
+    var max_empty_data_frames_per_window: Int
+    var goaway_grace_ns: UInt64
+    var auto_window_update_on_recv: Bool
+
+    def __init__(out self):
+        self.max_concurrent_streams = 128
+        self.initial_window_size = UInt32(H2_DEFAULT_INITIAL_WINDOW_SIZE)
+        self.connection_window_size = UInt32(H2_DEFAULT_INITIAL_WINDOW_SIZE)
+        self.max_frame_size = UInt32(H2_DEFAULT_MAX_FRAME_SIZE)
+        self.max_header_list_size = 65536
+        self.header_table_size = 4096
+        self.max_continuation_frames = 8
+        self.max_header_block_bytes = 65536
+        self.flood_window_ns = 1_000_000_000
+        self.max_rst_streams_per_window = 200
+        self.max_pings_per_window = 100
+        self.max_settings_per_window = 100
+        self.max_empty_data_frames_per_window = 100
+        self.goaway_grace_ns = 1_000_000_000
+        self.auto_window_update_on_recv = True
+
+
+@fieldwise_init
+struct H2StreamState(Equatable, TrivialRegisterPassable, Writable):
+    var code: UInt8
+
+    comptime IDLE = Self(0)
+    comptime OPEN = Self(1)
+    comptime HALF_CLOSED_LOCAL = Self(2)
+    comptime HALF_CLOSED_REMOTE = Self(3)
+    comptime CLOSED = Self(4)
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self.code:
+            case 0:
+                writer.write("IDLE")
+            case 1:
+                writer.write("OPEN")
+            case 2:
+                writer.write("HALF_CLOSED_LOCAL")
+            case 3:
+                writer.write("HALF_CLOSED_REMOTE")
+            case _:
+                writer.write("CLOSED")
+
+
+@fieldwise_init
+struct _H2StreamEntry(Copyable, Defaultable, Movable, TrivialRegisterPassable):
+    var stream_id: UInt32
+    var state: H2StreamState
+    var send_window: Int64
+    var recv_window: Int64
+    var recv_consumed_unacked: UInt32
+    var has_expected_cl: Bool
+    var expected_cl: Int64
+    var received_data_bytes: Int64
+    var headers_received: Bool
+    var is_head: Bool
+    var is_connect: Bool
+
+    def __init__(out self):
+        self.stream_id = 0
+        self.state = H2StreamState.IDLE
+        self.send_window = Int64(H2_DEFAULT_INITIAL_WINDOW_SIZE)
+        self.recv_window = Int64(H2_DEFAULT_INITIAL_WINDOW_SIZE)
+        self.recv_consumed_unacked = 0
+        self.has_expected_cl = False
+        self.expected_cl = 0
+        self.received_data_bytes = 0
+        self.headers_received = False
+        self.is_head = False
+        self.is_connect = False
+
+
+@fieldwise_init
+struct H2StepEventKind(Equatable, TrivialRegisterPassable, Writable):
+    var code: UInt8
+
+    comptime NONE = Self(0)
+    comptime SETTINGS_RECEIVED = Self(1)
+    comptime SETTINGS_ACK = Self(2)
+    comptime HEADERS = Self(3)
+    comptime DATA = Self(4)
+    comptime RST_STREAM = Self(5)
+    comptime PING_ACK = Self(6)
+    comptime GOAWAY_RECEIVED = Self(7)
+    comptime STREAM_ERROR = Self(8)
+    comptime CONNECTION_ERROR = Self(9)
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self.code:
+            case 0:
+                writer.write("NONE")
+            case 1:
+                writer.write("SETTINGS_RECEIVED")
+            case 2:
+                writer.write("SETTINGS_ACK")
+            case 3:
+                writer.write("HEADERS")
+            case 4:
+                writer.write("DATA")
+            case 5:
+                writer.write("RST_STREAM")
+            case 6:
+                writer.write("PING_ACK")
+            case 7:
+                writer.write("GOAWAY_RECEIVED")
+            case 8:
+                writer.write("STREAM_ERROR")
+            case _:
+                writer.write("CONNECTION_ERROR")
+
+
+struct H2StepEvent(Defaultable, Deinitable, Movable):
+    """Single Sans-I/O event produced by `H2Codec.step(...)`."""
+
+    var kind: H2StepEventKind
+    var stream_id: UInt32
+    var end_stream: Bool
+    var is_trailers: Bool
+    var is_connect: Bool
+    var is_informational: Bool
+    var error_code: H2ErrorCode
+    var ping_opaque: UInt64
+    var goaway_last_stream_id: UInt32
+    var data: Bytes
+
+    def __init__(out self):
+        self.kind = H2StepEventKind.NONE
+        self.stream_id = 0
+        self.end_stream = False
+        self.is_trailers = False
+        self.is_connect = False
+        self.is_informational = False
+        self.error_code = H2ErrorCode.NO_ERROR
+        self.ping_opaque = 0
+        self.goaway_last_stream_id = 0
+        self.data = Bytes()
+
+    def clear(mut self):
+        self.kind = H2StepEventKind.NONE
+        self.stream_id = 0
+        self.end_stream = False
+        self.is_trailers = False
+        self.is_connect = False
+        self.is_informational = False
+        self.error_code = H2ErrorCode.NO_ERROR
+        self.ping_opaque = 0
+        self.goaway_last_stream_id = 0
+        self.data = Bytes()
+
+
+# ===-----------------------------------------------------------------------===#
+# Validation Helpers
+# ===-----------------------------------------------------------------------===#
+
+
+@inline(.always)
+def _is_digit(b: UInt8) -> Bool:
+    return b >= UInt8(ord("0")) and b <= UInt8(ord("9"))
+
+
+@inline(.always)
+def _is_tchar(b: UInt8) -> Bool:
+    if b >= UInt8(ord("a")) and b <= UInt8(ord("z")):
+        return True
+    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
+        return True
+    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
+        return True
+    return (
+        b == UInt8(ord("!"))
+        or b == UInt8(ord("#"))
+        or b == UInt8(ord("$"))
+        or b == UInt8(ord("%"))
+        or b == UInt8(ord("&"))
+        or b == UInt8(ord("'"))
+        or b == UInt8(ord("*"))
+        or b == UInt8(ord("+"))
+        or b == UInt8(ord("-"))
+        or b == UInt8(ord("."))
+        or b == UInt8(ord("^"))
+        or b == UInt8(ord("_"))
+        or b == UInt8(ord("`"))
+        or b == UInt8(ord("|"))
+        or b == UInt8(ord("~"))
+    )
+
+
+def _parse_h2_cl(headers: HeaderMap) raises HttpError -> Optional[Int64]:
+    var found = False
+    var val: Int64 = 0
+    for i in range(len(headers)):
+        ref e = headers[i]
+        if e.id == HeaderId.CONTENT_LENGTH:
+            var sp = e.value_span()
+            if len(sp) == 0:
+                raise HttpError.from_h2_error(
+                    H2ErrorCode.PROTOCOL_ERROR, "empty H2 Content-Length"
+                )
+            var cur: Int64 = 0
+            for k in range(len(sp)):
+                var b = sp[k]
+                if not _is_digit(b):
+                    raise HttpError.from_h2_error(
+                        H2ErrorCode.PROTOCOL_ERROR,
+                        "non-digit H2 Content-Length",
+                    )
+                var d = Int64(b - UInt8(ord("0")))
+                if cur > (Int64.max - d) // Int64(10):
+                    raise HttpError.from_h2_error(
+                        H2ErrorCode.PROTOCOL_ERROR, "H2 Content-Length overflow"
+                    )
+                cur = cur * Int64(10) + d
+            if found and cur != val:
+                raise HttpError.from_h2_error(
+                    H2ErrorCode.PROTOCOL_ERROR,
+                    "conflicting H2 Content-Length headers",
+                )
+            found = True
+            val = cur
+    if found:
+        return Optional(val)
+    return None
+
+
+def _is_forbidden_h2_trailer_id(id: HeaderId) -> Bool:
+    return (
+        id == HeaderId.TRANSFER_ENCODING
+        or id == HeaderId.CONTENT_LENGTH
+        or id == HeaderId.HOST
+        or id == HeaderId.TRAILER
+        or id == HeaderId.AUTHORIZATION
+        or id == HeaderId.TE
+    )
+
+
+# ===-----------------------------------------------------------------------===#
+# H2Codec (Sans-I/O HTTP/2 Connection State Machine)
+# ===-----------------------------------------------------------------------===#
+
+comptime _CONN_WAIT_PREFACE: UInt8 = 0
+comptime _CONN_WAIT_INITIAL_SETTINGS: UInt8 = 1
+comptime _CONN_OPEN: UInt8 = 2
+comptime _CONN_CLOSED: UInt8 = 3
+
+comptime _RECENT_RESET_CAP: Int = 64
+
+
+struct H2Codec(Deinitable, Movable):
+    """Sans-I/O HTTP/2 connection & stream state machine (`SERVER` or `CLIENT`).
+    """
+
+    var role: H2Role
+    var config: H2Config
+    var _conn_state: UInt8
+
+    var hpack_decoder: HpackDecoder
+    var hpack_encoder: HpackEncoder
+
+    # Peer & local settings
+    var peer_max_frame_size: Int
+    var peer_initial_window_size: Int64
+    var peer_max_concurrent_streams: UInt32
+    var peer_max_header_list_size: UInt32
+
+    # Connection-level flow control
+    var conn_send_window: Int64
+    var conn_recv_window: Int64
+    var conn_recv_consumed_unacked: UInt32
+
+    # Stream tracking
+    var _streams: List[_H2StreamEntry]
+    var last_peer_stream_id: UInt32
+    var next_local_stream_id: UInt32
+    var _recent_resets: Array[UInt32, _RECENT_RESET_CAP]
+    var _recent_reset_pos: Int
+
+    # Header block / CONTINUATION assembly (CVE-2024-27316)
+    var _in_header_block: Bool
+    var _header_stream_id: UInt32
+    var _header_end_stream: Bool
+    var _continuation_count: Int
+    var _header_block_buf: BytesMut
+
+    # Sliding-window flood counters (CVE-2023-44487)
+    var _flood_window_start_ns: UInt64
+    var _rst_count: Int
+    var _ping_count: Int
+    var _settings_count: Int
+    var _empty_data_count: Int
+
+    # Two-phase GOAWAY shutdown state
+    var shutdown_phase: UInt8
+    var shutdown_ping_opaque: UInt64
+    var shutdown_started_ns: UInt64
+    var sent_goaway_last_id: UInt32
+    var peer_goaway_received: Bool
+    var peer_goaway_last_id: UInt32
+
+    # Reusable temporary list for SETTINGS parsing
+    var _tmp_settings: List[H2Setting]
+
+    def __init__(
+        out self,
+        role: H2Role = H2Role.SERVER,
+        config: H2Config = H2Config(),
+    ):
+        self.role = role
+        self.config = config
+        self._conn_state = (
+            _CONN_WAIT_PREFACE if role
+            == H2Role.SERVER else _CONN_WAIT_INITIAL_SETTINGS
+        )
+        self.hpack_decoder = HpackDecoder(
+            max_table_size=Int(config.header_table_size),
+            max_header_list_size=Int(config.max_header_list_size),
+        )
+        self.hpack_encoder = HpackEncoder(
+            max_table_size=Int(config.header_table_size),
+            use_huffman=True,
+            use_dynamic_table=True,
+        )
+        self.peer_max_frame_size = H2_DEFAULT_MAX_FRAME_SIZE
+        self.peer_initial_window_size = Int64(H2_DEFAULT_INITIAL_WINDOW_SIZE)
+        self.peer_max_concurrent_streams = 100
+        self.peer_max_header_list_size = UInt32(0x7FFF_FFFF)
+
+        self.conn_send_window = Int64(H2_DEFAULT_INITIAL_WINDOW_SIZE)
+        self.conn_recv_window = Int64(config.connection_window_size)
+        self.conn_recv_consumed_unacked = 0
+
+        self._streams = List[_H2StreamEntry](capacity=32)
+        self.last_peer_stream_id = 0
+        self.next_local_stream_id = 1 if role == H2Role.CLIENT else 2
+        self._recent_resets = Array[UInt32, _RECENT_RESET_CAP](fill=UInt32(0))
+        self._recent_reset_pos = 0
+
+        self._in_header_block = False
+        self._header_stream_id = 0
+        self._header_end_stream = False
+        self._continuation_count = 0
+        self._header_block_buf = BytesMut(capacity=4096)
+
+        self._flood_window_start_ns = 0
+        self._rst_count = 0
+        self._ping_count = 0
+        self._settings_count = 0
+        self._empty_data_count = 0
+
+        self.shutdown_phase = 0
+        self.shutdown_ping_opaque = UInt64(0x5045_524E_4F5F_474F)
+        self.shutdown_started_ns = 0
+        self.sent_goaway_last_id = 0x7FFF_FFFF
+        self.peer_goaway_received = False
+        self.peer_goaway_last_id = 0x7FFF_FFFF
+
+        self._tmp_settings = List[H2Setting](capacity=8)
+
+    @inline(.always)
+    def active_stream_count(self) -> Int:
+        return len(self._streams)
+
+    @inline(.always)
+    def is_connection_closed(self) -> Bool:
+        return self._conn_state == _CONN_CLOSED
+
+    @inline(.always)
+    def is_preface_verified(self) -> Bool:
+        return self._conn_state != _CONN_WAIT_PREFACE
+
+    def _is_idle_stream(self, stream_id: UInt32) -> Bool:
+        if stream_id == 0:
+            return False
+        if (stream_id & UInt32(1)) == UInt32(1):
+            if self.role == H2Role.SERVER:
+                return stream_id > self.last_peer_stream_id
+            return stream_id >= self.next_local_stream_id
+        if self.role == H2Role.SERVER:
+            return stream_id >= self.next_local_stream_id
+        return stream_id > self.last_peer_stream_id
+
+    def _find_stream_idx(self, stream_id: UInt32) -> Int:
+        for i in range(len(self._streams)):
+            if self._streams[i].stream_id == stream_id:
+                return i
+        return -1
+
+    def get_stream_state(self, stream_id: UInt32) -> H2StreamState:
+        var idx = self._find_stream_idx(stream_id)
+        if idx < 0:
+            return (
+                H2StreamState.CLOSED if stream_id
+                <= self.last_peer_stream_id else H2StreamState.IDLE
+            )
+        return self._streams[idx].state
+
+    def get_stream_send_window(self, stream_id: UInt32) -> Optional[Int64]:
+        var idx = self._find_stream_idx(stream_id)
+        if idx < 0:
+            return None
+        return Optional(self._streams[idx].send_window)
+
+    def _record_local_reset(mut self, stream_id: UInt32):
+        self._recent_resets[self._recent_reset_pos] = stream_id
+        self._recent_reset_pos = (
+            self._recent_reset_pos + 1
+        ) % _RECENT_RESET_CAP
+
+    def _was_recently_reset(self, stream_id: UInt32) -> Bool:
+        for i in range(_RECENT_RESET_CAP):
+            if self._recent_resets[i] == stream_id and stream_id != 0:
+                return True
+        return False
+
+    def _remove_stream_at(mut self, idx: Int):
+        var last = len(self._streams) - 1
+        if idx != last:
+            self._streams[idx] = self._streams[last]
+        _ = self._streams.pop()
+
+    def encode_local_initial_settings(
+        self, mut dst: BytesMut, include_client_preface: Bool = False
+    ):
+        """Encodes local `SETTINGS` (with `ENABLE_PUSH=0`) and optional client preface.
+        """
+        if include_client_preface or self.role == H2Role.CLIENT:
+            dst.extend(H2_CLIENT_PREFACE)
+        var settings: Array[H2Setting, 6] = [
+            H2Setting(
+                H2SettingId.HEADER_TABLE_SIZE, self.config.header_table_size
+            ),
+            H2Setting(H2SettingId.ENABLE_PUSH, UInt32(0)),
+            H2Setting(
+                H2SettingId.MAX_CONCURRENT_STREAMS,
+                self.config.max_concurrent_streams,
+            ),
+            H2Setting(
+                H2SettingId.INITIAL_WINDOW_SIZE,
+                self.config.initial_window_size,
+            ),
+            H2Setting(H2SettingId.MAX_FRAME_SIZE, self.config.max_frame_size),
+            H2Setting(
+                H2SettingId.MAX_HEADER_LIST_SIZE,
+                self.config.max_header_list_size,
+            ),
+        ]
+        encode_settings_frame(dst, Span(settings))
+        if self.config.connection_window_size > UInt32(
+            H2_DEFAULT_INITIAL_WINDOW_SIZE
+        ):
+            var inc = self.config.connection_window_size - UInt32(
+                H2_DEFAULT_INITIAL_WINDOW_SIZE
+            )
+            encode_window_update(dst, UInt32(0), inc)
+
+    # ===-------------------------------------------------------------------===#
+    # Local Send State Transitions (Used by Server/Client Drivers)
+    # ===-------------------------------------------------------------------===#
+
+    def open_client_stream(
+        mut self,
+        end_stream: Bool,
+        is_head: Bool = False,
+        is_connect: Bool = False,
+    ) raises HttpError -> UInt32:
+        if self.role != H2Role.CLIENT:
+            raise HttpError.simple(
+                HttpErrorCode.PROTOCOL_ERROR,
+                "open_client_stream called on SERVER codec",
+            )
+        if self.peer_goaway_received:
+            raise HttpError.simple(
+                HttpErrorCode.REFUSED_STREAM,
+                "cannot open new H2 stream after peer GOAWAY",
+            )
+        var sid = self.next_local_stream_id
+        self.next_local_stream_id += 2
+        var entry = _H2StreamEntry()
+        entry.stream_id = sid
+        entry.state = (
+            H2StreamState.HALF_CLOSED_LOCAL if end_stream else H2StreamState.OPEN
+        )
+        entry.send_window = self.peer_initial_window_size
+        entry.recv_window = Int64(self.config.initial_window_size)
+        entry.is_head = is_head
+        entry.is_connect = is_connect
+        self._streams.append(entry)
+        return sid
+
+    def mark_local_end_stream(mut self, stream_id: UInt32):
+        var idx = self._find_stream_idx(stream_id)
+        if idx < 0:
+            return
+        if self._streams[idx].state == H2StreamState.OPEN:
+            self._streams[idx].state = H2StreamState.HALF_CLOSED_LOCAL
+        elif self._streams[idx].state == H2StreamState.HALF_CLOSED_REMOTE:
+            self._remove_stream_at(idx)
+
+    def mark_local_rst_stream(
+        mut self,
+        stream_id: UInt32,
+        error_code: H2ErrorCode,
+        mut out_ctrl: BytesMut,
+    ):
+        encode_rst_stream(out_ctrl, stream_id, error_code)
+        self._record_local_reset(stream_id)
+        var idx = self._find_stream_idx(stream_id)
+        if idx >= 0:
+            self._remove_stream_at(idx)
+
+    def consume_send_window(
+        mut self, stream_id: UInt32, bytes_len: Int
+    ) -> Bool:
+        """Attempts to reserve `bytes_len` from connection & stream send windows.
+        """
+        var idx = self._find_stream_idx(stream_id)
+        if idx < 0:
+            return False
+        var need = Int64(bytes_len)
+        if (
+            self.conn_send_window < need
+            or self._streams[idx].send_window < need
+        ):
+            return False
+        self.conn_send_window -= need
+        self._streams[idx].send_window -= need
+        return True
+
+    def release_recv_window(
+        mut self,
+        stream_id: UInt32,
+        consumed: Int,
+        mut out_ctrl: BytesMut,
+    ):
+        """Manually returns `consumed` bytes to connection & stream recv windows.
+        """
+        if consumed <= 0:
+            return
+        var inc = UInt32(consumed)
+        self.conn_recv_consumed_unacked += inc
+        var conn_thresh = self.config.connection_window_size // UInt32(2)
+        if conn_thresh == 0:
+            conn_thresh = 1
+        if self.conn_recv_consumed_unacked >= conn_thresh:
+            encode_window_update(
+                out_ctrl, UInt32(0), self.conn_recv_consumed_unacked
+            )
+            self.conn_recv_window += Int64(self.conn_recv_consumed_unacked)
+            self.conn_recv_consumed_unacked = 0
+
+        var idx = self._find_stream_idx(stream_id)
+        if idx >= 0 and (
+            self._streams[idx].state == H2StreamState.OPEN
+            or self._streams[idx].state == H2StreamState.HALF_CLOSED_LOCAL
+        ):
+            self._streams[idx].recv_consumed_unacked += inc
+            var s_thresh = self.config.initial_window_size // UInt32(2)
+            if s_thresh == 0:
+                s_thresh = 1
+            if self._streams[idx].recv_consumed_unacked >= s_thresh:
+                var s_inc = self._streams[idx].recv_consumed_unacked
+                encode_window_update(out_ctrl, stream_id, s_inc)
+                self._streams[idx].recv_window += Int64(s_inc)
+                self._streams[idx].recv_consumed_unacked = 0
+
+    # ===-------------------------------------------------------------------===#
+    # Two-Phase Graceful GOAWAY
+    # ===-------------------------------------------------------------------===#
+
+    def initiate_graceful_shutdown(
+        mut self,
+        now_ns: UInt64,
+        mut out_ctrl: BytesMut,
+        ping_opaque: UInt64 = UInt64(0x5045_524E_4F5F_474F),
+    ):
+        """Phase 1: sends `GOAWAY(0x7FFFFFFF, NO_ERROR)` + `PING(opaque)`."""
+        if self.shutdown_phase != 0 or self._conn_state == _CONN_CLOSED:
+            return
+        self.shutdown_phase = 1
+        self.shutdown_ping_opaque = ping_opaque
+        self.shutdown_started_ns = now_ns
+        encode_goaway(out_ctrl, UInt32(0x7FFF_FFFF), H2ErrorCode.NO_ERROR)
+        encode_ping(out_ctrl, ping_opaque, ack=False)
+
+    def complete_graceful_shutdown(mut self, mut out_ctrl: BytesMut):
+        """Phase 2: locks `last_stream_id` and emits final `GOAWAY(NO_ERROR)`.
+        """
+        if self.shutdown_phase >= 2 or self._conn_state == _CONN_CLOSED:
+            return
+        self.shutdown_phase = 2
+        self.sent_goaway_last_id = self.last_peer_stream_id
+        encode_goaway(out_ctrl, self.sent_goaway_last_id, H2ErrorCode.NO_ERROR)
+
+    def check_shutdown_timer(mut self, now_ns: UInt64, mut out_ctrl: BytesMut):
+        if self.shutdown_phase == 1:
+            if (
+                now_ns >= self.shutdown_started_ns
+                and (now_ns - self.shutdown_started_ns)
+                >= self.config.goaway_grace_ns
+            ):
+                self.complete_graceful_shutdown(out_ctrl)
+
+    # ===-------------------------------------------------------------------===#
+    # Internal Flood & Connection-Error Emitters
+    # ===-------------------------------------------------------------------===#
+
+    def _rotate_flood_window(mut self, now_ns: UInt64):
+        if self._flood_window_start_ns == 0:
+            self._flood_window_start_ns = now_ns
+            return
+        if (
+            now_ns >= self._flood_window_start_ns
+            and (now_ns - self._flood_window_start_ns)
+            >= self.config.flood_window_ns
+        ):
+            self._flood_window_start_ns = now_ns
+            self._rst_count = 0
+            self._ping_count = 0
+            self._settings_count = 0
+            self._empty_data_count = 0
+
+    def _emit_conn_error(
+        mut self,
+        code: H2ErrorCode,
+        mut out_event: H2StepEvent,
+        mut out_ctrl: BytesMut,
+    ) -> Bool:
+        if self._conn_state != _CONN_CLOSED:
+            self._conn_state = _CONN_CLOSED
+            encode_goaway(out_ctrl, self.last_peer_stream_id, code)
+        out_event.kind = H2StepEventKind.CONNECTION_ERROR
+        out_event.error_code = code
+        return True
+
+    def _emit_stream_error(
+        mut self,
+        stream_id: UInt32,
+        code: H2ErrorCode,
+        mut out_event: H2StepEvent,
+        mut out_ctrl: BytesMut,
+    ) -> Bool:
+        encode_rst_stream(out_ctrl, stream_id, code)
+        self._record_local_reset(stream_id)
+        var idx = self._find_stream_idx(stream_id)
+        if idx >= 0:
+            self._remove_stream_at(idx)
+        out_event.kind = H2StepEventKind.STREAM_ERROR
+        out_event.stream_id = stream_id
+        out_event.error_code = code
+        return True
+
+    # ===-------------------------------------------------------------------===#
+    # Decoded Header Block Semantic Validation (RFC 9113 §8.2-8.5)
+    # ===-------------------------------------------------------------------===#
+
+    def _validate_and_apply_headers(
+        mut self,
+        stream_id: UInt32,
+        end_stream: Bool,
+        is_trailers: Bool,
+        is_new_stream: Bool,
+        ref pseudo: HpackPseudoHeaders,
+        ref headers: HeaderMap,
+        mut out_event: H2StepEvent,
+        mut out_ctrl: BytesMut,
+    ) -> Bool:
+        if is_trailers:
+            if pseudo.has_any():
+                return self._emit_stream_error(
+                    stream_id, H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+            if not end_stream:
+                return self._emit_stream_error(
+                    stream_id, H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+            for i in range(len(headers)):
+                if _is_forbidden_h2_trailer_id(headers[i].id):
+                    return self._emit_stream_error(
+                        stream_id,
+                        H2ErrorCode.PROTOCOL_ERROR,
+                        out_event,
+                        out_ctrl,
+                    )
+            var idx = self._find_stream_idx(stream_id)
+            if idx >= 0:
+                if (
+                    self._streams[idx].has_expected_cl
+                    and self._streams[idx].received_data_bytes
+                    != self._streams[idx].expected_cl
+                ):
+                    return self._emit_stream_error(
+                        stream_id,
+                        H2ErrorCode.PROTOCOL_ERROR,
+                        out_event,
+                        out_ctrl,
+                    )
+                if self._streams[idx].state == H2StreamState.OPEN:
+                    self._streams[idx].state = H2StreamState.HALF_CLOSED_REMOTE
+                elif (
+                    self._streams[idx].state == H2StreamState.HALF_CLOSED_LOCAL
+                ):
+                    self._remove_stream_at(idx)
+            out_event.kind = H2StepEventKind.HEADERS
+            out_event.stream_id = stream_id
+            out_event.end_stream = True
+            out_event.is_trailers = True
+            return True
+
+        var is_connect = False
+        var is_informational = False
+
+        if self.role == H2Role.SERVER:
+            # Server expects Request pseudo-headers
+            if Bool(pseudo.status):
+                return self._emit_stream_error(
+                    stream_id, H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+            guard case .some(ref m_bytes) = pseudo.method else:
+                return self._emit_stream_error(
+                    stream_id, H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+            var m_sp = m_bytes.as_span()
+            if len(m_sp) == 0:
+                return self._emit_stream_error(
+                    stream_id, H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+            for k in range(len(m_sp)):
+                if not _is_tchar(m_sp[k]):
+                    return self._emit_stream_error(
+                        stream_id,
+                        H2ErrorCode.PROTOCOL_ERROR,
+                        out_event,
+                        out_ctrl,
+                    )
+            is_connect = (
+                len(m_sp) == 7
+                and m_sp[0] == UInt8(ord("C"))
+                and m_sp[1] == UInt8(ord("O"))
+                and m_sp[2] == UInt8(ord("N"))
+                and m_sp[3] == UInt8(ord("N"))
+                and m_sp[4] == UInt8(ord("E"))
+                and m_sp[5] == UInt8(ord("C"))
+                and m_sp[6] == UInt8(ord("T"))
+            )
+            if is_connect:
+                # RFC 9113 §8.5: CONNECT requires :authority and forbids :scheme/:path
+                if Bool(pseudo.scheme) or Bool(pseudo.path):
+                    return self._emit_stream_error(
+                        stream_id,
+                        H2ErrorCode.PROTOCOL_ERROR,
+                        out_event,
+                        out_ctrl,
+                    )
+                guard case .some(ref auth_b) = pseudo.authority else:
+                    return self._emit_stream_error(
+                        stream_id,
+                        H2ErrorCode.PROTOCOL_ERROR,
+                        out_event,
+                        out_ctrl,
+                    )
+                if len(auth_b) == 0:
+                    return self._emit_stream_error(
+                        stream_id,
+                        H2ErrorCode.PROTOCOL_ERROR,
+                        out_event,
+                        out_ctrl,
+                    )
+            else:
+                guard case .some(ref sch_b) = pseudo.scheme else:
+                    return self._emit_stream_error(
+                        stream_id,
+                        H2ErrorCode.PROTOCOL_ERROR,
+                        out_event,
+                        out_ctrl,
+                    )
+                if len(sch_b) == 0:
+                    return self._emit_stream_error(
+                        stream_id,
+                        H2ErrorCode.PROTOCOL_ERROR,
+                        out_event,
+                        out_ctrl,
+                    )
+                guard case .some(ref path_b) = pseudo.path else:
+                    return self._emit_stream_error(
+                        stream_id,
+                        H2ErrorCode.PROTOCOL_ERROR,
+                        out_event,
+                        out_ctrl,
+                    )
+                if len(path_b) == 0:
+                    return self._emit_stream_error(
+                        stream_id,
+                        H2ErrorCode.PROTOCOL_ERROR,
+                        out_event,
+                        out_ctrl,
+                    )
+        else:
+            # Client expects Response pseudo-headers
+            if (
+                Bool(pseudo.method)
+                or Bool(pseudo.scheme)
+                or Bool(pseudo.authority)
+                or Bool(pseudo.path)
+            ):
+                return self._emit_stream_error(
+                    stream_id, H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+            guard case .some(ref st_b) = pseudo.status else:
+                return self._emit_stream_error(
+                    stream_id, H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+            var st_sp = st_b.as_span()
+            if len(st_sp) != 3 or not (
+                _is_digit(st_sp[0])
+                and _is_digit(st_sp[1])
+                and _is_digit(st_sp[2])
+            ):
+                return self._emit_stream_error(
+                    stream_id, H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+            var code = (
+                UInt16(st_sp[0] - UInt8(ord("0"))) * 100
+                + UInt16(st_sp[1] - UInt8(ord("0"))) * 10
+                + UInt16(st_sp[2] - UInt8(ord("0")))
+            )
+            if code < 100 or code > 599:
+                return self._emit_stream_error(
+                    stream_id, H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+            is_informational = code < 200
+            if is_informational and end_stream:
+                return self._emit_stream_error(
+                    stream_id, H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+
+        var expected_cl: Optional[Int64]
+        try:
+            expected_cl = _parse_h2_cl(headers)
+        except:
+            return self._emit_stream_error(
+                stream_id, H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+            )
+
+        var idx = self._find_stream_idx(stream_id)
+        if is_new_stream and idx < 0:
+            if not end_stream:
+                var entry = _H2StreamEntry()
+                entry.stream_id = stream_id
+                entry.state = H2StreamState.OPEN
+                entry.send_window = self.peer_initial_window_size
+                entry.recv_window = Int64(self.config.initial_window_size)
+                entry.headers_received = True
+                entry.is_connect = is_connect
+                if case .some(ecl) = expected_cl:
+                    entry.has_expected_cl = True
+                    entry.expected_cl = ecl
+                self._streams.append(entry)
+            else:
+                # Stream opened and immediately half-closed(remote)
+                if case .some(ecl) = expected_cl:
+                    if ecl != 0:
+                        return self._emit_stream_error(
+                            stream_id,
+                            H2ErrorCode.PROTOCOL_ERROR,
+                            out_event,
+                            out_ctrl,
+                        )
+                var entry = _H2StreamEntry()
+                entry.stream_id = stream_id
+                entry.state = H2StreamState.HALF_CLOSED_REMOTE
+                entry.send_window = self.peer_initial_window_size
+                entry.recv_window = Int64(self.config.initial_window_size)
+                entry.headers_received = True
+                entry.is_connect = is_connect
+                if case .some(ecl) = expected_cl:
+                    entry.has_expected_cl = True
+                    entry.expected_cl = ecl
+                self._streams.append(entry)
+        elif idx >= 0:
+            if not is_informational:
+                self._streams[idx].headers_received = True
+                if case .some(ecl) = expected_cl:
+                    self._streams[idx].has_expected_cl = True
+                    self._streams[idx].expected_cl = ecl
+                    if (
+                        end_stream
+                        and ecl != 0
+                        and not self._streams[idx].is_head
+                    ):
+                        return self._emit_stream_error(
+                            stream_id,
+                            H2ErrorCode.PROTOCOL_ERROR,
+                            out_event,
+                            out_ctrl,
+                        )
+            if end_stream:
+                if self._streams[idx].state == H2StreamState.OPEN:
+                    self._streams[idx].state = H2StreamState.HALF_CLOSED_REMOTE
+                elif (
+                    self._streams[idx].state == H2StreamState.HALF_CLOSED_LOCAL
+                ):
+                    self._remove_stream_at(idx)
+
+        out_event.kind = H2StepEventKind.HEADERS
+        out_event.stream_id = stream_id
+        out_event.end_stream = end_stream
+        out_event.is_trailers = False
+        out_event.is_connect = is_connect
+        out_event.is_informational = is_informational
+        return True
+
+    # ===-------------------------------------------------------------------===#
+    # Main Sans-I/O Stepper
+    # ===-------------------------------------------------------------------===#
+
+    def step(
+        mut self,
+        mut buf: BytesMut,
+        now_ns: UInt64,
+        mut out_pseudo: HpackPseudoHeaders,
+        mut out_headers: HeaderMap,
+        mut out_event: H2StepEvent,
+        mut out_ctrl: BytesMut,
+    ) -> Bool:
+        """Processes at most one HTTP/2 frame (or connection preface) from `buf`.
+
+        Returns `True` if `out_event` (and/or `out_ctrl`) was produced, or
+        `False` when `buf` needs more bytes. Steady-state processing performs
+        zero heap allocations for control frames and indexed/scratch headers.
+        """
+        out_event.clear()
+        self._rotate_flood_window(now_ns)
+
+        if self._conn_state == _CONN_CLOSED:
+            return False
+
+        # 1. Server Preface
+        if self._conn_state == _CONN_WAIT_PREFACE:
+            var pm = is_h2_preface_prefix(buf.as_span())
+            if pm == PrefaceMatch.NEED_MORE:
+                return False
+            if pm == PrefaceMatch.MISMATCH:
+                return self._emit_conn_error(
+                    H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+            buf.advance(H2_CLIENT_PREFACE.byte_length())
+            self._conn_state = _CONN_WAIT_INITIAL_SETTINGS
+
+        # 2. Need 9-byte frame header
+        if len(buf) < H2_FRAME_HEADER_LEN:
+            return False
+
+        var hdr: H2FrameHeader
+        try:
+            hdr = H2FrameHeader.decode(buf.as_span())
+        except:
+            return self._emit_conn_error(
+                H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+            )
+
+        if Int(hdr.length) > Int(self.config.max_frame_size):
+            return self._emit_conn_error(
+                H2ErrorCode.FRAME_SIZE_ERROR, out_event, out_ctrl
+            )
+
+        var total_frame_bytes = H2_FRAME_HEADER_LEN + Int(hdr.length)
+        if len(buf) < total_frame_bytes:
+            return False
+
+        # Consume header + payload atomically
+        buf.advance(H2_FRAME_HEADER_LEN)
+        var payload = buf.split_to(Int(hdr.length)).freeze()
+
+        # 3. Initial SETTINGS requirement (RFC 9113 §3.4)
+        if self._conn_state == _CONN_WAIT_INITIAL_SETTINGS:
+            if (
+                hdr.frame_type != H2FrameType.SETTINGS.code
+                or (hdr.flags & H2Flags.ACK) != 0
+            ):
+                return self._emit_conn_error(
+                    H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+            self._conn_state = _CONN_OPEN
+            return self._handle_settings(
+                hdr, payload.as_span(), now_ns, True, out_event, out_ctrl
+            )
+
+        # 4. Header-block CONTINUATION sequencing (RFC 9113 §4.3 & CVE-2024-27316)
+        if self._in_header_block:
+            if (
+                hdr.frame_type != H2FrameType.CONTINUATION.code
+                or hdr.stream_id != self._header_stream_id
+            ):
+                return self._emit_conn_error(
+                    H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+            return self._handle_continuation(
+                hdr, payload^, out_pseudo, out_headers, out_event, out_ctrl
+            )
+
+        # 5. Dispatch frame by type
+        if hdr.frame_type == H2FrameType.DATA.code:
+            return self._handle_data(hdr, payload^, now_ns, out_event, out_ctrl)
+        if hdr.frame_type == H2FrameType.HEADERS.code:
+            return self._handle_headers(
+                hdr, payload^, out_pseudo, out_headers, out_event, out_ctrl
+            )
+        if hdr.frame_type == H2FrameType.PRIORITY.code:
+            try:
+                validate_priority_frame(hdr.stream_id, payload.as_span())
+            except err:
+                return self._emit_conn_error(
+                    err.to_h2_error(), out_event, out_ctrl
+                )
+            return True
+        if hdr.frame_type == H2FrameType.RST_STREAM.code:
+            return self._handle_rst_stream(
+                hdr, payload.as_span(), now_ns, out_event, out_ctrl
+            )
+        if hdr.frame_type == H2FrameType.SETTINGS.code:
+            return self._handle_settings(
+                hdr, payload.as_span(), now_ns, False, out_event, out_ctrl
+            )
+        if hdr.frame_type == H2FrameType.PUSH_PROMISE.code:
+            # SETTINGS_ENABLE_PUSH=0: PUSH_PROMISE is always PROTOCOL_ERROR
+            return self._emit_conn_error(
+                H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+            )
+        if hdr.frame_type == H2FrameType.PING.code:
+            return self._handle_ping(
+                hdr, payload.as_span(), now_ns, out_event, out_ctrl
+            )
+        if hdr.frame_type == H2FrameType.GOAWAY.code:
+            return self._handle_goaway(hdr, payload^, out_event, out_ctrl)
+        if hdr.frame_type == H2FrameType.WINDOW_UPDATE.code:
+            return self._handle_window_update(
+                hdr, payload.as_span(), out_event, out_ctrl
+            )
+        if hdr.frame_type == H2FrameType.CONTINUATION.code:
+            # Unexpected CONTINUATION outside header block
+            return self._emit_conn_error(
+                H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+            )
+
+        # Unknown extension frame: ignore per RFC 9113 §4.1
+        return True
+
+    def _handle_settings(
+        mut self,
+        hdr: H2FrameHeader,
+        payload: Span[UInt8, _],
+        now_ns: UInt64,
+        is_initial: Bool,
+        mut out_event: H2StepEvent,
+        mut out_ctrl: BytesMut,
+    ) -> Bool:
+        _ = now_ns
+        var is_ack: Bool
+        try:
+            is_ack = parse_settings_frame(
+                hdr.flags, hdr.stream_id, payload, self._tmp_settings
+            )
+        except err:
+            return self._emit_conn_error(err.to_h2_error(), out_event, out_ctrl)
+
+        if is_ack:
+            out_event.kind = H2StepEventKind.SETTINGS_ACK
+            return True
+
+        if not is_initial:
+            self._settings_count += 1
+            if self._settings_count > self.config.max_settings_per_window:
+                return self._emit_conn_error(
+                    H2ErrorCode.ENHANCE_YOUR_CALM, out_event, out_ctrl
+                )
+
+        for i in range(len(self._tmp_settings)):
+            var s = self._tmp_settings[i]
+            if s.id == H2SettingId.HEADER_TABLE_SIZE:
+                var cap = Int(s.value)
+                if cap > HpackDynamicTable.HARD_MAX_SIZE_CEILING:
+                    cap = HpackDynamicTable.HARD_MAX_SIZE_CEILING
+                self.hpack_encoder.dyn_table.set_protocol_max_size(cap)
+                try:
+                    self.hpack_encoder.set_max_table_size(cap)
+                except:
+                    pass
+            elif s.id == H2SettingId.ENABLE_PUSH:
+                if self.role == H2Role.CLIENT and s.value != UInt32(0):
+                    return self._emit_conn_error(
+                        H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                    )
+            elif s.id == H2SettingId.MAX_CONCURRENT_STREAMS:
+                self.peer_max_concurrent_streams = s.value
+            elif s.id == H2SettingId.INITIAL_WINDOW_SIZE:
+                var new_win = Int64(s.value)
+                var delta = new_win - self.peer_initial_window_size
+                self.peer_initial_window_size = new_win
+                for k in range(len(self._streams)):
+                    var updated = self._streams[k].send_window + delta
+                    if updated > Int64(H2_MAX_WINDOW_SIZE):
+                        return self._emit_conn_error(
+                            H2ErrorCode.FLOW_CONTROL_ERROR,
+                            out_event,
+                            out_ctrl,
+                        )
+                    self._streams[k].send_window = updated
+            elif s.id == H2SettingId.MAX_FRAME_SIZE:
+                self.peer_max_frame_size = Int(s.value)
+            elif s.id == H2SettingId.MAX_HEADER_LIST_SIZE:
+                self.peer_max_header_list_size = s.value
+
+        encode_settings_ack(out_ctrl)
+        out_event.kind = H2StepEventKind.SETTINGS_RECEIVED
+        return True
+
+    def _handle_ping(
+        mut self,
+        hdr: H2FrameHeader,
+        payload: Span[UInt8, _],
+        now_ns: UInt64,
+        mut out_event: H2StepEvent,
+        mut out_ctrl: BytesMut,
+    ) -> Bool:
+        _ = now_ns
+        var tup: Tuple[UInt64, Bool]
+        try:
+            tup = parse_ping_payload(hdr.flags, hdr.stream_id, payload)
+        except err:
+            return self._emit_conn_error(err.to_h2_error(), out_event, out_ctrl)
+        var opaque = tup[0]
+        var is_ack = tup[1]
+        if is_ack:
+            if self.shutdown_phase == 1 and opaque == self.shutdown_ping_opaque:
+                self.complete_graceful_shutdown(out_ctrl)
+            out_event.kind = H2StepEventKind.PING_ACK
+            out_event.ping_opaque = opaque
+            return True
+
+        self._ping_count += 1
+        if self._ping_count > self.config.max_pings_per_window:
+            return self._emit_conn_error(
+                H2ErrorCode.ENHANCE_YOUR_CALM, out_event, out_ctrl
+            )
+        encode_ping(out_ctrl, opaque, ack=True)
+        return True
+
+    def _handle_goaway(
+        mut self,
+        hdr: H2FrameHeader,
+        var payload: Bytes,
+        mut out_event: H2StepEvent,
+        mut out_ctrl: BytesMut,
+    ) -> Bool:
+        var ga: H2GoawayPayload
+        try:
+            ga = parse_goaway_payload(hdr.stream_id, payload^)
+        except err:
+            return self._emit_conn_error(err.to_h2_error(), out_event, out_ctrl)
+        self.peer_goaway_received = True
+        if ga.last_stream_id < self.peer_goaway_last_id:
+            self.peer_goaway_last_id = ga.last_stream_id
+        out_event.kind = H2StepEventKind.GOAWAY_RECEIVED
+        out_event.goaway_last_stream_id = ga.last_stream_id
+        out_event.error_code = ga.error_code
+        out_event.data = ga.debug_data.copy()
+        return True
+
+    def _handle_window_update(
+        mut self,
+        hdr: H2FrameHeader,
+        payload: Span[UInt8, _],
+        mut out_event: H2StepEvent,
+        mut out_ctrl: BytesMut,
+    ) -> Bool:
+        var inc: UInt32
+        try:
+            inc = parse_window_update_payload(hdr.stream_id, payload)
+        except err:
+            var h2e = err.to_h2_error()
+            if hdr.stream_id == 0 or h2e == H2ErrorCode.FRAME_SIZE_ERROR:
+                return self._emit_conn_error(h2e, out_event, out_ctrl)
+            return self._emit_stream_error(
+                hdr.stream_id, h2e, out_event, out_ctrl
+            )
+
+        if hdr.stream_id == 0:
+            var new_w = self.conn_send_window + Int64(inc)
+            if new_w > Int64(H2_MAX_WINDOW_SIZE):
+                return self._emit_conn_error(
+                    H2ErrorCode.FLOW_CONTROL_ERROR, out_event, out_ctrl
+                )
+            self.conn_send_window = new_w
+            return True
+
+        var idx = self._find_stream_idx(hdr.stream_id)
+        if idx < 0:
+            if self._was_recently_reset(hdr.stream_id):
+                return True
+            if self._is_idle_stream(hdr.stream_id):
+                return self._emit_conn_error(
+                    H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+            # Closed stream: ignore per RFC 9113 §5.1
+            return True
+
+        var new_sw = self._streams[idx].send_window + Int64(inc)
+        if new_sw > Int64(H2_MAX_WINDOW_SIZE):
+            return self._emit_stream_error(
+                hdr.stream_id,
+                H2ErrorCode.FLOW_CONTROL_ERROR,
+                out_event,
+                out_ctrl,
+            )
+        self._streams[idx].send_window = new_sw
+        return True
+
+    def _handle_rst_stream(
+        mut self,
+        hdr: H2FrameHeader,
+        payload: Span[UInt8, _],
+        now_ns: UInt64,
+        mut out_event: H2StepEvent,
+        mut out_ctrl: BytesMut,
+    ) -> Bool:
+        _ = now_ns
+        var err_code: H2ErrorCode
+        try:
+            err_code = parse_rst_stream_payload(hdr.stream_id, payload)
+        except err:
+            return self._emit_conn_error(err.to_h2_error(), out_event, out_ctrl)
+
+        var idx = self._find_stream_idx(hdr.stream_id)
+        if idx < 0:
+            if not self._was_recently_reset(hdr.stream_id):
+                if self._is_idle_stream(hdr.stream_id):
+                    return self._emit_conn_error(
+                        H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                    )
+        else:
+            self._remove_stream_at(idx)
+
+        # CVE-2023-44487 rapid reset rate guard
+        self._rst_count += 1
+        if self._rst_count > self.config.max_rst_streams_per_window:
+            return self._emit_conn_error(
+                H2ErrorCode.ENHANCE_YOUR_CALM, out_event, out_ctrl
+            )
+
+        out_event.kind = H2StepEventKind.RST_STREAM
+        out_event.stream_id = hdr.stream_id
+        out_event.error_code = err_code
+        return True
+
+    def _handle_data(
+        mut self,
+        hdr: H2FrameHeader,
+        var payload: Bytes,
+        now_ns: UInt64,
+        mut out_event: H2StepEvent,
+        mut out_ctrl: BytesMut,
+    ) -> Bool:
+        _ = now_ns
+        var frame_len = Int(hdr.length)
+        var data: Bytes
+        try:
+            data = parse_data_payload(hdr.flags, hdr.stream_id, payload^)
+        except err:
+            return self._emit_conn_error(err.to_h2_error(), out_event, out_ctrl)
+
+        var end_stream = (hdr.flags & H2Flags.END_STREAM) != 0
+
+        # Connection-level flow control applies even if stream was recently reset
+        self.conn_recv_window -= Int64(frame_len)
+        if self.conn_recv_window < 0:
+            return self._emit_conn_error(
+                H2ErrorCode.FLOW_CONTROL_ERROR, out_event, out_ctrl
+            )
+
+        var idx = self._find_stream_idx(hdr.stream_id)
+        if idx < 0:
+            if self._was_recently_reset(hdr.stream_id):
+                if frame_len > 0:
+                    self.conn_recv_consumed_unacked += UInt32(frame_len)
+                    var cthresh = self.config.connection_window_size // UInt32(
+                        2
+                    )
+                    if cthresh == 0:
+                        cthresh = 1
+                    if self.conn_recv_consumed_unacked >= cthresh:
+                        encode_window_update(
+                            out_ctrl, UInt32(0), self.conn_recv_consumed_unacked
+                        )
+                        self.conn_recv_window += Int64(
+                            self.conn_recv_consumed_unacked
+                        )
+                        self.conn_recv_consumed_unacked = 0
+                return True
+            if self._is_idle_stream(hdr.stream_id):
+                return self._emit_conn_error(
+                    H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+            return self._emit_conn_error(
+                H2ErrorCode.STREAM_CLOSED, out_event, out_ctrl
+            )
+
+        if (
+            self._streams[idx].state == H2StreamState.HALF_CLOSED_REMOTE
+            or self._streams[idx].state == H2StreamState.CLOSED
+        ):
+            return self._emit_stream_error(
+                hdr.stream_id,
+                H2ErrorCode.STREAM_CLOSED,
+                out_event,
+                out_ctrl,
+            )
+
+        self._streams[idx].recv_window -= Int64(frame_len)
+        if self._streams[idx].recv_window < 0:
+            return self._emit_stream_error(
+                hdr.stream_id,
+                H2ErrorCode.FLOW_CONTROL_ERROR,
+                out_event,
+                out_ctrl,
+            )
+
+        if len(data) == 0 and not end_stream:
+            self._empty_data_count += 1
+            if (
+                self._empty_data_count
+                > self.config.max_empty_data_frames_per_window
+            ):
+                return self._emit_conn_error(
+                    H2ErrorCode.ENHANCE_YOUR_CALM, out_event, out_ctrl
+                )
+
+        self._streams[idx].received_data_bytes += Int64(len(data))
+        if self._streams[idx].has_expected_cl:
+            if (
+                self._streams[idx].received_data_bytes
+                > self._streams[idx].expected_cl
+            ):
+                return self._emit_stream_error(
+                    hdr.stream_id,
+                    H2ErrorCode.PROTOCOL_ERROR,
+                    out_event,
+                    out_ctrl,
+                )
+            if (
+                end_stream
+                and self._streams[idx].received_data_bytes
+                != self._streams[idx].expected_cl
+            ):
+                return self._emit_stream_error(
+                    hdr.stream_id,
+                    H2ErrorCode.PROTOCOL_ERROR,
+                    out_event,
+                    out_ctrl,
+                )
+
+        if self.config.auto_window_update_on_recv and frame_len > 0:
+            self.conn_recv_consumed_unacked += UInt32(frame_len)
+            var conn_thresh = self.config.connection_window_size // UInt32(2)
+            if conn_thresh == 0:
+                conn_thresh = 1
+            if self.conn_recv_consumed_unacked >= conn_thresh:
+                encode_window_update(
+                    out_ctrl, UInt32(0), self.conn_recv_consumed_unacked
+                )
+                self.conn_recv_window += Int64(self.conn_recv_consumed_unacked)
+                self.conn_recv_consumed_unacked = 0
+            if not end_stream:
+                self._streams[idx].recv_consumed_unacked += UInt32(frame_len)
+                var s_thresh = self.config.initial_window_size // UInt32(2)
+                if s_thresh == 0:
+                    s_thresh = 1
+                if self._streams[idx].recv_consumed_unacked >= s_thresh:
+                    var s_inc = self._streams[idx].recv_consumed_unacked
+                    encode_window_update(out_ctrl, hdr.stream_id, s_inc)
+                    self._streams[idx].recv_window += Int64(s_inc)
+                    self._streams[idx].recv_consumed_unacked = 0
+
+        if end_stream:
+            if self._streams[idx].state == H2StreamState.OPEN:
+                self._streams[idx].state = H2StreamState.HALF_CLOSED_REMOTE
+            elif self._streams[idx].state == H2StreamState.HALF_CLOSED_LOCAL:
+                self._remove_stream_at(idx)
+
+        out_event.kind = H2StepEventKind.DATA
+        out_event.stream_id = hdr.stream_id
+        out_event.end_stream = end_stream
+        out_event.data = data^
+        return True
+
+    def _handle_headers(
+        mut self,
+        hdr: H2FrameHeader,
+        var payload: Bytes,
+        mut out_pseudo: HpackPseudoHeaders,
+        mut out_headers: HeaderMap,
+        mut out_event: H2StepEvent,
+        mut out_ctrl: BytesMut,
+    ) -> Bool:
+        var frag: Bytes
+        try:
+            frag = parse_headers_payload(hdr.flags, hdr.stream_id, payload^)
+        except err:
+            return self._emit_conn_error(err.to_h2_error(), out_event, out_ctrl)
+
+        var end_stream = (hdr.flags & H2Flags.END_STREAM) != 0
+        var end_headers = (hdr.flags & H2Flags.END_HEADERS) != 0
+
+        # Validate stream state before/around HPACK
+        var idx = self._find_stream_idx(hdr.stream_id)
+        if idx < 0:
+            if self.role == H2Role.CLIENT:
+                return self._emit_conn_error(
+                    H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+            if (
+                hdr.stream_id & 1
+            ) == 0 or hdr.stream_id <= self.last_peer_stream_id:
+                return self._emit_conn_error(
+                    H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                )
+        else:
+            if (
+                self._streams[idx].state == H2StreamState.HALF_CLOSED_REMOTE
+                or self._streams[idx].state == H2StreamState.CLOSED
+            ):
+                return self._emit_conn_error(
+                    H2ErrorCode.STREAM_CLOSED, out_event, out_ctrl
+                )
+
+        if not end_headers:
+            if len(frag) > self.config.max_header_block_bytes:
+                return self._emit_conn_error(
+                    H2ErrorCode.ENHANCE_YOUR_CALM, out_event, out_ctrl
+                )
+            self._in_header_block = True
+            self._header_stream_id = hdr.stream_id
+            self._header_end_stream = end_stream
+            self._continuation_count = 0
+            self._header_block_buf.clear()
+            self._header_block_buf.extend(frag.as_span())
+            return True
+
+        return self._finish_header_block(
+            hdr.stream_id,
+            end_stream,
+            frag.as_span(),
+            out_pseudo,
+            out_headers,
+            out_event,
+            out_ctrl,
+        )
+
+    def _handle_continuation(
+        mut self,
+        hdr: H2FrameHeader,
+        var payload: Bytes,
+        mut out_pseudo: HpackPseudoHeaders,
+        mut out_headers: HeaderMap,
+        mut out_event: H2StepEvent,
+        mut out_ctrl: BytesMut,
+    ) -> Bool:
+        var frag: Bytes
+        try:
+            frag = parse_continuation_payload(
+                hdr.flags, hdr.stream_id, payload^
+            )
+        except err:
+            return self._emit_conn_error(err.to_h2_error(), out_event, out_ctrl)
+
+        self._continuation_count += 1
+        if self._continuation_count > self.config.max_continuation_frames:
+            return self._emit_conn_error(
+                H2ErrorCode.ENHANCE_YOUR_CALM, out_event, out_ctrl
+            )
+        if (
+            len(self._header_block_buf) + len(frag)
+            > self.config.max_header_block_bytes
+        ):
+            return self._emit_conn_error(
+                H2ErrorCode.ENHANCE_YOUR_CALM, out_event, out_ctrl
+            )
+
+        self._header_block_buf.extend(frag.as_span())
+        if (hdr.flags & H2Flags.END_HEADERS) == 0:
+            return True
+
+        self._in_header_block = False
+        var sid = self._header_stream_id
+        var end_stream = self._header_end_stream
+        var block_bytes = self._header_block_buf.split().freeze()
+        var ok = self._finish_header_block(
+            sid,
+            end_stream,
+            block_bytes.as_span(),
+            out_pseudo,
+            out_headers,
+            out_event,
+            out_ctrl,
+        )
+        self._header_block_buf.clear()
+        return ok
+
+    def _finish_header_block(
+        mut self,
+        stream_id: UInt32,
+        end_stream: Bool,
+        block: Span[UInt8, _],
+        mut out_pseudo: HpackPseudoHeaders,
+        mut out_headers: HeaderMap,
+        mut out_event: H2StepEvent,
+        mut out_ctrl: BytesMut,
+    ) -> Bool:
+        var idx = self._find_stream_idx(stream_id)
+        var is_new_stream = idx < 0
+
+        if is_new_stream:
+            self.last_peer_stream_id = stream_id
+
+        # Decode HPACK BEFORE stream refusal so dynamic table stays synced
+        try:
+            self.hpack_decoder.decode_into(
+                block, out_pseudo, out_headers, validate_h2_rules=True
+            )
+        except err:
+            var h2e = err.to_h2_error()
+            if err.code == HttpErrorCode.HEADER_TOO_LARGE:
+                return self._emit_conn_error(
+                    H2ErrorCode.ENHANCE_YOUR_CALM, out_event, out_ctrl
+                )
+            if h2e == H2ErrorCode.COMPRESSION_ERROR:
+                return self._emit_conn_error(
+                    H2ErrorCode.COMPRESSION_ERROR, out_event, out_ctrl
+                )
+            if is_new_stream:
+                return self._emit_stream_error(
+                    stream_id, h2e, out_event, out_ctrl
+                )
+            return self._emit_conn_error(h2e, out_event, out_ctrl)
+
+        if is_new_stream:
+            if (
+                self.shutdown_phase >= 2
+                and stream_id > self.sent_goaway_last_id
+            ):
+                return self._emit_stream_error(
+                    stream_id, H2ErrorCode.REFUSED_STREAM, out_event, out_ctrl
+                )
+            if UInt32(len(self._streams)) >= self.config.max_concurrent_streams:
+                return self._emit_stream_error(
+                    stream_id, H2ErrorCode.REFUSED_STREAM, out_event, out_ctrl
+                )
+
+        var is_trailers = False
+        if not is_new_stream and self._streams[idx].headers_received:
+            is_trailers = True
+
+        return self._validate_and_apply_headers(
+            stream_id,
+            end_stream,
+            is_trailers,
+            is_new_stream,
+            out_pseudo,
+            out_headers,
+            out_event,
+            out_ctrl,
+        )

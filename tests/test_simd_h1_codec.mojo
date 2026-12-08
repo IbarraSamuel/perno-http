@@ -1,0 +1,613 @@
+"""M2 unit, exhaustive chunk-split, unaligned-tail, smuggling & alloc_spy==0 tests for `simd_scan` and `h1_codec`."""
+
+from std.collections import Array, List, Span
+from std.testing import (
+    TestSuite,
+    assert_equal,
+    assert_false,
+    assert_raises,
+    assert_true,
+)
+
+from perno.bytes import Bytes, BytesMut
+from perno_http.body import (
+    Body,
+    BodyEvent,
+    H1_STEP_EOF,
+    H1_STEP_EVENT,
+    H1_STEP_NEED_MORE,
+)
+from perno_http.error import HttpError, HttpErrorCode
+from perno_http.headers import HeaderId, HeaderMap
+from perno_http.method import Method
+from perno_http.request import Request
+from perno_http.response import Response
+from perno_http.slab import ConnReadSlab, ConnWriteBuf
+from perno_http.spi.h1_codec import H1Encoder, H1Head, H1Limits, H1Parser
+from perno_http.spi.simd_scan import (
+    H2_CLIENT_PREFACE,
+    SIMD_WIDTH,
+    PrefaceMatch,
+    ascii_eq_ignore_case_simd,
+    ascii_tolower_inplace_simd,
+    ascii_tolower_simd,
+    find_byte,
+    find_crlf,
+    find_crlf_crlf,
+    is_h2_preface_prefix,
+    scan_header_name_end,
+    validate_header_value_simd,
+)
+from perno_http.status import StatusCode
+from perno_http.uri import Uri
+from perno_http.version import Version
+from tests.support.alloc_spy_guard import AllocSpy
+
+
+def test_simd_unaligned_offsets_and_lengths_1_to_64() raises:
+    assert_true(SIMD_WIDTH >= 16)
+
+    # Backing buffer large enough for offset 0..31 + len 1..64 + guard bytes
+    var backing = Array[UInt8, 128](fill=UInt8(ord("a")))
+    var dst_backing = Array[UInt8, 128](fill=UInt8(0))
+
+    for off in range(32):
+        for length in range(1, 65):
+            # Reset slice region to 'a'
+            for k in range(length):
+                backing[off + k] = UInt8(ord("a"))
+
+            var sp = Span(backing).unsafe_subspan(offset=off, length=length)
+            assert_equal(find_crlf(sp), -1)
+            assert_equal(find_crlf_crlf(sp), -1)
+            assert_true(validate_header_value_simd(sp))
+
+            # scan_header_name_end with no ':'
+            var s_no = scan_header_name_end(sp)
+            assert_equal(s_no[0], -1)
+            assert_true(s_no[1])
+
+            # Test find_crlf at end when length >= 2
+            if length >= 2:
+                backing[off + length - 2] = UInt8(13)
+                backing[off + length - 1] = UInt8(10)
+                assert_equal(find_crlf(sp), length - 2)
+                assert_false(validate_header_value_simd(sp))
+                backing[off + length - 2] = UInt8(ord("a"))
+                backing[off + length - 1] = UInt8(ord("a"))
+
+            # Test find_crlf_crlf at end when length >= 4
+            if length >= 4:
+                backing[off + length - 4] = UInt8(13)
+                backing[off + length - 3] = UInt8(10)
+                backing[off + length - 2] = UInt8(13)
+                backing[off + length - 1] = UInt8(10)
+                assert_equal(find_crlf_crlf(sp), length - 4)
+                backing[off + length - 4] = UInt8(ord("a"))
+                backing[off + length - 3] = UInt8(ord("a"))
+                backing[off + length - 2] = UInt8(ord("a"))
+                backing[off + length - 1] = UInt8(ord("a"))
+
+            # Test scan_header_name_end with ':' at last byte
+            backing[off + length - 1] = UInt8(ord(":"))
+            var s_colon = scan_header_name_end(sp)
+            assert_equal(s_colon[0], length - 1)
+            assert_equal(s_colon[1], length > 1)
+            if length >= 3:
+                # Space before ':' must fail validation
+                backing[off + length - 2] = UInt8(ord(" "))
+                var s_sp = scan_header_name_end(sp)
+                assert_equal(s_sp[0], length - 1)
+                assert_false(s_sp[1])
+                backing[off + length - 2] = UInt8(ord("a"))
+            backing[off + length - 1] = UInt8(ord("a"))
+
+            # Test ascii_tolower_simd & ascii_eq_ignore_case_simd
+            for k in range(length):
+                backing[off + k] = UInt8(ord("A")) + UInt8(k % 26)
+            var dst_sp = Span(dst_backing).unsafe_subspan(
+                offset=off, length=length
+            )
+            ascii_tolower_simd(dst_sp, sp)
+            assert_true(
+                ascii_eq_ignore_case_simd(
+                    sp,
+                    Span(dst_backing).unsafe_subspan(offset=off, length=length),
+                )
+            )
+            for k in range(length):
+                assert_equal(
+                    dst_backing[off + k], UInt8(ord("a")) + UInt8(k % 26)
+                )
+
+            # Inplace tolower
+            ascii_tolower_inplace_simd(
+                Span(backing).unsafe_subspan(offset=off, length=length)
+            )
+            for k in range(length):
+                assert_equal(backing[off + k], UInt8(ord("a")) + UInt8(k % 26))
+
+    # H2 preface incremental prefix check
+    var pref = H2_CLIENT_PREFACE.as_bytes()
+    for i in range(len(pref)):
+        var sub = pref.unsafe_subspan(offset=0, length=i)
+        assert_equal(is_h2_preface_prefix(sub), PrefaceMatch.NEED_MORE)
+    assert_equal(is_h2_preface_prefix(pref), PrefaceMatch.MATCHED)
+    var bad_pref = StringSpan("GET / HTTP/1.1\r\n\r\n").as_bytes()
+    assert_equal(is_h2_preface_prefix(bad_pref), PrefaceMatch.MISMATCH)
+
+
+def test_h1_arbitrary_chunk_splits_1byte_and_every_offset() raises:
+    var raw_req = StringSpan(
+        "POST /submit/item?v=1 HTTP/1.1\r\n"
+        "Host: api.example.com\r\n"
+        "X-Custom-Header: val-123\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "5;ext=1\r\n"
+        "hello\r\n"
+        "6\r\n"
+        " world\r\n"
+        "0\r\n"
+        "X-Checksum: deadbeef\r\n"
+        "\r\n"
+    ).as_bytes()
+
+    var n = len(raw_req)
+
+    # 1. Test 1-byte-at-a-time feed
+    var parser = H1Parser()
+    var buf = BytesMut(capacity=512)
+    var hdrs = HeaderMap()
+    var head_opt: Optional[H1Head] = None
+    var body_out = BytesMut()
+    var got_trailers = Optional[HeaderMap](None)
+
+    for i in range(n):
+        buf.push(raw_req[i])
+        if not head_opt:
+            head_opt = parser.parse_head(buf, hdrs, is_eof=False)
+        if head_opt:
+            while True:
+                var ev: Optional[BodyEvent] = None
+                var rc = parser.step_body(buf, False, ev)
+                if rc == H1_STEP_NEED_MORE:
+                    break
+                if rc == H1_STEP_EVENT:
+                    var e = ev.unsafe_take()
+                    if e.is_data():
+                        body_out.extend(e.take_data())
+                    elif e.is_trailers():
+                        got_trailers = Optional(e.take_trailers())
+                elif rc == H1_STEP_EOF:
+                    break
+
+    assert_true(Bool(head_opt))
+    assert_equal(head_opt.value().method, Method.POST)
+    assert_equal(
+        head_opt.value().uri.path_and_query(),
+        Bytes.from_static("/submit/item?v=1"),
+    )
+    assert_true(head_opt.value().is_chunked)
+    assert_true(parser.is_done())
+    assert_equal(body_out^.freeze(), Bytes.from_static("hello world"))
+    assert_equal(
+        got_trailers.value().get("x-checksum").value(),
+        Bytes.from_static("deadbeef"),
+    )
+
+    # 2. Exhaustively split at every byte offset 0..n
+    for split_pos in range(n + 1):
+        var p2 = H1Parser()
+        var b2 = BytesMut(capacity=512)
+        var h2 = HeaderMap()
+        b2.extend(raw_req.unsafe_subspan(offset=0, length=split_pos))
+        var ho = p2.parse_head(b2, h2, is_eof=False)
+        var out2 = BytesMut()
+        if ho:
+            while True:
+                var ev: Optional[BodyEvent] = None
+                var rc = p2.step_body(b2, False, ev)
+                if rc == H1_STEP_NEED_MORE or rc == H1_STEP_EOF:
+                    break
+                if rc == H1_STEP_EVENT:
+                    var e = ev.unsafe_take()
+                    if e.is_data():
+                        out2.extend(e.take_data())
+
+        b2.extend(
+            raw_req.unsafe_subspan(offset=split_pos, length=n - split_pos)
+        )
+        if not ho:
+            ho = p2.parse_head(b2, h2, is_eof=True)
+        assert_true(Bool(ho))
+        while not p2.is_done():
+            var ev: Optional[BodyEvent] = None
+            var rc = p2.step_body(b2, True, ev)
+            if rc == H1_STEP_EOF:
+                break
+            if rc == H1_STEP_EVENT:
+                var e = ev.unsafe_take()
+                if e.is_data():
+                    out2.extend(e.take_data())
+            else:
+                break
+        assert_true(p2.is_done())
+        assert_equal(out2^.freeze(), Bytes.from_static("hello world"))
+
+
+def _expect_parse_err(raw: StringSpan, expected_code: HttpErrorCode) raises:
+    var p = H1Parser()
+    var b = BytesMut(capacity=raw.byte_length() + 16)
+    b.extend(raw)
+    var h = HeaderMap()
+    var raised = False
+    try:
+        _ = p.parse_head(b, h, is_eof=True)
+    except err:
+        raised = True
+        assert_equal(err.code, expected_code)
+    assert_true(raised)
+
+
+def test_h1_smuggling_and_security_defenses() raises:
+    # 1. strict_crlf rejects bare LF and bare CR
+    _expect_parse_err(
+        "GET / HTTP/1.1\nHost: a\n\n", HttpErrorCode.PROTOCOL_ERROR
+    )
+    _expect_parse_err(
+        "GET / HTTP/1.1\r\nHost: a\r\nX: y\n\r\n", HttpErrorCode.PROTOCOL_ERROR
+    )
+    _expect_parse_err(
+        "GET / HTTP/1.1\r\nHost: a\rX: y\r\n\r\n", HttpErrorCode.PROTOCOL_ERROR
+    )
+
+    # 2. Rejects obs-fold
+    _expect_parse_err(
+        "GET / HTTP/1.1\r\nHost: a\r\nX-A: 1\r\n 2\r\n\r\n",
+        HttpErrorCode.INVALID_HEADER_NAME,
+    )
+    _expect_parse_err(
+        "GET / HTTP/1.1\r\nHost: a\r\n\tfold\r\n\r\n",
+        HttpErrorCode.INVALID_HEADER_NAME,
+    )
+
+    # 3. Rejects space before ':'
+    _expect_parse_err(
+        "GET / HTTP/1.1\r\nHost : a\r\n\r\n",
+        HttpErrorCode.INVALID_HEADER_NAME,
+    )
+
+    # 4. Rejects NUL & CTL bytes in header value
+    _expect_parse_err(
+        "GET / HTTP/1.1\r\nHost: a\r\nX-Nul: a\0b\r\n\r\n",
+        HttpErrorCode.INVALID_HEADER_VALUE,
+    )
+    _expect_parse_err(
+        "GET / HTTP/1.1\r\nHost: a\r\nX-Ctl: a\x07b\r\n\r\n",
+        HttpErrorCode.INVALID_HEADER_VALUE,
+    )
+
+    # 5. Rejects Content-Length + Transfer-Encoding (SMUGGLING_CL_TE -> 400)
+    _expect_parse_err(
+        (
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length:"
+            " 5\r\nTransfer-Encoding: chunked\r\n\r\n"
+        ),
+        HttpErrorCode.SMUGGLING_CL_TE,
+    )
+
+    # 6. Conflicting & malformed Content-Length (400)
+    _expect_parse_err(
+        (
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length:"
+            " 6\r\n\r\n"
+        ),
+        HttpErrorCode.CONFLICTING_CONTENT_LENGTH,
+    )
+    _expect_parse_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 6\r\n\r\n",
+        HttpErrorCode.CONFLICTING_CONTENT_LENGTH,
+    )
+    _expect_parse_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n",
+        HttpErrorCode.INVALID_CONTENT_LENGTH,
+    )
+    _expect_parse_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5abc\r\n\r\n",
+        HttpErrorCode.INVALID_CONTENT_LENGTH,
+    )
+
+    # Identical duplicate Content-Length is accepted per RFC 9112 §6.3
+    var p_dup_cl = H1Parser()
+    var b_dup = BytesMut(capacity=128)
+    b_dup.extend(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length:"
+        " 4\r\n\r\nbody"
+    )
+    var h_dup = HeaderMap()
+    var hd = p_dup_cl.parse_head(b_dup, h_dup, is_eof=False).value().copy()
+    assert_equal(hd.content_length.value(), 4)
+
+    # 7. Transfer-Encoding codings: reject gzip/deflate/compress/duplicate chunked
+    _expect_parse_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n",
+        HttpErrorCode.UNSUPPORTED_TRANSFER_ENCODING,
+    )
+    _expect_parse_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: deflate\r\n\r\n",
+        HttpErrorCode.UNSUPPORTED_TRANSFER_ENCODING,
+    )
+    _expect_parse_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: compress\r\n\r\n",
+        HttpErrorCode.UNSUPPORTED_TRANSFER_ENCODING,
+    )
+    _expect_parse_err(
+        (
+            "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked,"
+            " chunked\r\n\r\n"
+        ),
+        HttpErrorCode.PROTOCOL_ERROR,
+    )
+
+    # Content-Encoding / Accept-Encoding / Vary / ETag pass untouched!
+    var p_ce = H1Parser()
+    var b_ce = BytesMut(capacity=256)
+    b_ce.extend(
+        "GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip, br\r\n"
+        'Content-Encoding: gzip\r\nVary: Accept-Encoding\r\nETag: "v1"\r\n\r\n'
+    )
+    var h_ce = HeaderMap()
+    _ = p_ce.parse_head(b_ce, h_ce, is_eof=False)
+    assert_equal(
+        h_ce.get(HeaderId.ACCEPT_ENCODING).value(),
+        Bytes.from_static("gzip, br"),
+    )
+    assert_equal(
+        h_ce.get(HeaderId.CONTENT_ENCODING).value(), Bytes.from_static("gzip")
+    )
+    assert_equal(
+        h_ce.get(HeaderId.VARY).value(), Bytes.from_static("Accept-Encoding")
+    )
+    assert_equal(h_ce.get(HeaderId.ETAG).value(), Bytes.from_static('"v1"'))
+
+    # 8. Missing/duplicate Host in HTTP/1.1
+    _expect_parse_err(
+        "GET / HTTP/1.1\r\nUser-Agent: x\r\n\r\n", HttpErrorCode.PROTOCOL_ERROR
+    )
+    _expect_parse_err(
+        "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+        HttpErrorCode.PROTOCOL_ERROR,
+    )
+
+    # 9. Expect: 100-continue vs unsupported Expect -> 417
+    var p_exp = H1Parser()
+    var b_exp = BytesMut(capacity=128)
+    b_exp.extend(
+        "POST /up HTTP/1.1\r\nHost: a\r\nExpect:"
+        " 100-continue\r\nContent-Length: 3\r\n\r\nabc"
+    )
+    var h_exp = HeaderMap()
+    var h_ex = p_exp.parse_head(b_exp, h_exp, is_eof=False).value().copy()
+    assert_true(h_ex.expect_100_continue)
+    _expect_parse_err(
+        "POST /up HTTP/1.1\r\nHost: a\r\nExpect: 418-teapot\r\n\r\n",
+        HttpErrorCode.EXPECTATION_FAILED,
+    )
+
+    # 10. Limits: 414 URI_TOO_LONG, 431 HEADER_TOO_LARGE, 431 TOO_MANY_HEADERS
+    var lim = H1Limits()
+    lim.max_request_line_bytes = 20
+    lim.max_header_bytes = 32
+    lim.max_header_count = 2
+    var p_lim = H1Parser(lim, is_request=True)
+    var b_lim = BytesMut(capacity=128)
+    b_lim.extend("GET /very-long-path-exceeds-20 HTTP/1.1\r\nHost: a\r\n\r\n")
+    var h_lim = HeaderMap()
+    var got_414 = False
+    try:
+        _ = p_lim.parse_head(b_lim, h_lim, is_eof=False)
+    except err:
+        got_414 = err.code == HttpErrorCode.URI_TOO_LONG
+    assert_true(got_414)
+
+    p_lim.reset_for_request()
+    b_lim.clear()
+    h_lim.clear()
+    b_lim.extend(
+        "GET /a HTTP/1.1\r\nHost: localhost\r\nX-Long: 1234567890123456\r\n\r\n"
+    )
+    var got_431 = False
+    try:
+        _ = p_lim.parse_head(b_lim, h_lim, is_eof=False)
+    except err:
+        got_431 = err.code == HttpErrorCode.HEADER_TOO_LARGE
+    assert_true(got_431)
+
+    p_lim.reset_for_request()
+    p_lim.limits.max_header_bytes = 1024
+    b_lim.clear()
+    h_lim.clear()
+    b_lim.extend("GET /a HTTP/1.1\r\nHost: a\r\nX-1: 1\r\nX-2: 2\r\n\r\n")
+    var got_too_many = False
+    try:
+        _ = p_lim.parse_head(b_lim, h_lim, is_eof=False)
+    except err:
+        got_too_many = err.code == HttpErrorCode.TOO_MANY_HEADERS
+    assert_true(got_too_many)
+
+
+def test_h1_response_head_omission_and_encoder_roundtrip() raises:
+    # HEAD response preserves Content-Length but parser omits body
+    var wbuf = ConnWriteBuf(scratch_size=1024, chain_capacity=8)
+    var resp = Response.text("hello world", StatusCode.OK)
+    var date_val = StringSpan("Mon, 07 Dec 2026 00:00:00 GMT").as_bytes()
+    H1Encoder.encode_response(
+        wbuf, resp, is_head_request=True, date_value=Optional(date_val)
+    )
+    var wire = wbuf.chain.to_bytes()
+    wbuf.reset_after_write()
+
+    var rp = H1Parser()
+    rp.reset_for_response(request_was_head=True)
+    var rbuf = BytesMut(capacity=512)
+    rbuf.extend(wire)
+    var rh = HeaderMap()
+    var rhead = rp.parse_head(rbuf, rh, is_eof=False).value().copy()
+    assert_equal(rhead.status, StatusCode.OK)
+    assert_equal(rhead.content_length.value(), 11)
+    assert_false(rhead.has_body)
+    assert_equal(rh.get(HeaderId.DATE).value(), Bytes.copy_from(date_val))
+    var ev: Optional[BodyEvent] = None
+    assert_equal(rp.step_body(rbuf, False, ev), H1_STEP_EOF)
+
+    # Full request roundtrip
+    var req = (
+        Request.builder()
+        .method(Method.POST)
+        .uri("http://example.com/items?a=1")
+        .header(HeaderId.CONTENT_TYPE, "text/plain")
+        .body("payload")
+        .build()
+    )
+    H1Encoder.encode_request(wbuf, req)
+    var req_wire = wbuf.chain.to_bytes()
+    wbuf.reset_after_write()
+
+    var qp = H1Parser()
+    var qbuf = BytesMut(capacity=512)
+    qbuf.extend(req_wire)
+    var qh = HeaderMap()
+    var qhead = qp.parse_head(qbuf, qh, is_eof=False).value().copy()
+    assert_equal(qhead.method, Method.POST)
+    assert_equal(qhead.uri.path_and_query(), Bytes.from_static("/items?a=1"))
+    assert_equal(
+        qh.get(HeaderId.HOST).value(), Bytes.from_static("example.com")
+    )
+    assert_equal(qhead.content_length.value(), 7)
+    var qev: Optional[BodyEvent] = None
+    assert_equal(qp.step_body(qbuf, False, qev), H1_STEP_EVENT)
+    var qev_val = qev.unsafe_take()
+    assert_equal(qev_val.take_data(), Bytes.from_static("payload"))
+    assert_equal(qp.step_body(qbuf, False, qev), H1_STEP_EOF)
+
+
+def test_h1_alloc_spy_zero_steady_state() raises:
+    var spy = AllocSpy()
+    var rslab = ConnReadSlab(slab_size=4096, min_read_chunk=512)
+    var wbuf = ConnWriteBuf(scratch_size=1024, chain_capacity=8)
+    var parser = H1Parser()
+    var hdrs = HeaderMap()
+    var raw = StringSpan(
+        "GET /api/ping HTTP/1.1\r\nhost: localhost\r\nuser-agent: bench\r\n\r\n"
+    ).as_bytes()
+    var resp_body = Bytes.from_static("pong")
+    var date_val = StringSpan("Mon, 07 Dec 2026 00:00:00 GMT").as_bytes()
+
+    # Warmup
+    for _ in range(30):
+        parser.reset_for_request()
+        hdrs.clear()
+        rslab.prepare_read()
+        var wsp = rslab.writable_span()
+        for k in range(len(raw)):
+            wsp[k] = raw[k]
+        rslab.commit_read(len(raw))
+        var hd = parser.parse_head(rslab, hdrs, is_eof=False).value().copy()
+        var req = Request(
+            method=hd.method.copy(),
+            uri=hd.uri.copy(),
+            version=hd.version,
+            headers=hdrs^,
+        )
+        req.headers.clear()
+        hdrs = HeaderMap()
+        _ = req^
+        _ = hd^
+
+        var resp = Response.ok(Body.full(resp_body.copy()))
+        H1Encoder.encode_response(
+            wbuf, resp, is_head_request=False, date_value=Optional(date_val)
+        )
+        wbuf.reset_after_write()
+
+    if spy.active:
+        spy.reset()
+
+    for _ in range(500):
+        parser.reset_for_request()
+        hdrs.clear()
+        rslab.prepare_read()
+        var wsp = rslab.writable_span()
+        for k in range(len(raw)):
+            wsp[k] = raw[k]
+        rslab.commit_read(len(raw))
+        var hd = parser.parse_head(rslab, hdrs, is_eof=False).value().copy()
+        var req = Request(
+            method=hd.method.copy(),
+            uri=hd.uri.copy(),
+            version=hd.version,
+            headers=hdrs^,
+        )
+        req.headers.clear()
+        hdrs = HeaderMap()
+        _ = req^
+        _ = hd^
+
+        var resp = Response.ok(Body.full(resp_body.copy()))
+        H1Encoder.encode_response(
+            wbuf, resp, is_head_request=False, date_value=Optional(date_val)
+        )
+        wbuf.reset_after_write()
+
+    if spy.active:
+        var cnt = spy.count()
+        var tcnt = spy.thread_count()
+        var delta = spy.live_delta()
+        if cnt != 0 or tcnt != 0 or delta > 0:
+            spy.dump_recent()
+        assert_equal(
+            cnt, UInt64(0), "H1 parse+encode steady state alloc_spy == 0"
+        )
+        assert_equal(tcnt, UInt64(0))
+        assert_true(delta <= Int64(0))
+
+
+def test_h1_split_trailers_across_reads_in_parser() raises:
+    var p = H1Parser()
+    p.reset_for_response(request_was_head=False)
+    var buf = BytesMut(capacity=256)
+    var hdrs = HeaderMap()
+
+    buf.extend(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding:"
+        " chunked\r\n\r\n5\r\nhello\r\n0\r\nX-First: 1\r\n"
+    )
+    var hd = p.parse_head(buf, hdrs, is_eof=False)
+    assert_true(Bool(hd))
+
+    var ev: Optional[BodyEvent] = None
+    assert_equal(p.step_body(buf, False, ev), H1_STEP_EVENT)
+    var e1 = ev.unsafe_take()
+    assert_true(e1.is_data())
+    assert_equal(e1.take_data(), Bytes.from_static("hello"))
+
+    # Second trailer line has not arrived yet -> MUST return NEED_MORE without
+    # emitting partial trailers!
+    assert_equal(p.step_body(buf, False, ev), H1_STEP_NEED_MORE)
+    assert_false(Bool(ev))
+
+    # Deliver second trailer line + terminator
+    buf.extend("X-Second: 2\r\n\r\n")
+    assert_equal(p.step_body(buf, False, ev), H1_STEP_EVENT)
+    var e2 = ev.unsafe_take()
+    assert_true(e2.is_trailers())
+    var tr = e2.take_trailers()
+    assert_equal(tr.get("x-first").value(), Bytes.from_static("1"))
+    assert_equal(tr.get("x-second").value(), Bytes.from_static("2"))
+
+    assert_equal(p.step_body(buf, False, ev), H1_STEP_EOF)
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

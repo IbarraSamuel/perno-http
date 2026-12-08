@@ -1,0 +1,916 @@
+"""Server lifecycle tests: `!Send` shard-local `MakeService` & teardown ordering, `SharedMakeService`, multi-shard `serve_all_shards`, `ClosingHttpConnection`, `ArcConnectionInfo`, & `Extensions`."""
+
+from std.atomic import Atomic, Ordering
+from std.memory import (
+    Allocation,
+    Layout,
+    MutOpaquePointer,
+    MutPointer,
+    Pointer,
+    alloc,
+    dealloc,
+)
+from std.sys import CompilationTarget
+from std.testing import TestSuite, assert_equal, assert_false, assert_true
+from std.time import sleep
+
+from perno import sim_run
+from perno.bytes import Bytes
+from perno.core.duration import Duration
+from perno.core.stop import StopSource, StopToken
+from perno.core.traits import Send, Sync
+from perno.fiber.executor import CoreShard, FiberExecutor
+from perno.io.tcp import SockAddr, TcpListener, TcpStream
+from perno.io.traits import Io, IoGroup
+from perno.sched.runtime import (
+    EpollProactor,
+    FiberIo,
+    KqueueProactor,
+    Proactor,
+    Runtime,
+    RuntimeConfig,
+    SimProactor,
+)
+from perno.service import Service
+from perno.sync.primitives import LocalNotify
+from perno.sys.thread import Thread, pthread_self
+from perno_tls.acceptor import TlsAcceptor
+from perno_tls.certs import CertKeyPair, RootCertStore
+from perno_tls.config import (
+    TlsClientConfig,
+    TlsConfig,
+    TlsProtocolPreset,
+    TlsServerConfig,
+)
+from perno_tls.connector import TlsConnector
+
+from perno_http._compat import rebind_var
+from perno_http.body import Body
+from perno_http.connection_info import ArcConnectionInfo
+from perno_http.date_cache import DateCache
+from perno_http.error import HttpError
+from perno_http.extensions import Extensions
+from perno_http.request import Request
+from perno_http.response import Response
+from perno_http.server import ClosingHttpConnection, HttpServer
+from perno_http.server_config import ServerConfig
+from perno_http.service import MakeService, SharedMakeService, http_service_fn
+from perno_http.status import StatusCode
+from tests.support.test_certs import (
+    CA_CERT_PEM,
+    SERVER_KEY_PEM,
+    VALID_NOT_BEFORE_SECS,
+    server_chain_pem,
+)
+
+
+# ===-----------------------------------------------------------------------===#
+# !Send Shard-Local Service State (Non-Atomic Refcount & Thread Affinity Check)
+# ===-----------------------------------------------------------------------===#
+
+
+struct _LifecycleTracker(Defaultable, not Movable, Sync):
+    var shards_created: Atomic[Int]
+    var shards_destroyed: Atomic[Int]
+    var same_thread_ok: Atomic[Int]
+    var zero_inflight_ok: Atomic[Int]
+    var total_requests: Atomic[Int]
+
+    def __init__(out self):
+        self.shards_created = Atomic[Int](0)
+        self.shards_destroyed = Atomic[Int](0)
+        self.same_thread_ok = Atomic[Int](0)
+        self.zero_inflight_ok = Atomic[Int](0)
+        self.total_requests = Atomic[Int](0)
+
+
+struct _ShardLocalBox(Deinitable, Movable):
+    var refcount: Int  # Non-atomic: strictly !Send, single shard thread only!
+    var in_flight: Int
+    var shard_id: Int
+    var owner_tid: Int
+    var tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        shard_id: Int,
+        owner_tid: Int,
+        tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin],
+    ):
+        self.refcount = 1
+        self.in_flight = 0
+        self.shard_id = shard_id
+        self.owner_tid = owner_tid
+        self.tracker = tracker
+
+
+struct _ShardLocalService(Copyable, Deinitable, Movable, Service):
+    """Explicitly `!Send` shard-local service with non-atomic rc state."""
+
+    comptime Request = Request
+    comptime Response = Response
+    comptime Error = HttpError
+
+    var _box: Optional[MutPointer[_ShardLocalBox, MutUntrackedOrigin]]
+
+    def __init__(out self, box: MutPointer[_ShardLocalBox, MutUntrackedOrigin]):
+        self._box = Optional(box)
+
+    def __init__(out self, *, copy: Self):
+        self._box = copy._box
+        if case .some(bp) = self._box:
+            bp[].refcount += 1
+
+    def __init__(out self, *, deinit move: Self):
+        self._box = move._box
+
+    def __deinit__(deinit self):
+        if case .some(bp) = self._box:
+            bp[].refcount -= 1
+            if bp[].refcount == 0:
+                var cur_tid = Int(pthread_self())
+                if cur_tid == bp[].owner_tid:
+                    _ = (
+                        bp[]
+                        .tracker[]
+                        .same_thread_ok.fetch_add[ordering=Ordering.relaxed](1)
+                    )
+                if bp[].in_flight == 0:
+                    _ = (
+                        bp[]
+                        .tracker[]
+                        .zero_inflight_ok.fetch_add[ordering=Ordering.relaxed](
+                            1
+                        )
+                    )
+                _ = (
+                    bp[]
+                    .tracker[]
+                    .shards_destroyed.fetch_add[ordering=Ordering.release](1)
+                )
+                bp.unsafe_deinit_pointee()
+                dealloc(
+                    Allocation[_ShardLocalBox](
+                        unsafe_owned_ptr=bp,
+                        layout=Layout[_ShardLocalBox].single(),
+                    )
+                )
+
+    def call[
+        I: Io
+    ](
+        mut self, mut io: I, var req: Request, tok: StopToken
+    ) raises HttpError -> Response:
+        _ = tok
+        var bp = self._box.value()
+        bp[].in_flight += 1
+        try:
+            io.sleep(Duration.ns(200_000))
+        except:
+            pass
+        var sid = bp[].shard_id
+        var port = UInt16(0)
+        if case .some(ref ci) = req.connection_info:
+            port = ci.peer_addr().port()
+        _ = (
+            bp[]
+            .tracker[]
+            .total_requests.fetch_add[ordering=Ordering.relaxed](1)
+        )
+        bp[].in_flight -= 1
+        _ = req^
+        var msg = String("shard=", sid, ",peer_port=", port)
+        return Response(
+            status=StatusCode.OK,
+            body=Body.full(Bytes.copy_from(msg.as_bytes())),
+        )
+
+
+struct _ShardLocalMakeService(MakeService, Movable, Sync):
+    comptime Svc = _ShardLocalService
+
+    var tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin]
+
+    def __init__(
+        out self, tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin]
+    ):
+        self.tracker = tracker
+
+    def make_service(mut self, shard_idx: Int) raises -> _ShardLocalService:
+        var a = alloc(Layout[_ShardLocalBox].single())
+        var bp = a^.unsafe_leak()
+        var tid = Int(pthread_self())
+        bp.unsafe_write(_ShardLocalBox(shard_idx, tid, self.tracker))
+        _ = self.tracker[].shards_created.fetch_add[ordering=Ordering.release](
+            1
+        )
+        return _ShardLocalService(bp)
+
+
+# ===-----------------------------------------------------------------------===#
+# Multi-Shard `serve_all_shards` + `!Send` MakeService & Shutdown Teardown
+# ===-----------------------------------------------------------------------===#
+
+
+struct _ClientThreadArg[P: Proactor](not Movable):
+    var rt_ptr: MutPointer[Runtime[Self.P], MutUntrackedOrigin]
+    var bound_addr_ptr: MutPointer[SockAddr, MutUntrackedOrigin]
+    var ready_ptr: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var ok_count: Atomic[Int]
+
+    def __init__(
+        out self,
+        rt_ptr: MutPointer[Runtime[Self.P], MutUntrackedOrigin],
+        bound_addr_ptr: MutPointer[SockAddr, MutUntrackedOrigin],
+        ready_ptr: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+    ):
+        self.rt_ptr = rt_ptr
+        self.bound_addr_ptr = bound_addr_ptr
+        self.ready_ptr = ready_ptr
+        self.ok_count = Atomic[Int](0)
+
+
+struct _CliTaskArg[P: Proactor](Deinitable, Movable):
+    var cid: Int
+    var addr: SockAddr
+    var ok_count: MutPointer[Atomic[Int], MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        cid: Int,
+        addr: SockAddr,
+        ok_count: MutPointer[Atomic[Int], MutUntrackedOrigin],
+    ):
+        self.cid = cid
+        self.addr = addr.copy()
+        self.ok_count = ok_count
+
+
+def _cli_task_entry[
+    P: Proactor
+](mut cio: FiberIo[P], var a: _CliTaskArg[P]) raises:
+    var tcp = TcpStream.connect(cio, a.addr)
+    with tcp^.closing(cio) as c:
+        var req_s = String(
+            "GET /ping-",
+            a.cid,
+            " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        _ = c[].send_all(cio, req_s.as_bytes())
+        var out = List[UInt8]()
+        var buf = List[UInt8](capacity=2048)
+        buf.resize(2048, UInt8(0))
+        while True:
+            var n = c[].read(cio, Span(buf))
+            if n <= 0:
+                break
+            for i in range(n):
+                out.append(buf[i])
+        var wire = String(from_utf8_lossy=Span(out))
+        if Bool(wire.find("shard=")) and Bool(wire.find("peer_port=")):
+            _ = a.ok_count[].fetch_add[ordering=Ordering.relaxed](1)
+
+
+def _client_driver_entry[
+    P: Proactor
+](arg_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> MutOpaquePointer[
+    MutUntrackedOrigin
+]:
+    var arg = arg_opaque.unsafe_bitcast[_ClientThreadArg[P]]()
+    while arg[].ready_ptr[].load[ordering=Ordering.acquire]() == 0:
+        sleep(0.0005)
+    var addr = arg[].bound_addr_ptr[].copy()
+    var ok_ptr = Pointer(to=arg[].ok_count).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    try:
+        var cli_shard = CoreShard[P]()
+        var cli_exec = FiberExecutor(cli_shard)
+
+        def _run_clients(mut io: FiberIo[P]) raises {imm addr, imm ok_ptr}:
+            var grp = IoGroup.for_io(io)
+            for idx in range(6):
+                grp.spawn(
+                    io,
+                    _CliTaskArg[P](idx, addr, ok_ptr),
+                    _cli_task_entry[P],
+                    usable_stack_bytes=128 * 1024,
+                )
+            grp^.wait_all_raising(io)
+
+        cli_exec.run_fiber(_run_clients)
+    except:
+        pass
+
+    arg[].rt_ptr[].request_stop()
+    return MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+
+
+def test_multishard_serve_all_shards_and_nonsend_make_service_teardown() raises:
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else EpollProactor
+    with Runtime[P](
+        RuntimeConfig(num_p_shards=2, enable_heartbeat=False)
+    ) as rt:
+        var tracker = _LifecycleTracker()
+        var make = _ShardLocalMakeService(
+            Pointer(to=tracker).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        var srv = HttpServer(ServerConfig())
+        var bound_addr = SockAddr()
+        var ready = Atomic[UInt8](0)
+
+        var cli_arg = _ClientThreadArg[P](
+            Pointer(to=rt[]).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        var th = Thread.spawn(
+            _client_driver_entry[P],
+            Pointer(to=cli_arg)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+
+        srv.serve_all_shards(
+            rt[],
+            SockAddr.localhost(0),
+            make,
+            on_bound=Optional(
+                Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin]()
+            ),
+            ready_flag=Optional(
+                Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin]()
+            ),
+        )
+        _ = th.join()
+        _ = th^
+
+        assert_equal(cli_arg.ok_count.load[ordering=Ordering.acquire](), 6)
+        assert_equal(
+            tracker.total_requests.load[ordering=Ordering.acquire](), 6
+        )
+        assert_equal(
+            tracker.shards_created.load[ordering=Ordering.acquire](), 2
+        )
+        assert_equal(
+            tracker.shards_destroyed.load[ordering=Ordering.acquire](), 2
+        )
+        assert_equal(
+            tracker.same_thread_ok.load[ordering=Ordering.acquire](), 2
+        )
+        assert_equal(
+            tracker.zero_inflight_ok.load[ordering=Ordering.acquire](), 2
+        )
+
+
+# ===-----------------------------------------------------------------------===#
+# SharedMakeService + FnService Smoke Test
+# ===-----------------------------------------------------------------------===#
+
+
+def _ok_fn(var req: Request) -> Response:
+    var p = String(from_utf8_lossy=req.uri.path().as_span())
+    _ = req^
+    var msg = String("shared:", p)
+    return Response(
+        status=StatusCode.OK,
+        body=Body.full(Bytes.copy_from(msg.as_bytes())),
+    )
+
+
+def svc_call_helper[
+    I: Io, S: Service & Deinitable
+](mut io: I, var svc: S, var req: Request) raises -> Response where (
+    S.Request == Request and S.Response == Response and S.Error == HttpError
+):
+    var s = svc^
+    try:
+        var raw = s.call(io, rebind_var[S.Request](req^), StopToken())
+        return rebind_var[Response](raw^)
+    except err:
+        var herr = rebind_var[HttpError](err^)
+        raise Error(String(herr))
+
+
+def test_shared_make_service_and_fn_service() raises:
+    def _sim_entry(mut io: FiberIo[SimProactor]) raises:
+        var sms = SharedMakeService(http_service_fn(_ok_fn))
+        var svc0 = sms.make_service(0)
+        var svc1 = sms.make_service(1)
+        _ = sms^
+        var resp0 = svc_call_helper(io, svc0^, Request.get("/ok"))
+        var body0 = resp0.body.as_bytes()
+        assert_true(Bool(body0))
+        assert_equal(
+            String(from_utf8_lossy=body0.value().as_span()), "shared:/ok"
+        )
+        var resp1 = svc_call_helper(io, svc1^, Request.get("/ok2"))
+        var body1 = resp1.body.as_bytes()
+        assert_true(Bool(body1))
+        assert_equal(
+            String(from_utf8_lossy=body1.value().as_span()), "shared:/ok2"
+        )
+
+    _ = sim_run(_sim_entry, seed=40, strict_fds=True)
+
+
+# ===-----------------------------------------------------------------------===#
+# ClosingHttpConnection, ArcConnectionInfo (PeerAddr + TLS), & Extensions
+# ===-----------------------------------------------------------------------===#
+
+
+@fieldwise_init
+struct _ExtTag(Copyable, Deinitable, Movable, Send):
+    var label: String
+
+
+@fieldwise_init
+struct _ConnInfoAndExtService(Copyable, Deinitable, Movable, Service):
+    comptime Request = Request
+    comptime Response = Response
+    comptime Error = HttpError
+
+    def call[
+        I: Io
+    ](
+        mut self, mut io: I, var req: Request, tok: StopToken
+    ) raises HttpError -> Response:
+        _ = io
+        _ = tok
+        _ = req.extensions.insert(_ExtTag("checked"))
+        var ext_ok = False
+        if case .some(ref tag) = req.extensions.get[_ExtTag]():
+            ext_ok = tag[].label == "checked"
+
+        var port = UInt16(0)
+        var is_tls = False
+        var alpn = String("none")
+        if case .some(ref ci) = req.connection_info:
+            port = ci.peer_addr().port()
+            is_tls = ci.is_tls()
+            if case .some(ref a) = ci.alpn():
+                alpn = a
+
+        _ = req^
+        var msg = String(
+            "ext=",
+            ext_ok,
+            ",port_nz=",
+            port > 0,
+            ",tls=",
+            is_tls,
+            ",alpn=",
+            alpn,
+        )
+        return Response(
+            status=StatusCode.OK,
+            body=Body.full(Bytes.copy_from(msg.as_bytes())),
+        )
+
+
+struct _PlainAcceptArg(Deinitable, Movable):
+    var l: TcpListener
+    var svc: MutPointer[_ConnInfoAndExtService, MutUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var cfg: MutPointer[ServerConfig, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        var l: TcpListener,
+        svc: MutPointer[_ConnInfoAndExtService, MutUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        cfg: MutPointer[ServerConfig, MutUntrackedOrigin],
+    ):
+        self.l = l^
+        self.svc = svc
+        self.dc = dc
+        self.cfg = cfg
+
+    def into_listener(deinit self) -> TcpListener:
+        return self.l^
+
+
+def _plain_accept_entry(
+    mut sio: FiberIo[SimProactor], var a: _PlainAcceptArg
+) raises:
+    var svcp = a.svc
+    var dcp = a.dc
+    var cfgp = a.cfg
+    var l = a^.into_listener()
+    with l^.closing(sio) as lc:
+        var tcp1 = lc[].accept_resilient(sio)
+        var ch1 = ClosingHttpConnection.from_tcp(sio, tcp1^)
+        ch1^.serve(svcp[], dcp[], cfgp[])
+
+        var tcp2 = lc[].accept_resilient(sio)
+        var ch2 = ClosingHttpConnection.from_tcp(sio, tcp2^)
+        ch2^.close()
+
+
+struct _TlsAcceptArg(Deinitable, Movable):
+    var l: TcpListener
+    var acc: MutPointer[TlsAcceptor, MutUntrackedOrigin]
+    var svc: MutPointer[_ConnInfoAndExtService, MutUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var cfg: MutPointer[ServerConfig, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        var l: TcpListener,
+        acc: MutPointer[TlsAcceptor, MutUntrackedOrigin],
+        svc: MutPointer[_ConnInfoAndExtService, MutUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        cfg: MutPointer[ServerConfig, MutUntrackedOrigin],
+    ):
+        self.l = l^
+        self.acc = acc
+        self.svc = svc
+        self.dc = dc
+        self.cfg = cfg
+
+    def into_listener(deinit self) -> TcpListener:
+        return self.l^
+
+
+def _tls_accept_entry(
+    mut sio: FiberIo[SimProactor], var a: _TlsAcceptArg
+) raises:
+    var accp = a.acc
+    var svcp = a.svc
+    var dcp = a.dc
+    var cfgp = a.cfg
+    var l = a^.into_listener()
+    with l^.closing(sio) as lc:
+        var raw = lc[].accept_resilient(sio)
+        var tls = accp[].accept(sio, raw^)
+        var ch = ClosingHttpConnection.from_tls(sio, tls^)
+        ch^.serve(svcp[], dcp[], cfgp[])
+
+
+def test_closing_http_connection_conn_info_and_extensions() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises:
+        var p = io.proactor_ptr()
+        var cur_ns = p[].wall_now_ns()
+        p[].set_wall_clock_skew_ns(
+            Int64(VALID_NOT_BEFORE_SECS + 10_000) * 1_000_000_000 - cur_ns
+        )
+        var dc = DateCache()
+        var svc = _ConnInfoAndExtService()
+        var cfg = ServerConfig()
+
+        # 1. Plaintext ClosingHttpConnection.from_tcp().serve(...)
+        var listener = TcpListener.bind(io, SockAddr.localhost(0))
+        var addr = listener.local_addr()
+        var grp = IoGroup.for_io(io)
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var cfg_ptr = Pointer(to=cfg).unsafe_origin_cast[MutUntrackedOrigin]()
+
+        grp.spawn(
+            io,
+            _PlainAcceptArg(listener^, svc_ptr, dc_ptr, cfg_ptr),
+            _plain_accept_entry,
+            usable_stack_bytes=256 * 1024,
+        )
+
+        var c1 = TcpStream.connect(io, addr)
+        with c1^.closing(io) as client:
+            _ = client[].send_all(
+                io,
+                "GET /ci HTTP/1.1\r\nHost: localhost\r\nConnection:"
+                " close\r\n\r\n".as_bytes(),
+            )
+            var out = List[UInt8]()
+            var buf = List[UInt8](capacity=2048)
+            buf.resize(2048, UInt8(0))
+            while True:
+                var n = client[].read(io, Span(buf))
+                if n <= 0:
+                    break
+                for i in range(n):
+                    out.append(buf[i])
+            var wire = String(from_utf8_lossy=Span(out))
+            assert_true(
+                Bool(wire.find("ext=True,port_nz=True,tls=False,alpn=none"))
+            )
+
+        var c2 = TcpStream.connect(io, addr)
+        with c2^.closing(io) as client2:
+            var buf2 = List[UInt8](capacity=64)
+            buf2.resize(64, UInt8(0))
+            var n2 = client2[].read(io, Span(buf2))
+            assert_equal(n2, 0)
+
+        _ = grp^.wait_all(io)
+
+        # 2. TLS ClosingHttpConnection.from_tls().serve(...)
+        var cert = CertKeyPair.from_pem_bytes(
+            server_chain_pem().as_bytes(), SERVER_KEY_PEM.as_bytes()
+        )
+        var alpn1 = List[String]()
+        alpn1.append("http/1.1")
+        var acc = TlsAcceptor(
+            TlsServerConfig(
+                cert^,
+                tls_config=TlsConfig(
+                    preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                    alpn_protocols=alpn1^,
+                ),
+            )
+        )
+        var store = RootCertStore.empty()
+        _ = store.add_pem_bytes(CA_CERT_PEM.as_bytes())
+        var alpn2 = List[String]()
+        alpn2.append("http/1.1")
+        var conn = TlsConnector(
+            TlsClientConfig(
+                root_store=Optional(store^),
+                tls_config=TlsConfig(
+                    preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                    alpn_protocols=alpn2^,
+                ),
+            )
+        )
+
+        var tl = TcpListener.bind(io, SockAddr.localhost(0))
+        var taddr = tl.local_addr()
+        var tgrp = IoGroup.for_io(io)
+        var acc_ptr = Pointer(to=acc).unsafe_origin_cast[MutUntrackedOrigin]()
+        tgrp.spawn(
+            io,
+            _TlsAcceptArg(tl^, acc_ptr, svc_ptr, dc_ptr, cfg_ptr),
+            _tls_accept_entry,
+            usable_stack_bytes=256 * 1024,
+        )
+
+        var rtcp = TcpStream.connect(io, taddr)
+        var ctls = conn.connect(io, rtcp^, "localhost", taddr.port())
+        with ctls^.closing(io) as client3:
+            client3[].write_all(
+                io,
+                "GET /tlsci HTTP/1.1\r\nHost: localhost\r\nConnection:"
+                " close\r\n\r\n".as_bytes(),
+            )
+            var out3 = List[UInt8]()
+            var buf3 = List[UInt8](capacity=2048)
+            buf3.resize(2048, UInt8(0))
+            while True:
+                var n = client3[].read(io, Span(buf3))
+                if n <= 0:
+                    break
+                for i in range(n):
+                    out3.append(buf3[i])
+            var wire3 = String(from_utf8_lossy=Span(out3))
+            assert_true(
+                Bool(wire3.find("ext=True,port_nz=True,tls=True,alpn=http/1.1"))
+            )
+
+        _ = tgrp^.wait_all(io)
+        _ = acc^
+        _ = svc^
+        _ = dc^
+        _ = cfg^
+
+    _ = sim_run(_entry, seed=41, strict_fds=True)
+
+
+# ===-----------------------------------------------------------------------===#
+# Regression Tests: h2c Sniff Stop/Timeout & H1 In-Flight Stop Drain
+# ===-----------------------------------------------------------------------===#
+
+
+@fieldwise_init
+struct _SlowDrainH1Service(Copyable, Deinitable, Movable, Service):
+    comptime Request = Request
+    comptime Response = Response
+    comptime Error = HttpError
+
+    var entered: MutPointer[LocalNotify, MutUntrackedOrigin]
+    var hold_ms: Int
+
+    def call[
+        I: Io
+    ](
+        mut self, mut io: I, var req: Request, tok: StopToken
+    ) raises HttpError -> Response:
+        _ = tok
+        self.entered[].notify_one()
+        try:
+            io.sleep(Duration.ms(self.hold_ms))
+        except:
+            pass
+        _ = req^
+        return Response(
+            status=StatusCode.OK,
+            body=Body.full(Bytes.copy_from("h1-drained".as_bytes())),
+        )
+
+
+struct _H1SrvSpawnArg(Deinitable, Movable):
+    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var listener: TcpListener
+    var svc: MutPointer[_SlowDrainH1Service, MutUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var tok: StopToken
+
+    def __init__(
+        out self,
+        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        var listener: TcpListener,
+        svc: MutPointer[_SlowDrainH1Service, MutUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        tok: StopToken,
+    ):
+        self.srv = srv
+        self.listener = listener^
+        self.svc = svc
+        self.dc = dc
+        self.tok = tok.copy()
+
+    def into_listener(deinit self) -> TcpListener:
+        return self.listener^
+
+
+def _h1_drain_srv_entry(
+    mut sio: FiberIo[SimProactor], var a: _H1SrvSpawnArg
+) raises:
+    var srvp = a.srv
+    var svcp = a.svc
+    var dcp = a.dc
+    var tok = a.tok.copy()
+    srvp[].serve_listener(
+        sio,
+        a^.into_listener(),
+        svcp[],
+        dcp[],
+        tok,
+        usable_stack_bytes=256 * 1024,
+    )
+
+
+def test_h2c_sniff_stop_and_header_read_timeout() raises:
+    def _entry_timeout(mut io: FiberIo[SimProactor]) raises:
+        var cfg = ServerConfig(
+            header_read_timeout=Optional(Duration.ms(25)),
+            enable_h1=True,
+            enable_h2=True,
+            enable_h2c_prior_knowledge=True,
+        )
+        var srv = HttpServer(cfg^)
+        var n_dummy = LocalNotify()
+        var svc = _SlowDrainH1Service(
+            Pointer(to=n_dummy).unsafe_origin_cast[MutUntrackedOrigin](), 0
+        )
+        var dc = DateCache()
+        var listener = TcpListener.bind(io, SockAddr.localhost(0))
+        var addr = listener.local_addr()
+        var stop_src = StopSource()
+        var tok = stop_src.token()
+        var grp = IoGroup.for_io(io)
+        grp.spawn(
+            io,
+            _H1SrvSpawnArg(
+                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                listener^,
+                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                tok,
+            ),
+            _h1_drain_srv_entry,
+            usable_stack_bytes=256 * 1024,
+        )
+
+        # Idle plaintext client sends nothing -> header_read_timeout closes it.
+        var c = TcpStream.connect(io, addr)
+        with c^.closing(io) as client:
+            var buf = List[UInt8](capacity=64)
+            buf.resize(64, UInt8(0))
+            var n = client[].read(io, Span(buf))
+            assert_equal(n, 0)
+
+        _ = stop_src.request_stop(io.worker())
+        _ = grp^.wait_all(io)
+        _ = srv^
+        _ = svc^
+        _ = dc^
+        _ = tok^
+        _ = n_dummy^
+
+    _ = sim_run(_entry_timeout, seed=42, strict_fds=True)
+
+    def _entry_stop(mut io: FiberIo[SimProactor]) raises:
+        var cfg = ServerConfig(
+            header_read_timeout=Optional(Duration.secs(30)),
+            enable_h1=True,
+            enable_h2=True,
+            enable_h2c_prior_knowledge=True,
+        )
+        var srv = HttpServer(cfg^)
+        var n_dummy = LocalNotify()
+        var svc = _SlowDrainH1Service(
+            Pointer(to=n_dummy).unsafe_origin_cast[MutUntrackedOrigin](), 0
+        )
+        var dc = DateCache()
+        var listener = TcpListener.bind(io, SockAddr.localhost(0))
+        var addr = listener.local_addr()
+        var stop_src = StopSource()
+        var tok = stop_src.token()
+        var grp = IoGroup.for_io(io)
+        grp.spawn(
+            io,
+            _H1SrvSpawnArg(
+                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                listener^,
+                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                tok,
+            ),
+            _h1_drain_srv_entry,
+            usable_stack_bytes=256 * 1024,
+        )
+
+        # Idle plaintext client blocked in h2c sniff -> StopToken unblocks shutdown immediately.
+        var c = TcpStream.connect(io, addr)
+        io.sleep(Duration.ms(5))
+        var t0 = io.io_now_ns()
+        _ = stop_src.request_stop(io.worker())
+        _ = grp^.wait_all(io)
+        var elapsed_ns = io.io_now_ns() - t0
+        assert_true(elapsed_ns < UInt64(1_000_000_000))
+        c^.close(io)
+        _ = srv^
+        _ = svc^
+        _ = dc^
+        _ = tok^
+        _ = n_dummy^
+
+    _ = sim_run(_entry_stop, seed=43, strict_fds=True)
+
+
+def test_h1_inflight_response_finishes_on_stop_drain() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises:
+        var cfg = ServerConfig(
+            graceful_shutdown_timeout=Duration.secs(2),
+            enable_h1=True,
+            enable_h2=True,
+            enable_h2c_prior_knowledge=True,
+        )
+        var srv = HttpServer(cfg^)
+        var entered = LocalNotify()
+        var svc = _SlowDrainH1Service(
+            Pointer(to=entered).unsafe_origin_cast[MutUntrackedOrigin](), 25
+        )
+        var dc = DateCache()
+        var listener = TcpListener.bind(io, SockAddr.localhost(0))
+        var addr = listener.local_addr()
+        var stop_src = StopSource()
+        var tok = stop_src.token()
+        var grp = IoGroup.for_io(io)
+        grp.spawn(
+            io,
+            _H1SrvSpawnArg(
+                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                listener^,
+                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                tok,
+            ),
+            _h1_drain_srv_entry,
+            usable_stack_bytes=256 * 1024,
+        )
+
+        var c = TcpStream.connect(io, addr)
+        with c^.closing(io) as client:
+            _ = client[].send_all(
+                io, "GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n".as_bytes()
+            )
+            _ = io.async_op(entered.notified())
+            _ = stop_src.request_stop(io.worker())
+
+            var out = List[UInt8]()
+            var buf = List[UInt8](capacity=2048)
+            buf.resize(2048, UInt8(0))
+            while True:
+                var n = client[].read(io, Span(buf))
+                if n <= 0:
+                    break
+                for i in range(n):
+                    out.append(buf[i])
+            var wire = String(from_utf8_lossy=Span(out))
+            assert_true(Bool(wire.find("HTTP/1.1 200")))
+            assert_true(Bool(wire.find("connection: close")))
+            assert_true(Bool(wire.find("h1-drained")))
+
+        _ = grp^.wait_all(io)
+        _ = srv^
+        _ = svc^
+        _ = dc^
+        _ = tok^
+        _ = entered^
+
+    _ = sim_run(_entry, seed=44, strict_fds=True)
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

@@ -1,0 +1,25 @@
+# Pixi environments
+.pixi/
+
+# Compiled binaries, libraries, packages, and intermediate outputs
+*.o
+*.a
+*.so
+*.dylib
+*.ll
+*.bc
+*.mojoc
+*.mojopkg
+*.conda
+*.dSYM/
+package/
+dist-conda/
+output/
+bench/rust/target/
+
+# Python / OS / editor artifacts
+__pycache__/
+*.py[cod]
+.DS_Store
+*.swp
+*~
