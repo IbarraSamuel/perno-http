@@ -1,0 +1,700 @@
+"""Strict `alloc_spy == 0` gate for steady-state HTTP/1.1 and HTTP/2 request/response loops.
+
+Verifies zero OS heap allocations (`count() == 0`, `thread_count() == 0`) on
+steady-state plaintext paths, and zero non-WPACKET allocations
+(`non_wpacket_count() == 0` with bounded OpenSSL 3.x 40B `WPACKET` count) on
+TLS 1.3 paths across >= 500 request/response rounds after connection warmup:
+  1. Plaintext HTTP/1.1 keep-alive (`HttpClient` + `HttpServer`) and pipelined batch
+  2. Plaintext `h2c` prior-knowledge HTTP/2 (`HttpClient` + `HttpServer`)
+  3. TLS 1.3 ALPN `http/1.1` (`HttpClient` + `HttpServer`)
+  4. TLS 1.3 ALPN `h2` (`HttpClient` + `HttpServer`)
+"""
+
+from std.collections import Array, List
+from std.memory import MutPointer, Pointer
+from std.testing import TestSuite, assert_equal, assert_true
+
+from perno import (
+    Duration,
+    FiberIo,
+    RuntimeConfig,
+    SockAddr,
+    StopSource,
+    StopToken,
+    TcpListener,
+    TcpStream,
+)
+from perno.bytes import Bytes
+from perno.io.traits import Io, IoGroup
+from perno.sched import RuntimeApp
+from perno.spi import Proactor, Runtime, with_default_runtime
+from perno_tls import (
+    CertKeyPair,
+    RootCertStore,
+    SessionCacheConfig,
+    SessionCacheMode,
+    TlsAcceptor,
+    TlsClientConfig,
+    TlsConfig,
+    TlsConnector,
+    TlsProtocolPreset,
+    TlsServerConfig,
+)
+
+from perno_http import (
+    Body,
+    ClientBuilder,
+    DateCache,
+    HttpClient,
+    HttpError,
+    HttpServer,
+    Method,
+    Request,
+    Response,
+    ServerConfig,
+    StatusCode,
+    Uri,
+    http_service_fn,
+)
+from tests.support.alloc_spy_guard import AllocSpy
+from tests.support.test_certs import (
+    CA_CERT_PEM,
+    SERVER_KEY_PEM,
+    server_chain_pem,
+)
+
+
+comptime _WARMUP_ROUNDS: Int = 32
+comptime _MEASURED_ROUNDS: Int = 500
+
+
+def _zero_alloc_handler(var req: Request) -> Response:
+    _ = req^
+    return Response(
+        status=StatusCode.OK,
+        body=Body.from_static("ok"),
+    )
+
+
+struct _AllocSrvArg(Deinitable, Movable):
+    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var listener: TcpListener
+    var svc: MutPointer[
+        type_of(http_service_fn(_zero_alloc_handler)), MutUntrackedOrigin
+    ]
+    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var tok: StopToken
+
+    def __init__(
+        out self,
+        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        var listener: TcpListener,
+        svc: MutPointer[
+            type_of(http_service_fn(_zero_alloc_handler)), MutUntrackedOrigin
+        ],
+        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        tok: StopToken,
+    ):
+        self.srv = srv
+        self.listener = listener^
+        self.svc = svc
+        self.dc = dc
+        self.tok = tok.copy()
+
+    def into_listener(deinit self) -> TcpListener:
+        return self.listener^
+
+
+def _alloc_srv_entry[
+    P: Proactor
+](mut io: FiberIo[P], var a: _AllocSrvArg) raises:
+    var srvp = a.srv
+    var svcp = a.svc
+    var dcp = a.dc
+    var tok = a.tok.copy()
+    srvp[].serve_listener(
+        io,
+        a^.into_listener(),
+        svcp[],
+        dcp[],
+        tok,
+        usable_stack_bytes=256 * 1024,
+    )
+
+
+struct _H2BatchArg(Copyable, Deinitable, Movable):
+    var client: MutPointer[HttpClient, MutUntrackedOrigin]
+    var uri: Uri
+
+    def __init__(
+        out self,
+        client: MutPointer[HttpClient, MutUntrackedOrigin],
+        uri: Uri,
+    ):
+        self.client = client
+        self.uri = uri.copy()
+
+
+def _h2_batch_one[P: Proactor](mut io: FiberIo[P], var a: _H2BatchArg) raises:
+    var req = Request(method=Method.GET, uri=a.uri.copy())
+    var resp = a.client[].send(io, req^)
+    assert_equal(resp.status, StatusCode.OK)
+    var b = resp.take_body().collect(io)
+    _ = b^
+    _ = resp^
+
+
+def _make_tls_acceptor(alpn_proto: String) raises -> TlsAcceptor:
+    var chain = server_chain_pem()
+    var alpn = List[String]()
+    alpn.append(alpn_proto)
+    var cfg = TlsServerConfig(
+        CertKeyPair.from_pem_bytes(chain.as_bytes(), SERVER_KEY_PEM.as_bytes()),
+        tls_config=TlsConfig(
+            preset=TlsProtocolPreset.TLS_1_3_ONLY,
+            alpn_protocols=alpn^,
+        ),
+    )
+    return TlsAcceptor(cfg^)
+
+
+def _make_tls_connector(alpn_proto: String) raises -> TlsConnector:
+    var roots = RootCertStore.empty()
+    _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
+    var alpn = List[String]()
+    alpn.append(alpn_proto)
+    var cfg = TlsClientConfig(
+        root_store=Optional(roots^),
+        session_cache=SessionCacheConfig(mode=SessionCacheMode.SHARD_LOCAL),
+        tls_config=TlsConfig(
+            preset=TlsProtocolPreset.TLS_1_3_ONLY,
+            alpn_protocols=alpn^,
+        ),
+    )
+    return TlsConnector(cfg^)
+
+
+def test_alloc_spy_probe_interception() raises:
+    var spy = AllocSpy()
+    if not spy.active:
+        return
+    spy.reset()
+    var probe = List[UInt8](capacity=64)
+    probe.append(UInt8(1))
+    assert_true(
+        spy.count() > UInt64(0),
+        "alloc_spy must intercept heap allocations when active",
+    )
+    _ = probe^
+
+
+def _run_plain_h1_keepalive[
+    P: Proactor
+](
+    mut rt: Runtime[P],
+    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+) raises -> Bool:
+    def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
+        var srv = HttpServer(ServerConfig())
+        var svc = http_service_fn(_zero_alloc_handler)
+        var dc = DateCache()
+        var listener = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr = listener.local_addr()
+        var stop_src = StopSource()
+        var tok = stop_src.token()
+        var grp = IoGroup.for_io(io)
+
+        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+
+        grp.spawn(
+            io,
+            _AllocSrvArg(srv_ptr, listener^, svc_ptr, dc_ptr, tok),
+            _alloc_srv_entry[P],
+            usable_stack_bytes=256 * 1024,
+        )
+
+        var cli = ClientBuilder().http1_only().build_local(io)
+        with cli^.closing(io) as c:
+            var url_str = String("http://127.0.0.1:", addr.port(), "/h1")
+            var uri = Uri.parse(Bytes.copy_from(url_str.as_bytes()))
+
+            for _ in range(_WARMUP_ROUNDS):
+                var req = Request(method=Method.GET, uri=uri.copy())
+                var resp = c.send(io, req^)
+                assert_equal(resp.status, StatusCode.OK)
+                var b = resp.take_body().collect(io)
+                _ = b^
+                _ = resp^
+
+            if spy_ptr[].active:
+                spy_ptr[].reset()
+
+            for _ in range(_MEASURED_ROUNDS):
+                var req = Request(method=Method.GET, uri=uri.copy())
+                var resp = c.send(io, req^)
+                assert_equal(resp.status, StatusCode.OK)
+                var b = resp.take_body().collect(io)
+                _ = b^
+                _ = resp^
+
+            if spy_ptr[].active:
+                var cnt = spy_ptr[].count()
+                var tcnt = spy_ptr[].thread_count()
+                if cnt != UInt64(0) or tcnt != UInt64(0):
+                    spy_ptr[].dump_recent()
+                assert_equal(
+                    cnt,
+                    UInt64(0),
+                    "Plaintext H1.1 keep-alive steady-state must hit 0 allocs",
+                )
+                assert_equal(
+                    tcnt,
+                    UInt64(0),
+                    (
+                        "Plaintext H1.1 keep-alive steady-state must hit 0"
+                        " thread allocs"
+                    ),
+                )
+            _ = uri^
+
+        _ = stop_src.request_stop(io.worker())
+        _ = grp^.wait_all(io)
+        _ = tok^
+        _ = srv^
+        _ = svc^
+        _ = dc^
+        return True
+
+    return rt.run_fiber(_entry)
+
+
+def _run_plain_h1_pipelined[
+    P: Proactor
+](
+    mut rt: Runtime[P],
+    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+) raises -> Bool:
+    def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
+        var srv = HttpServer(ServerConfig())
+        var svc = http_service_fn(_zero_alloc_handler)
+        var dc = DateCache()
+        var listener = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr = listener.local_addr()
+        var stop_src = StopSource()
+        var tok = stop_src.token()
+        var grp = IoGroup.for_io(io)
+
+        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+
+        grp.spawn(
+            io,
+            _AllocSrvArg(srv_ptr, listener^, svc_ptr, dc_ptr, tok),
+            _alloc_srv_entry[P],
+            usable_stack_bytes=256 * 1024,
+        )
+
+        var tcp = TcpStream.connect(io, addr)
+        with tcp^.closing(io) as conn:
+            # 4 pipelined requests per batch * 125 batches = 500 requests
+            var batch_req = Bytes.from_static(
+                "GET /p1 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                "GET /p2 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                "GET /p3 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                "GET /p4 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            var rx = Array[UInt8, 4096](fill=UInt8(0))
+
+            def _drain_4_resps(
+                mut io3: FiberIo[P],
+                mut s: TcpStream,
+                mut buf: Array[UInt8, 4096],
+            ) raises:
+                var seen = 0
+                var w1 = UInt8(0)
+                var w2 = UInt8(0)
+                var w3 = UInt8(0)
+                var w4 = UInt8(0)
+                while seen < 4:
+                    var n = s.read(io3, Span(buf))
+                    assert_true(n > 0)
+                    for i in range(n):
+                        var b = buf[i]
+                        if (
+                            w1 == UInt8(10)
+                            and w2 == UInt8(13)
+                            and w3 == UInt8(10)
+                            and w4 == UInt8(ord("o"))
+                            and b == UInt8(ord("k"))
+                        ):
+                            seen += 1
+                        w1 = w2
+                        w2 = w3
+                        w3 = w4
+                        w4 = b
+
+            for _ in range(8):
+                _ = conn[].send_all(io, batch_req.as_span())
+                _drain_4_resps(io, conn[], rx)
+
+            if spy_ptr[].active:
+                spy_ptr[].reset()
+
+            for _ in range(125):
+                _ = conn[].send_all(io, batch_req.as_span())
+                _drain_4_resps(io, conn[], rx)
+
+            if spy_ptr[].active:
+                var cnt = spy_ptr[].count()
+                var tcnt = spy_ptr[].thread_count()
+                if cnt != UInt64(0) or tcnt != UInt64(0):
+                    spy_ptr[].dump_recent()
+                assert_equal(
+                    cnt,
+                    UInt64(0),
+                    "Plaintext H1.1 pipelined steady-state must hit 0 allocs",
+                )
+                assert_equal(tcnt, UInt64(0))
+
+        _ = stop_src.request_stop(io.worker())
+        _ = grp^.wait_all(io)
+        _ = tok^
+        _ = srv^
+        _ = svc^
+        _ = dc^
+        return True
+
+    return rt.run_fiber(_entry)
+
+
+def _run_plain_h2c_multiplexed[
+    P: Proactor
+](
+    mut rt: Runtime[P],
+    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+) raises -> Bool:
+    def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
+        var srv = HttpServer(ServerConfig())
+        var svc = http_service_fn(_zero_alloc_handler)
+        var dc = DateCache()
+        var listener = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr = listener.local_addr()
+        var stop_src = StopSource()
+        var tok = stop_src.token()
+        var grp = IoGroup.for_io(io)
+
+        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+
+        grp.spawn(
+            io,
+            _AllocSrvArg(srv_ptr, listener^, svc_ptr, dc_ptr, tok),
+            _alloc_srv_entry[P],
+            usable_stack_bytes=256 * 1024,
+        )
+
+        var cli = ClientBuilder().http2_prior_knowledge().build_local(io)
+        with cli^.closing(io) as c:
+            var url_str = String("http://127.0.0.1:", addr.port(), "/h2c")
+            var uri = Uri.parse(Bytes.copy_from(url_str.as_bytes()))
+            var c_ptr = c._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+
+            def _batch_4(
+                mut io3: FiberIo[P],
+                cptr: MutPointer[HttpClient, MutUntrackedOrigin],
+                ref u: Uri,
+            ) raises:
+                var cgrp = IoGroup.for_io(io3)
+                for _ in range(4):
+                    cgrp.spawn(
+                        io3,
+                        _H2BatchArg(cptr, u),
+                        _h2_batch_one[P],
+                        usable_stack_bytes=256 * 1024,
+                    )
+                cgrp^.wait_all_raising(io3)
+
+            for _ in range(8):
+                _batch_4(io, c_ptr, uri)
+
+            if spy_ptr[].active:
+                spy_ptr[].reset()
+
+            for _ in range(125):
+                _batch_4(io, c_ptr, uri)
+
+            if spy_ptr[].active:
+                var cnt = spy_ptr[].count()
+                var tcnt = spy_ptr[].thread_count()
+                if cnt != UInt64(0) or tcnt != UInt64(0):
+                    spy_ptr[].dump_recent()
+                assert_equal(
+                    cnt,
+                    UInt64(0),
+                    "Plaintext h2c multiplexed steady-state must hit 0 allocs",
+                )
+                assert_equal(tcnt, UInt64(0))
+            _ = uri^
+
+        _ = stop_src.request_stop(io.worker())
+        _ = grp^.wait_all(io)
+        _ = tok^
+        _ = srv^
+        _ = svc^
+        _ = dc^
+        return True
+
+    return rt.run_fiber(_entry)
+
+
+def _run_tls_h1[
+    P: Proactor
+](
+    mut rt: Runtime[P],
+    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+) raises -> Bool:
+    def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
+        var acc = _make_tls_acceptor("http/1.1")
+        var conn = _make_tls_connector("http/1.1")
+        var srv = HttpServer(ServerConfig(tls_acceptor=Optional(acc^)))
+        var svc = http_service_fn(_zero_alloc_handler)
+        var dc = DateCache()
+        var listener = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr = listener.local_addr()
+        var stop_src = StopSource()
+        var tok = stop_src.token()
+        var grp = IoGroup.for_io(io)
+
+        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+
+        grp.spawn(
+            io,
+            _AllocSrvArg(srv_ptr, listener^, svc_ptr, dc_ptr, tok),
+            _alloc_srv_entry[P],
+            usable_stack_bytes=256 * 1024,
+        )
+
+        var cli = (
+            ClientBuilder().tls_connector(conn^).http1_only().build_local(io)
+        )
+        with cli^.closing(io) as c:
+            var url_ip = String("https://127.0.0.1:", addr.port(), "/tlsh1")
+            var uri = Uri.parse(Bytes.copy_from(url_ip.as_bytes()))
+
+            for _ in range(_WARMUP_ROUNDS):
+                var req = Request(method=Method.GET, uri=uri.copy())
+                var resp = c.send(io, req^)
+                assert_equal(resp.status, StatusCode.OK)
+                var b = resp.take_body().collect(io)
+                _ = b^
+                _ = resp^
+
+            if spy_ptr[].active:
+                spy_ptr[].reset()
+
+            for _ in range(_MEASURED_ROUNDS):
+                var req = Request(method=Method.GET, uri=uri.copy())
+                var resp = c.send(io, req^)
+                assert_equal(resp.status, StatusCode.OK)
+                var b = resp.take_body().collect(io)
+                _ = b^
+                _ = resp^
+
+            if spy_ptr[].active:
+                var non_wp = spy_ptr[].non_wpacket_count()
+                var total = spy_ptr[].count()
+                if non_wp != UInt64(0):
+                    spy_ptr[].dump_recent()
+                assert_equal(
+                    non_wp,
+                    UInt64(0),
+                    (
+                        "TLS 1.3 ALPN http/1.1 steady-state must hit 0"
+                        " non-WPACKET allocs"
+                    ),
+                )
+                assert_true(
+                    total <= UInt64(_MEASURED_ROUNDS * 16),
+                    "TLS 1.3 ALPN http/1.1 exceeded OpenSSL 3.x WPACKET bound",
+                )
+            _ = uri^
+
+        _ = stop_src.request_stop(io.worker())
+        _ = grp^.wait_all(io)
+        _ = tok^
+        _ = srv^
+        _ = svc^
+        _ = dc^
+        return True
+
+    return rt.run_fiber(_entry)
+
+
+def _run_tls_h2[
+    P: Proactor
+](
+    mut rt: Runtime[P],
+    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+) raises -> Bool:
+    def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
+        var acc = _make_tls_acceptor("h2")
+        var conn = _make_tls_connector("h2")
+        var srv = HttpServer(ServerConfig(tls_acceptor=Optional(acc^)))
+        var svc = http_service_fn(_zero_alloc_handler)
+        var dc = DateCache()
+        var listener = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr = listener.local_addr()
+        var stop_src = StopSource()
+        var tok = stop_src.token()
+        var grp = IoGroup.for_io(io)
+
+        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+
+        grp.spawn(
+            io,
+            _AllocSrvArg(srv_ptr, listener^, svc_ptr, dc_ptr, tok),
+            _alloc_srv_entry[P],
+            usable_stack_bytes=256 * 1024,
+        )
+
+        var cli = (
+            ClientBuilder()
+            .tls_connector(conn^)
+            .enable_h1(False)
+            .enable_h2(True)
+            .build_local(io)
+        )
+        with cli^.closing(io) as c:
+            var url_ip = String("https://127.0.0.1:", addr.port(), "/tlsh2")
+            var uri = Uri.parse(Bytes.copy_from(url_ip.as_bytes()))
+            var c_ptr = c._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+
+            def _batch_4(
+                mut io3: FiberIo[P],
+                cptr: MutPointer[HttpClient, MutUntrackedOrigin],
+                ref u: Uri,
+            ) raises:
+                var cgrp = IoGroup.for_io(io3)
+                for _ in range(4):
+                    cgrp.spawn(
+                        io3,
+                        _H2BatchArg(cptr, u),
+                        _h2_batch_one[P],
+                        usable_stack_bytes=256 * 1024,
+                    )
+                cgrp^.wait_all_raising(io3)
+
+            for _ in range(8):
+                _batch_4(io, c_ptr, uri)
+
+            if spy_ptr[].active:
+                spy_ptr[].reset()
+
+            for _ in range(125):
+                _batch_4(io, c_ptr, uri)
+
+            if spy_ptr[].active:
+                var non_wp = spy_ptr[].non_wpacket_count()
+                var total = spy_ptr[].count()
+                if non_wp != UInt64(0):
+                    spy_ptr[].dump_recent()
+                assert_equal(
+                    non_wp,
+                    UInt64(0),
+                    (
+                        "TLS 1.3 ALPN h2 steady-state must hit 0 non-WPACKET"
+                        " allocs"
+                    ),
+                )
+                assert_true(
+                    total <= UInt64(_MEASURED_ROUNDS * 24),
+                    "TLS 1.3 ALPN h2 exceeded OpenSSL 3.x WPACKET bound",
+                )
+            _ = uri^
+
+        _ = stop_src.request_stop(io.worker())
+        _ = grp^.wait_all(io)
+        _ = tok^
+        _ = srv^
+        _ = svc^
+        _ = dc^
+        return True
+
+    return rt.run_fiber(_entry)
+
+
+struct _HttpAllocSpyApp(RuntimeApp):
+    comptime Result = Bool
+    var mode: Int
+    var spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        mode: Int,
+        spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+    ):
+        self.mode = mode
+        self.spy_ptr = spy_ptr
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
+        if self.mode == 0:
+            return _run_plain_h1_keepalive[P](rt, self.spy_ptr)
+        elif self.mode == 1:
+            return _run_plain_h1_pipelined[P](rt, self.spy_ptr)
+        elif self.mode == 2:
+            return _run_plain_h2c_multiplexed[P](rt, self.spy_ptr)
+        elif self.mode == 3:
+            return _run_tls_h1[P](rt, self.spy_ptr)
+        return _run_tls_h2[P](rt, self.spy_ptr)
+
+
+def test_alloc_spy_plain_h1_keepalive() raises:
+    var spy = AllocSpy()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var app = _HttpAllocSpyApp(0, spy_ptr)
+    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
+    _ = spy
+
+
+def test_alloc_spy_plain_h1_pipelined() raises:
+    var spy = AllocSpy()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var app = _HttpAllocSpyApp(1, spy_ptr)
+    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
+    _ = spy
+
+
+def test_alloc_spy_plain_h2c_multiplexed() raises:
+    var spy = AllocSpy()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var app = _HttpAllocSpyApp(2, spy_ptr)
+    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
+    _ = spy
+
+
+def test_alloc_spy_tls13_h1() raises:
+    var spy = AllocSpy()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var app = _HttpAllocSpyApp(3, spy_ptr)
+    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
+    _ = spy
+
+
+def test_alloc_spy_tls13_h2() raises:
+    var spy = AllocSpy()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var app = _HttpAllocSpyApp(4, spy_ptr)
+    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
+    _ = spy
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

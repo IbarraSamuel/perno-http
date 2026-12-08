@@ -1,0 +1,702 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**", "fix/**", "ci/**"]
+  pull_request:
+  schedule:
+    # Weekly Mojo nightly ABI/stdlib drift check (Monday 06:00 UTC)
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS ARM64 (Sequoia 15)
+            os: macos-15
+            platform: osx-arm64
+          - label: Linux x86_64 (Ubuntu 24.04)
+            os: ubuntu-24.04
+            platform: linux-64
+          - label: Linux ARM64 (Ubuntu 24.04)
+            os: ubuntu-24.04-arm
+            platform: linux-aarch64
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install CI diagnostic wrapper
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/ci-run.sh"
+          #!/usr/bin/env bash
+          set -uo pipefail
+
+          level="$1"
+          title="$2"
+          shift 2
+
+          log="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-run.XXXXXX")"
+          clean=""
+          slice=""
+          trap 'rm -f "$log" "$clean" "$slice"' EXIT
+
+          if command -v stdbuf >/dev/null 2>&1; then
+            stdbuf -oL -eL "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          else
+            "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          fi
+
+          if [ "$rc" -ne 0 ]; then
+            esc="$(printf '\033')"
+            clean="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-clean.XXXXXX")"
+            slice="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-slice.XXXXXX")"
+            tr -d '\r' < "$log" | sed "s/${esc}\[[0-9;?]*[a-zA-Z]//g" > "$clean"
+
+            awk '
+              /Pixi task \(/ { buf = $0 "\n"; next }
+              { buf = buf $0 "\n" }
+              END { printf "%s", buf }
+            ' "$clean" > "$slice"
+
+            if grep -qiE '(^|[[:space:]])fail[[:space:]]*\[' "$slice"; then
+              summary="$(grep -Eiv '^[[:space:]]*pass[[:space:]]*\[' "$slice" | tail -n 25 || true)"
+            else
+              summary="$(tail -n 25 "$slice" || true)"
+            fi
+
+            if [ -n "$summary" ]; then
+              msg="$(printf '%s\n' "$summary" | awk '
+                BEGIN { ORS = "" }
+                {
+                  line = $0
+                  if (length(line) > 260) line = substr(line, 1, 257) "..."
+                  gsub(/%/, "%25", line)
+                  if (NR > 1) printf "%%0A"
+                  printf "%s", line
+                }
+              ')"
+            else
+              msg="(no command output captured)"
+            fi
+            if [ "$rc" -eq 124 ]; then
+              suffix="timeout, exit 124"
+            elif [ "$rc" -eq 139 ]; then
+              suffix="SIGSEGV, exit 139"
+            elif [ "$rc" -eq 134 ]; then
+              suffix="SIGABRT, exit 134"
+            else
+              suffix="exit $rc"
+            fi
+            esc_title="$(printf '%s\n' "$title ($suffix)" | awk '
+              BEGIN { ORS = "" }
+              {
+                gsub(/%/, "%25")
+                gsub(/:/, "%3A")
+                gsub(/,/, "%2C")
+                printf "%s", $0
+              }
+            ')"
+            printf '::%s title=%s::%s\n' "$level" "$esc_title" "$msg"
+          fi
+          exit "$rc"
+          EOF
+          chmod +x "$RUNNER_TEMP/ci-run.sh"
+
+      - name: Host & kernel diagnostics
+        run: |
+          uname -a
+          if [ "$(uname -s)" = "Linux" ]; then
+            echo "io_uring_disabled=$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo n/a)"
+            ulimit -l || true
+          else
+            sw_vers
+            sysctl hw.ncpu hw.nperflevels hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu || true
+          fi
+
+      - name: Ensure clang, curl & h2spec are installed
+        run: |
+          if [ "$(uname -s)" = "Linux" ]; then
+            if ! command -v clang >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends clang curl ca-certificates
+            fi
+            if ! command -v h2spec >/dev/null 2>&1; then
+              arch="$(uname -m)"
+              case "$arch" in
+                x86_64|amd64) h2_arch="amd64" ;;
+                aarch64|arm64) h2_arch="arm64" ;;
+                *) echo "Unsupported arch: $arch"; exit 1 ;;
+              esac
+              h2_url="https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_${h2_arch}.tar.gz"
+              curl -fsSL "$h2_url" | sudo tar -xz -C /usr/local/bin h2spec
+              sudo chmod +x /usr/local/bin/h2spec
+            fi
+          else
+            if ! command -v h2spec >/dev/null 2>&1; then
+              brew install h2spec
+            fi
+          fi
+          curl --version
+          curl --version | grep -qiE 'HTTP2|nghttp2'
+          h2spec --version
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: latest
+          cache: true
+          cache-write: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Verify Mojo, clang & OpenSSL 3.x toolchain
+        run: |
+          mojo_ver="$(pixi run mojo --version | head -n 1)"
+          clang_ver="$(clang --version | head -n 1)"
+          ossl_ver="$(pixi run openssl version | head -n 1)"
+          echo "$mojo_ver"
+          echo "$clang_ver"
+          echo "$ossl_ver"
+          echo "$ossl_ver" | grep -qE '^OpenSSL 3\.'
+          if [ "$(uname -s)" = "Linux" ]; then
+            uring="$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo n/a)"
+            echo "::notice title=${{ matrix.os }}/env::$(uname -srm) | io_uring_disabled=$uring | $mojo_ver | $ossl_ver | $clang_ver"
+          else
+            ncpu="$(sysctl -n hw.ncpu 2>/dev/null || echo n/a)"
+            nperf="$(sysctl -n hw.nperflevels 2>/dev/null || echo n/a)"
+            pcores="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo n/a)"
+            ecores="$(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null || echo n/a)"
+            echo "::notice title=${{ matrix.os }}/env::$(uname -srm) | ncpu=$ncpu nperflevels=$nperf p=$pcores e=$ecores | $mojo_ver | $ossl_ver | $clang_ver"
+          fi
+
+      # `mojo format` has no `--check` flag; verify formatting via git diff.
+      - name: Format check
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/format" pixi run format
+          bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/format-diff" git diff --exit-code
+
+      - name: Tier-1 prelude allowlist guard
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-prelude" pixi run test-prelude
+
+      - name: Core HTTP, DST, curl/h2spec interop, alloc_spy == 0 & lifecycle suites
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test" pixi run test
+
+      - name: Compile-fail linear/Send/Tier-1 safety guards
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-compile-fail" pixi run test-compile-fail
+
+      - name: Cross-compilation & ABI IR verification
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-cross" pixi run test-cross
+
+      - name: Docs fenced Mojo snippet & example compilation
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-docs" pixi run test-docs
+
+      - name: Precompiled .mojoc isolated consumer tests (alloc_spy == 0)
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-mojoc" pixi run test-mojoc
+
+      - name: External local consumer package test (pixi-build-mojo)
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-pixi-build" pixi run test-pixi-build
+
+  linux-ld3-seccomp:
+    name: Linux LD-3 Seccomp Fallback (epoll)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      image: ubuntu:24.04
+      # Default Docker seccomp profile blocks io_uring_setup with EPERM
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install minimal container prerequisites & h2spec
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends curl ca-certificates git clang
+          curl --version | grep -qiE 'HTTP2|nghttp2'
+          curl -fsSL "https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz" | tar -xz -C /usr/local/bin h2spec
+          chmod +x /usr/local/bin/h2spec
+          h2spec --version
+
+      - name: Install CI diagnostic wrapper
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/ci-run.sh"
+          #!/usr/bin/env bash
+          set -uo pipefail
+
+          level="$1"
+          title="$2"
+          shift 2
+
+          log="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-run.XXXXXX")"
+          clean=""
+          slice=""
+          trap 'rm -f "$log" "$clean" "$slice"' EXIT
+
+          if command -v stdbuf >/dev/null 2>&1; then
+            stdbuf -oL -eL "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          else
+            "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          fi
+
+          if [ "$rc" -ne 0 ]; then
+            esc="$(printf '\033')"
+            clean="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-clean.XXXXXX")"
+            slice="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-slice.XXXXXX")"
+            tr -d '\r' < "$log" | sed "s/${esc}\[[0-9;?]*[a-zA-Z]//g" > "$clean"
+
+            awk '
+              /Pixi task \(/ { buf = $0 "\n"; next }
+              { buf = buf $0 "\n" }
+              END { printf "%s", buf }
+            ' "$clean" > "$slice"
+
+            if grep -qiE '(^|[[:space:]])fail[[:space:]]*\[' "$slice"; then
+              summary="$(grep -Eiv '^[[:space:]]*pass[[:space:]]*\[' "$slice" | tail -n 25 || true)"
+            else
+              summary="$(tail -n 25 "$slice" || true)"
+            fi
+
+            if [ -n "$summary" ]; then
+              msg="$(printf '%s\n' "$summary" | awk '
+                BEGIN { ORS = "" }
+                {
+                  line = $0
+                  if (length(line) > 260) line = substr(line, 1, 257) "..."
+                  gsub(/%/, "%25", line)
+                  if (NR > 1) printf "%%0A"
+                  printf "%s", line
+                }
+              ')"
+            else
+              msg="(no command output captured)"
+            fi
+            if [ "$rc" -eq 124 ]; then
+              suffix="timeout, exit 124"
+            elif [ "$rc" -eq 139 ]; then
+              suffix="SIGSEGV, exit 139"
+            elif [ "$rc" -eq 134 ]; then
+              suffix="SIGABRT, exit 134"
+            else
+              suffix="exit $rc"
+            fi
+            esc_title="$(printf '%s\n' "$title ($suffix)" | awk '
+              BEGIN { ORS = "" }
+              {
+                gsub(/%/, "%25")
+                gsub(/:/, "%3A")
+                gsub(/,/, "%2C")
+                printf "%s", $0
+              }
+            ')"
+            printf '::%s title=%s::%s\n' "$level" "$esc_title" "$msg"
+          fi
+          exit "$rc"
+          EOF
+          chmod +x "$RUNNER_TEMP/ci-run.sh"
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: latest
+          cache: true
+          cache-write: false
+
+      - name: Verify non-io_uring HTTP Sans-I/O & DST under seccomp
+        run: |
+          for task in test-prelude test-simd-h1 test-hpack test-h2-codec test-dst; do
+            echo "::group::pixi run $task"
+            bash "$RUNNER_TEMP/ci-run.sh" error "linux-ld3-seccomp/$task" pixi run "$task"
+            echo "::endgroup::"
+          done
+
+      - name: Verify HTTP servers, client, curl/h2spec interop, alloc_spy == 0 & .mojoc under LD-3 epoll fallback (seccomp)
+        env:
+          PERNO_ALLOW_EPOLL_FALLBACK: "1"
+        run: |
+          for task in test-primitives test-h1-server test-h2-server test-upgrade test-security test-server-lifecycle test-client test-alloc-spy test-sanitizers-lifecycle test-interop test-mojoc; do
+            echo "::group::pixi run $task"
+            bash "$RUNNER_TEMP/ci-run.sh" error "linux-ld3-seccomp/$task" timeout -k 10 180 pixi run "$task"
+            echo "::endgroup::"
+          done
+          echo "::notice title=linux-ld3-seccomp::Passed under Docker seccomp (PERNO_ALLOW_EPOLL_FALLBACK=1)"
+
+  sanitizers:
+    name: Sanitizers (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS ARM64 (Sequoia 15)
+            os: macos-15
+          - label: Linux x86_64 (Ubuntu 24.04)
+            os: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Ensure clang is installed (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: latest
+          cache: true
+          cache-write: false
+
+      - name: Install CI diagnostic wrapper
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/ci-run.sh"
+          #!/usr/bin/env bash
+          set -uo pipefail
+
+          level="$1"
+          title="$2"
+          shift 2
+
+          log="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-run.XXXXXX")"
+          clean=""
+          slice=""
+          trap 'rm -f "$log" "$clean" "$slice"' EXIT
+
+          if command -v stdbuf >/dev/null 2>&1; then
+            stdbuf -oL -eL "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          else
+            "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          fi
+
+          if [ "$rc" -ne 0 ]; then
+            esc="$(printf '\033')"
+            clean="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-clean.XXXXXX")"
+            slice="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-slice.XXXXXX")"
+            tr -d '\r' < "$log" | sed "s/${esc}\[[0-9;?]*[a-zA-Z]//g" > "$clean"
+            summary="$(tail -n 40 "$clean" || true)"
+            if [ -n "$summary" ]; then
+              msg="$(printf '%s\n' "$summary" | awk '
+                BEGIN { ORS = "" }
+                {
+                  line = $0
+                  if (length(line) > 260) line = substr(line, 1, 257) "..."
+                  gsub(/%/, "%25", line)
+                  if (NR > 1) printf "%%0A"
+                  printf "%s", line
+                }
+              ')"
+            else
+              msg="(no command output captured)"
+            fi
+            esc_title="$(printf '%s\n' "$title (exit $rc)" | awk '
+              BEGIN { ORS = "" }
+              {
+                gsub(/%/, "%25")
+                gsub(/:/, "%3A")
+                gsub(/,/, "%2C")
+                printf "%s", $0
+              }
+            ')"
+            printf '::%s title=%s::%s\n' "$level" "$esc_title" "$msg"
+          fi
+          exit "$rc"
+          EOF
+          chmod +x "$RUNNER_TEMP/ci-run.sh"
+
+      - name: AddressSanitizer, UBSan & LeakSanitizer (test-asan)
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "sanitizers/${{ matrix.os }}/test-asan" pixi run test-asan
+
+      - name: ThreadSanitizer (test-tsan)
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "sanitizers/${{ matrix.os }}/test-tsan" pixi run test-tsan
+
+  package:
+    name: Package (${{ matrix.label }})
+    needs: [test]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS ARM64
+            os: macos-15
+          - label: Linux x86_64
+            os: ubuntu-24.04
+          - label: Linux ARM64
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install CI diagnostic wrapper
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/ci-run.sh"
+          #!/usr/bin/env bash
+          set -uo pipefail
+
+          level="$1"
+          title="$2"
+          shift 2
+
+          log="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-run.XXXXXX")"
+          clean=""
+          slice=""
+          trap 'rm -f "$log" "$clean" "$slice"' EXIT
+
+          if command -v stdbuf >/dev/null 2>&1; then
+            stdbuf -oL -eL "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          else
+            "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          fi
+
+          if [ "$rc" -ne 0 ]; then
+            esc="$(printf '\033')"
+            clean="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-clean.XXXXXX")"
+            slice="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-slice.XXXXXX")"
+            tr -d '\r' < "$log" | sed "s/${esc}\[[0-9;?]*[a-zA-Z]//g" > "$clean"
+
+            awk '
+              /Pixi task \(/ { buf = $0 "\n"; next }
+              { buf = buf $0 "\n" }
+              END { printf "%s", buf }
+            ' "$clean" > "$slice"
+
+            if grep -qiE '(^|[[:space:]])fail[[:space:]]*\[' "$slice"; then
+              summary="$(grep -Eiv '^[[:space:]]*pass[[:space:]]*\[' "$slice" | tail -n 25 || true)"
+            else
+              summary="$(tail -n 25 "$slice" || true)"
+            fi
+
+            if [ -n "$summary" ]; then
+              msg="$(printf '%s\n' "$summary" | awk '
+                BEGIN { ORS = "" }
+                {
+                  line = $0
+                  if (length(line) > 260) line = substr(line, 1, 257) "..."
+                  gsub(/%/, "%25", line)
+                  if (NR > 1) printf "%%0A"
+                  printf "%s", line
+                }
+              ')"
+            else
+              msg="(no command output captured)"
+            fi
+            if [ "$rc" -eq 124 ]; then
+              suffix="timeout, exit 124"
+            elif [ "$rc" -eq 139 ]; then
+              suffix="SIGSEGV, exit 139"
+            elif [ "$rc" -eq 134 ]; then
+              suffix="SIGABRT, exit 134"
+            else
+              suffix="exit $rc"
+            fi
+            esc_title="$(printf '%s\n' "$title ($suffix)" | awk '
+              BEGIN { ORS = "" }
+              {
+                gsub(/%/, "%25")
+                gsub(/:/, "%3A")
+                gsub(/,/, "%2C")
+                printf "%s", $0
+              }
+            ')"
+            printf '::%s title=%s::%s\n' "$level" "$esc_title" "$msg"
+          fi
+          exit "$rc"
+          EOF
+          chmod +x "$RUNNER_TEMP/ci-run.sh"
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: latest
+          run-install: false
+          cache: false
+
+      - name: Step 1 — Build pinned perno conda package into ./dist-conda
+        run: |
+          rm -rf "$RUNNER_TEMP/_perno" dist-conda
+          git clone https://github.com/IbarraSamuel/perno.git "$RUNNER_TEMP/_perno"
+          git -C "$RUNNER_TEMP/_perno" checkout 29bcc7cbb6429df5a88731b82ffdefc156686547
+          bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno" \
+            pixi exec rattler-build build \
+              --recipe "$RUNNER_TEMP/_perno/conda.recipe/recipe.yaml" \
+              -c https://conda.modular.com/max-nightly \
+              -c conda-forge \
+              --output-dir dist-conda
+
+      - name: Step 2 — Build pinned perno-tls conda package against ./dist-conda
+        run: |
+          rm -rf "$RUNNER_TEMP/_perno_tls"
+          git clone https://github.com/IbarraSamuel/perno-tls.git "$RUNNER_TEMP/_perno_tls"
+          git -C "$RUNNER_TEMP/_perno_tls" checkout 5deeb5867bd5d6e9327953bafa0087db831b99c2
+          bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-tls" \
+            pixi exec rattler-build build \
+              --recipe "$RUNNER_TEMP/_perno_tls/conda.recipe/recipe.yaml" \
+              -c ./dist-conda \
+              -c https://conda.modular.com/max-nightly \
+              -c conda-forge \
+              --output-dir dist-conda
+
+      - name: Step 3 — Build & test perno-http conda package against ./dist-conda
+        run: |
+          bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-http" \
+            pixi exec rattler-build build \
+              --recipe conda.recipe/recipe.yaml \
+              -c ./dist-conda \
+              -c https://conda.modular.com/max-nightly \
+              -c conda-forge \
+              --output-dir dist-conda
+
+      - name: Verify runtime dependencies (mojo-compiler, perno, perno-tls, openssl, ca-certificates) in .conda
+        run: |
+          conda_pkg="$(find dist-conda -name 'perno-http-*.conda' | head -n 1)"
+          test -n "$conda_pkg"
+          echo "Inspecting package: $conda_pkg"
+          tmpdir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/inspect-conda.XXXXXX")"
+          trap 'rm -rf "$tmpdir"' EXIT
+          python3 - "$conda_pkg" "$tmpdir" <<'PY'
+          import sys, zipfile
+          pkg_path, out_dir = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(pkg_path, "r") as zf:
+              info_members = [n for n in zf.namelist() if n.startswith("info-") and n.endswith(".tar.zst")]
+              assert info_members, f"missing info-*.tar.zst in {pkg_path}: {zf.namelist()}"
+              zf.extract(info_members[0], out_dir)
+          PY
+          info_zst="$(find "$tmpdir" -name 'info-*.tar.zst' | head -n 1)"
+          pixi exec zstd -d -q "$info_zst" -o "$tmpdir/info.tar"
+          tar -xf "$tmpdir/info.tar" -C "$tmpdir" info/index.json
+          cat "$tmpdir/info/index.json"
+          python3 - "$tmpdir/info/index.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          deps = data.get("depends", [])
+          assert any(d.startswith("mojo-compiler ==1.3.0.dev2026120718") for d in deps), f"missing exact mojo-compiler ==1.3.0.dev2026120718 in {deps}"
+          assert any(d.startswith("openssl >=3.0,<4") for d in deps), f"missing openssl >=3.0,<4 in {deps}"
+          assert any(d == "ca-certificates" or d.startswith("ca-certificates ") for d in deps), f"missing ca-certificates in {deps}"
+          assert any(d == "perno" or d.startswith("perno ") for d in deps), f"missing perno in {deps}"
+          assert any(d == "perno-tls" or d.startswith("perno-tls ") for d in deps), f"missing perno-tls in {deps}"
+          print("Verified runtime dependencies:", deps)
+          PY
+
+      - name: Upload conda artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: perno-http-conda-${{ matrix.os }}
+          path: dist-conda/**/perno-http-*.conda
+          if-no-files-found: error
+          retention-days: 7
+
+  pixi-build-github-consumer:
+    name: Pixi-Build GitHub Consumer (${{ matrix.label }})
+    needs: [test]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS ARM64
+            os: macos-15
+          - label: Linux x86_64
+            os: ubuntu-24.04
+          - label: Linux ARM64
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Ensure clang is installed (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: latest
+          run-install: false
+          cache: false
+
+      - name: Consume perno-http from GitHub via pixi-build-mojo
+        run: |
+          set -euo pipefail
+          REPO_URL="${{ github.event.pull_request.head.repo.clone_url || format('https://github.com/{0}', github.repository) }}"
+          REV_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+          CONSUMER_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/perno_http_gh_consumer.XXXXXX")"
+          trap 'rm -rf "$CONSUMER_DIR"' EXIT
+
+          cat <<EOF > "$CONSUMER_DIR/pixi.toml"
+          [workspace]
+          name = "perno-http-github-consumer"
+          version = "0.1.0"
+          channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+          platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+          preview = ["pixi-build"]
+
+          [dependencies]
+          mojo = "==1.3.0.dev2026120718"
+          perno-http = { git = "$REPO_URL", rev = "$REV_SHA" }
+          EOF
+
+          cp tests/test_mojoc_consumer.mojo "$CONSUMER_DIR/main.mojo"
+
+          cd "$CONSUMER_DIR"
+          pixi install
+          test -f "$CONSUMER_DIR/.pixi/envs/default/lib/mojo/perno_http.mojoc"
+          test -f "$CONSUMER_DIR/.pixi/envs/default/lib/mojo/perno_tls.mojoc"
+          test -f "$CONSUMER_DIR/.pixi/envs/default/lib/mojo/perno.mojoc"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libssl.3.dylib"
+            test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libcrypto.3.dylib"
+          else
+            test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libssl.so.3"
+            test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libcrypto.so.3"
+          fi
+          test -f "$CONSUMER_DIR/.pixi/envs/default/ssl/cert.pem" -o -f "$CONSUMER_DIR/.pixi/envs/default/ssl/cacert.pem"
+          pixi run openssl version | grep -qE '^OpenSSL 3\.'
+          pixi run mojo run --Werror main.mojo
+          pixi run mojo build --Werror -O3 main.mojo -o "$CONSUMER_DIR/consumer_bin"
+          "$CONSUMER_DIR/consumer_bin"
+
+  tested-mojo-version:
+    name: Weekly Tested Mojo Version
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: latest
+          cache: true
+          cache-write: false
+      - name: Generate tested-mojo-version.txt
+        run: |
+          {
+            pixi run mojo --version | head -n 1
+            pixi run openssl version | head -n 1
+            echo "git_sha=${GITHUB_SHA}"
+            echo "verified_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > tested-mojo-version.txt
+          cat tested-mojo-version.txt
+      - name: Upload tested-mojo-version.txt artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: tested-mojo-version
+          path: tested-mojo-version.txt
+          if-no-files-found: error
+          retention-days: 90
