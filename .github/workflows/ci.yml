@@ -127,10 +127,25 @@ jobs:
       - name: Ensure clang, curl & h2spec are installed
         run: |
           if [ "$(uname -s)" = "Linux" ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang curl ca-certificates golang-go
-            sudo env GOBIN=/usr/local/bin GOPATH=/tmp/gopath go install github.com/summerwind/h2spec/cmd/h2spec@v2.6.0
-            sudo rm -rf /tmp/gopath
+            pkgs=""
+            command -v clang >/dev/null 2>&1 || pkgs="$pkgs clang"
+            command -v curl >/dev/null 2>&1 || pkgs="$pkgs curl ca-certificates"
+            command -v go >/dev/null 2>&1 || pkgs="$pkgs golang-go"
+            if [ -n "$pkgs" ]; then
+              sudo apt-get update
+              sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $pkgs
+            fi
+            tmp_h2="$(mktemp -d)"
+            curl -fsSL "https://github.com/summerwind/h2spec/archive/refs/tags/v2.6.0.tar.gz" | tar -xz -C "$tmp_h2"
+            (
+              cd "$tmp_h2/h2spec-2.6.0"
+              env GOPATH="$tmp_h2/gopath" GOCACHE="$tmp_h2/gocache" go build -modcacherw \
+                -ldflags "-X main.VERSION=2.6.0 -X main.COMMIT=v2.6.0" \
+                -o "$tmp_h2/h2spec" ./cmd/h2spec/h2spec.go
+            )
+            sudo install -m 0755 "$tmp_h2/h2spec" /usr/local/bin/h2spec
+            chmod -R u+w "$tmp_h2" 2>/dev/null || true
+            rm -rf "$tmp_h2"
           else
             if ! command -v h2spec >/dev/null 2>&1; then
               brew install h2spec
@@ -210,10 +225,23 @@ jobs:
           if command -v sudo >/dev/null 2>&1; then
             SUDO="sudo"
           fi
+          pkgs="curl ca-certificates git clang"
+          if ! command -v go >/dev/null 2>&1; then
+            pkgs="$pkgs golang-go"
+          fi
           $SUDO apt-get update
-          $SUDO apt-get install -y --no-install-recommends curl ca-certificates git clang golang-go
-          $SUDO env GOBIN=/usr/local/bin GOPATH=/tmp/gopath go install github.com/summerwind/h2spec/cmd/h2spec@v2.6.0
-          $SUDO rm -rf /tmp/gopath
+          $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $pkgs
+          tmp_h2="$(mktemp -d)"
+          curl -fsSL "https://github.com/summerwind/h2spec/archive/refs/tags/v2.6.0.tar.gz" | tar -xz -C "$tmp_h2"
+          (
+            cd "$tmp_h2/h2spec-2.6.0"
+            env GOPATH="$tmp_h2/gopath" GOCACHE="$tmp_h2/gocache" go build -modcacherw \
+              -ldflags "-X main.VERSION=2.6.0 -X main.COMMIT=v2.6.0" \
+              -o "$tmp_h2/h2spec" ./cmd/h2spec/h2spec.go
+          )
+          $SUDO install -m 0755 "$tmp_h2/h2spec" /usr/local/bin/h2spec
+          chmod -R u+w "$tmp_h2" 2>/dev/null || true
+          rm -rf "$tmp_h2"
           curl --version
           curl --version | grep -qiE 'HTTP2|nghttp2'
           h2spec --version
@@ -342,7 +370,7 @@ jobs:
         run: |
           if ! command -v clang >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang
           fi
 
       - uses: prefix-dev/setup-pixi@v0.11.3
@@ -615,7 +643,7 @@ jobs:
         run: |
           if ! command -v clang >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang
           fi
 
       - uses: prefix-dev/setup-pixi@v0.11.3
