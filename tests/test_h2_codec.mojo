@@ -22,6 +22,7 @@ from perno_http.spi.h2_codec import (
     H2Role,
     H2StepEvent,
     H2StepEventKind,
+    H2StreamIndexMap,
     H2StreamState,
 )
 from perno_http.spi.h2_frame import (
@@ -579,6 +580,301 @@ def test_h2_client_rejects_enable_push_1_and_server_rejects_idle_even_stream() r
     encode_rst_stream(rbuf, UInt32(2), H2ErrorCode.CANCEL)
     assert_true(srv_rst.step(rbuf, 1000, pseudo, hdrs, ev, ctrl))
     assert_equal(ev.kind, H2StepEventKind.CONNECTION_ERROR)
+    assert_equal(ev.error_code, H2ErrorCode.PROTOCOL_ERROR)
+
+
+def test_h2_stream_map_recently_reset_window_refund_exhaustion_and_rfc9113() raises:
+    # 1. H2StreamIndexMap backward-shift stress test (growth + deletions + updates)
+    var smap = H2StreamIndexMap(initial_buckets=16)
+    for i in range(600):
+        var sid = UInt32(i * 2 + 1)
+        smap.put(sid, i)
+    assert_equal(smap._len, 600)
+    for i in range(0, 600, 2):
+        smap.remove(UInt32(i * 2 + 1))
+    assert_equal(smap._len, 300)
+    for i in range(600):
+        var sid = UInt32(i * 2 + 1)
+        if i % 2 == 0:
+            assert_equal(smap.get(sid), -1)
+        else:
+            assert_equal(smap.get(sid), i)
+            smap.update(sid, i + 1000)
+            assert_equal(smap.get(sid), i + 1000)
+
+    # 2. _was_recently_reset: late HEADERS on locally-reset stream syncs HPACK & is ignored (NOT GOAWAY)
+    var srv = _setup_open_server_codec()
+    var enc = HpackEncoder(
+        max_table_size=4096, use_huffman=True, use_dynamic_table=True
+    )
+    var pseudo = HpackPseudoHeaders()
+    var hdrs = HeaderMap()
+    var ev = H2StepEvent()
+    var ctrl = BytesMut()
+    var rx = BytesMut()
+
+    # Open stream 1 (not end_stream)
+    var req1 = Request(method=Method.POST)
+    var hb1 = BytesMut()
+    enc.encode_request(req1, True, hb1)
+    encode_headers_and_continuations(rx, UInt32(1), hb1.as_span(), False)
+    assert_true(srv.step(rx, 1000, pseudo, hdrs, ev, ctrl))
+    assert_equal(ev.kind, H2StepEventKind.HEADERS)
+
+    # Server locally resets stream 1
+    ctrl.clear()
+    srv.mark_local_rst_stream(UInt32(1), H2ErrorCode.NO_ERROR, ctrl)
+
+    # Client sends trailing HEADERS on stream 1 with a new dynamic-table entry
+    var tr_hb = BytesMut()
+    enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static("x-sync-key"),
+        Bytes.from_static("sync-val"),
+        tr_hb,
+    )
+    encode_headers_and_continuations(rx, UInt32(1), tr_hb.as_span(), True)
+    ctrl.clear()
+    # Must NOT produce CONNECTION_ERROR; must sync HPACK and yield NONE
+    assert_true(srv.step(rx, 2000, pseudo, hdrs, ev, ctrl))
+    assert_equal(ev.kind, H2StepEventKind.NONE)
+    assert_false(srv.is_connection_closed())
+
+    # Stream 3 referencing that dynamic table entry MUST decode cleanly!
+    var hb3 = BytesMut()
+    var req3 = Request(method=Method.GET)
+    req3.headers.append("x-sync-key", "sync-val")
+    enc.encode_request(req3, True, hb3)
+    encode_headers_and_continuations(rx, UInt32(3), hb3.as_span(), True)
+    ctrl.clear()
+    assert_true(srv.step(rx, 3000, pseudo, hdrs, ev, ctrl))
+    assert_equal(ev.kind, H2StepEventKind.HEADERS)
+    assert_equal(hdrs.get("x-sync-key").value(), Bytes.from_static("sync-val"))
+
+    # 3. Stream-error DATA on HALF_CLOSED_REMOTE refunds conn_recv_window (zero leak)!
+    var before_win = srv.conn_recv_window
+    var d_rx = BytesMut()
+    encode_data_frame_header(d_rx, UInt32(3), 100, False)
+    for _ in range(100):
+        d_rx.push(UInt8(ord("z")))
+    ctrl.clear()
+    assert_true(srv.step(d_rx, 4000, pseudo, hdrs, ev, ctrl))
+    assert_equal(ev.kind, H2StepEventKind.STREAM_ERROR)
+    assert_equal(
+        srv.conn_recv_window + Int64(srv.conn_recv_consumed_unacked),
+        before_win,
+    )
+    # Sending >= half-window of discarded stream-error DATA triggers conn WINDOW_UPDATE
+    var big_rx = BytesMut(capacity=34000)
+    encode_data_frame_header(big_rx, UInt32(3), 16384, False)
+    for _ in range(16384):
+        big_rx.push(UInt8(ord("a")))
+    encode_data_frame_header(big_rx, UInt32(3), 16384, False)
+    for _ in range(16384):
+        big_rx.push(UInt8(ord("b")))
+    ctrl.clear()
+    assert_true(srv.step(big_rx, 4001, pseudo, hdrs, ev, ctrl))
+    assert_true(srv.step(big_rx, 4002, pseudo, hdrs, ev, ctrl))
+    assert_equal(srv.conn_recv_window, before_win)
+    assert_equal(srv.conn_recv_consumed_unacked, UInt32(0))
+
+    # 4. Client stream ID exhaustion at 0x7FFF_FFFF
+    var cli = H2Codec(role=H2Role.CLIENT)
+    cli.next_local_stream_id = UInt32(0x7FFF_FFFF)
+    assert_equal(cli.open_client_stream(end_stream=True), UInt32(0x7FFF_FFFF))
+    var exh_err = False
+    try:
+        _ = cli.open_client_stream(end_stream=True)
+    except err:
+        exh_err = err.code == HttpErrorCode.PROTOCOL_ERROR
+    assert_true(exh_err)
+
+    # 5. RFC 9113 §8.3.1: non-CONNECT :path must start with '/' (or '*' for OPTIONS)
+    # and :authority must not contain '@' and must match Host header
+    var srv_p = _setup_open_server_codec()
+    var bad_enc = HpackEncoder(
+        max_table_size=4096, use_huffman=False, use_dynamic_table=False
+    )
+
+    # Bad :path "relative/path"
+    var bp1 = BytesMut()
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":method"),
+        Bytes.from_static("GET"),
+        bp1,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":scheme"),
+        Bytes.from_static("https"),
+        bp1,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":path"),
+        Bytes.from_static("relative"),
+        bp1,
+    )
+    var p1_rx = BytesMut()
+    encode_headers_and_continuations(p1_rx, UInt32(1), bp1.as_span(), True)
+    ctrl.clear()
+    assert_true(srv_p.step(p1_rx, 1000, pseudo, hdrs, ev, ctrl))
+    assert_equal(ev.kind, H2StepEventKind.STREAM_ERROR)
+    assert_equal(ev.error_code, H2ErrorCode.PROTOCOL_ERROR)
+
+    # :authority != Host mismatch
+    var bp2 = BytesMut()
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":method"),
+        Bytes.from_static("GET"),
+        bp2,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":scheme"),
+        Bytes.from_static("https"),
+        bp2,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":path"),
+        Bytes.from_static("/ok"),
+        bp2,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":authority"),
+        Bytes.from_static("a.example"),
+        bp2,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.HOST, Bytes(), Bytes.from_static("b.example"), bp2
+    )
+    var p2_rx = BytesMut()
+    encode_headers_and_continuations(p2_rx, UInt32(3), bp2.as_span(), True)
+    ctrl.clear()
+    assert_true(srv_p.step(p2_rx, 2000, pseudo, hdrs, ev, ctrl))
+    assert_equal(ev.kind, H2StepEventKind.STREAM_ERROR)
+    assert_equal(ev.error_code, H2ErrorCode.PROTOCOL_ERROR)
+
+    # Duplicate Host headers rejected with PROTOCOL_ERROR
+    var bp3 = BytesMut()
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":method"),
+        Bytes.from_static("GET"),
+        bp3,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":scheme"),
+        Bytes.from_static("https"),
+        bp3,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":path"),
+        Bytes.from_static("/ok"),
+        bp3,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.HOST, Bytes(), Bytes.from_static("a.example"), bp3
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.HOST, Bytes(), Bytes.from_static("a.example"), bp3
+    )
+    var p3_rx = BytesMut()
+    encode_headers_and_continuations(p3_rx, UInt32(5), bp3.as_span(), True)
+    ctrl.clear()
+    assert_true(srv_p.step(p3_rx, 3000, pseudo, hdrs, ev, ctrl))
+    assert_equal(ev.kind, H2StepEventKind.STREAM_ERROR)
+    assert_equal(ev.error_code, H2ErrorCode.PROTOCOL_ERROR)
+
+    # :authority with userinfo ('@') rejected
+    var bp4 = BytesMut()
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":method"),
+        Bytes.from_static("GET"),
+        bp4,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":scheme"),
+        Bytes.from_static("https"),
+        bp4,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":path"),
+        Bytes.from_static("/ok"),
+        bp4,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":authority"),
+        Bytes.from_static("user@a.example"),
+        bp4,
+    )
+    var p4_rx = BytesMut()
+    encode_headers_and_continuations(p4_rx, UInt32(7), bp4.as_span(), True)
+    ctrl.clear()
+    assert_true(srv_p.step(p4_rx, 4000, pseudo, hdrs, ev, ctrl))
+    assert_equal(ev.kind, H2StepEventKind.STREAM_ERROR)
+    assert_equal(ev.error_code, H2ErrorCode.PROTOCOL_ERROR)
+
+    # OPTIONS with :path "*" is accepted, while GET with :path "*" is rejected
+    var bp5 = BytesMut()
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":method"),
+        Bytes.from_static("OPTIONS"),
+        bp5,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":scheme"),
+        Bytes.from_static("https"),
+        bp5,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":path"),
+        Bytes.from_static("*"),
+        bp5,
+    )
+    var p5_rx = BytesMut()
+    encode_headers_and_continuations(p5_rx, UInt32(9), bp5.as_span(), True)
+    ctrl.clear()
+    assert_true(srv_p.step(p5_rx, 5000, pseudo, hdrs, ev, ctrl))
+    assert_equal(ev.kind, H2StepEventKind.HEADERS)
+
+    var bp6 = BytesMut()
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":method"),
+        Bytes.from_static("GET"),
+        bp6,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":scheme"),
+        Bytes.from_static("https"),
+        bp6,
+    )
+    bad_enc.encode_field_bytes(
+        HeaderId.CUSTOM,
+        Bytes.from_static(":path"),
+        Bytes.from_static("*"),
+        bp6,
+    )
+    var p6_rx = BytesMut()
+    encode_headers_and_continuations(p6_rx, UInt32(11), bp6.as_span(), True)
+    ctrl.clear()
+    assert_true(srv_p.step(p6_rx, 6000, pseudo, hdrs, ev, ctrl))
+    assert_equal(ev.kind, H2StepEventKind.STREAM_ERROR)
     assert_equal(ev.error_code, H2ErrorCode.PROTOCOL_ERROR)
 
 

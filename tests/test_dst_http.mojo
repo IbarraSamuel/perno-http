@@ -46,6 +46,7 @@ from perno_tls import (
 
 from perno_http import (
     Body,
+    BodyChannel,
     BodyStream,
     ClientBuilder,
     DateCache,
@@ -234,6 +235,14 @@ struct _DstService(Copyable, Deinitable, Movable, Service):
             chunks.append(Bytes.copy_from(Span(big)))
             var bs = BodyStream.from_chunks(chunks^)
             return Response(status=StatusCode.OK, body=Body.stream(bs^))
+
+        if path == "/channel-stream":
+            _ = req^
+            var tx, body = BodyChannel.open(io, capacity=2)
+            _ = tx.try_send_data(Bytes.from_static("dst-chan-1|"))
+            _ = tx.try_send_data(Bytes.from_static("dst-chan-2"))
+            tx.close()
+            return Response(status=StatusCode.OK, body=body^)
 
         var pport = UInt16(0)
         if case .some(ref ci) = req.connection_info:
@@ -911,6 +920,88 @@ def test_dst_date_cache_clock_advance_and_pool_ttl_expiry() raises:
         return True
 
     assert_true(sim_run(_entry, seed=303, strict_fds=True).into_value())
+
+
+def test_dst_wave1_body_channel_no_tls_and_h2_prior_knowledge() raises:
+    for seed_idx in range(3):
+        var seed = UInt64(401 + seed_idx)
+        var faults = SimFaultConfig(short_io_pct=35, sched_shuffle_pct=25)
+
+        def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+            var srv = HttpServer(ServerConfig())
+            var svc = _DstService()
+            var dc = DateCache()
+            var l = TcpListener.bind(io, SockAddr.loopback(0))
+            var addr = l.local_addr()
+            var ss = StopSource()
+            var tok = ss.token()
+            var grp = IoGroup.for_io(io)
+            grp.spawn(
+                io,
+                _DstSrvArg(
+                    Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                    l^,
+                    Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
+                    Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                    tok,
+                ),
+                _dst_srv_entry,
+                usable_stack_bytes=256 * 1024,
+            )
+
+            try:
+                var cli_h1 = (
+                    ClientBuilder().no_tls().http1_only().build_local(io)
+                )
+                with cli_h1^.closing(io) as c1:
+                    var url = String(
+                        "http://127.0.0.1:", addr.port(), "/channel-stream"
+                    )
+                    var r1 = c1.get(io, url)
+                    assert_equal(r1.status, StatusCode.OK)
+                    assert_equal(
+                        String(
+                            from_utf8_lossy=r1.take_body().collect(io).as_span()
+                        ),
+                        "dst-chan-1|dst-chan-2",
+                    )
+
+                var cli_h2 = (
+                    ClientBuilder()
+                    .no_tls()
+                    .http2_prior_knowledge()
+                    .build_local(io)
+                )
+                with cli_h2^.closing(io) as c2:
+                    var url = String(
+                        "http://127.0.0.1:", addr.port(), "/channel-stream"
+                    )
+                    var r2 = c2.get(io, url)
+                    assert_equal(r2.status, StatusCode.OK)
+                    assert_equal(
+                        String(
+                            from_utf8_lossy=r2.take_body().collect(io).as_span()
+                        ),
+                        "dst-chan-1|dst-chan-2",
+                    )
+            except err:
+                _ = ss.request_stop(io.worker())
+                _ = grp^.wait_all(io)
+                raise err^
+
+            _ = ss.request_stop(io.worker())
+            _ = grp^.wait_all(io)
+            _ = tok^
+            _ = srv^
+            _ = svc^
+            _ = dc^
+            return True
+
+        assert_true(
+            sim_run(
+                _entry, seed=seed, faults=faults, strict_fds=True
+            ).into_value()
+        )
 
 
 def main() raises:

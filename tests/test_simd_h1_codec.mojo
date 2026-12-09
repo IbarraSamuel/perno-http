@@ -13,6 +13,7 @@ from perno.bytes import Bytes, BytesMut
 from perno_http.body import (
     Body,
     BodyEvent,
+    BodyStream,
     H1_STEP_EOF,
     H1_STEP_EVENT,
     H1_STEP_NEED_MORE,
@@ -32,12 +33,15 @@ from perno_http.spi.simd_scan import (
     ascii_tolower_inplace_simd,
     ascii_tolower_simd,
     find_byte,
+    find_cr_or_lf,
     find_crlf,
     find_crlf_crlf,
     is_h2_preface_prefix,
     scan_header_name_end,
+    validate_header_name_simd,
     validate_header_value_simd,
 )
+from perno_http.wire import is_http_tchar
 from perno_http.status import StatusCode
 from perno_http.uri import Uri
 from perno_http.version import Version
@@ -607,6 +611,116 @@ def test_h1_split_trailers_across_reads_in_parser() raises:
     assert_equal(tr.get("x-second").value(), Bytes.from_static("2"))
 
     assert_equal(p.step_body(buf, False, ev), H1_STEP_EOF)
+
+
+def _ref_is_tchar(b: UInt8) -> Bool:
+    if (
+        (b >= UInt8(ord("a")) and b <= UInt8(ord("z")))
+        or (b >= UInt8(ord("A")) and b <= UInt8(ord("Z")))
+        or (b >= UInt8(ord("0")) and b <= UInt8(ord("9")))
+    ):
+        return True
+    return (
+        b == UInt8(ord("!"))
+        or b == UInt8(ord("#"))
+        or b == UInt8(ord("$"))
+        or b == UInt8(ord("%"))
+        or b == UInt8(ord("&"))
+        or b == UInt8(ord("'"))
+        or b == UInt8(ord("*"))
+        or b == UInt8(ord("+"))
+        or b == UInt8(ord("-"))
+        or b == UInt8(ord("."))
+        or b == UInt8(ord("^"))
+        or b == UInt8(ord("_"))
+        or b == UInt8(ord("`"))
+        or b == UInt8(ord("|"))
+        or b == UInt8(ord("~"))
+    )
+
+
+def test_simd_tchar_exhaustive_and_find_cr_or_lf() raises:
+    # Exhaustive 0..255 parity for both SIMD validate_header_name_simd and is_http_tchar
+    for v in range(256):
+        var b = UInt8(v)
+        var expected = _ref_is_tchar(b)
+        assert_equal(is_http_tchar(b), expected)
+        # Test at both scalar length 1 and SIMD vector length 33
+        var one = Array[UInt8, 1](fill=b)
+        assert_equal(validate_header_name_simd(Span(one)), expected)
+        var wide = Array[UInt8, 33](fill=UInt8(ord("x")))
+        wide[19] = b
+        assert_equal(validate_header_name_simd(Span(wide)), expected)
+
+    # find_cr_or_lf across SIMD widths
+    var buf = Array[UInt8, 48](fill=UInt8(ord("a")))
+    assert_equal(find_cr_or_lf(Span(buf)), -1)
+    for pos in range(48):
+        buf[pos] = UInt8(0x0D)
+        assert_equal(find_cr_or_lf(Span(buf)), pos)
+        buf[pos] = UInt8(0x0A)
+        assert_equal(find_cr_or_lf(Span(buf)), pos)
+        buf[pos] = UInt8(ord("a"))
+
+
+def test_h1_host_validation_absolute_uri_mismatch_and_http10_te_rejection() raises:
+    var bad_hosts = List[StaticString]()
+    bad_hosts.append("GET / HTTP/1.1\r\nHost: bad host\r\n\r\n")
+    bad_hosts.append("GET / HTTP/1.1\r\nHost: user@example.com\r\n\r\n")
+    bad_hosts.append("GET / HTTP/1.1\r\nHost: example.com:99999\r\n\r\n")
+    bad_hosts.append("GET / HTTP/1.1\r\nHost: example.com:abc\r\n\r\n")
+    bad_hosts.append("GET / HTTP/1.1\r\nHost: [::1\r\n\r\n")
+    bad_hosts.append(
+        "GET http://a.example/x HTTP/1.1\r\nHost: b.example\r\n\r\n"
+    )
+    bad_hosts.append(
+        "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    )
+    for i in range(len(bad_hosts)):
+        var p = H1Parser()
+        var bm = BytesMut(capacity=128)
+        bm.extend(bad_hosts[i])
+        var hdrs = HeaderMap()
+        var got_err = False
+        try:
+            _ = p.parse_head(bm, hdrs, is_eof=False)
+        except err:
+            got_err = err.http_status_u16() == UInt16(400)
+        assert_true(got_err)
+
+    # Valid IPv6 Host and matching case-insensitive absolute URI + Host
+    var p_ok = H1Parser()
+    var bm_ok = BytesMut(capacity=128)
+    bm_ok.extend(
+        "GET http://a.example/x HTTP/1.1\r\nHost: A.EXAMPLE:80\r\n\r\n"
+    )
+    var h_ok = HeaderMap()
+    assert_true(Bool(p_ok.parse_head(bm_ok, h_ok, is_eof=False)))
+
+    var p_v6 = H1Parser()
+    var bm_v6 = BytesMut(capacity=128)
+    bm_v6.extend("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n")
+    var h_v6 = HeaderMap()
+    assert_true(Bool(p_v6.parse_head(bm_v6, h_v6, is_eof=False)))
+
+    # HTTP/1.0 streaming response suppresses Transfer-Encoding: chunked
+    var scratch = BytesMut(capacity=512)
+    var chunks = List[Bytes]()
+    chunks.append(Bytes.from_static("raw"))
+    var resp10 = Response(
+        status=StatusCode.OK,
+        version=Version.HTTP_1_0,
+        body=Body.stream(BodyStream.from_chunks(chunks^)),
+    )
+    H1Encoder.encode_response_head(
+        scratch,
+        resp10,
+        is_head_request=False,
+        force_close=True,
+    )
+    var wire10 = String(from_utf8_lossy=scratch.as_span())
+    assert_false(Bool(wire10.find("transfer-encoding")))
+    assert_true(Bool(wire10.find("connection: close")))
 
 
 def main() raises:

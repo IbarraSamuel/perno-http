@@ -4,6 +4,14 @@ Exports SIMD byte scanners, incremental HTTP/1.1 parser & encoder, RFC 7541
 HPACK encoder/decoder & tables, and RFC 9113 HTTP/2 frame & state codecs.
 """
 
+from perno_http.body import BodySender
+from perno_http.date_cache import (
+    IMF_FIXDATE_LEN,
+    format_imf_fixdate,
+    parse_http_date,
+)
+from perno_http.headers import validate_header_name, validate_header_value
+from perno_http.server import HTTP_DEFAULT_FIBER_STACK_BYTES
 from perno_http.spi.h1_codec import H1Encoder, H1Head, H1Limits, H1Parser
 from perno_http.spi.h2_codec import (
     H2Codec,
@@ -59,9 +67,50 @@ from perno_http.spi.simd_scan import (
     ascii_tolower_inplace_simd,
     ascii_tolower_simd,
     find_byte,
+    find_cr_or_lf,
     find_crlf,
     find_crlf_crlf,
     is_h2_preface_prefix,
     scan_header_name_end,
+    validate_header_name_simd,
     validate_header_value_simd,
+)
+from perno_http.uri import (
+    QueryPair,
+    QueryPairIter,
+    parse_query_pairs,
+    percent_decode_into,
+    percent_decode_span,
+)
+from perno_http.wire import (
+    ByteRangeSpec,
+    Cookie,
+    CookiePair,
+    EncodingPreference,
+    MediaType,
+    MediaTypeParam,
+    SameSite,
+    ascii_eq_ignore_case,
+    ascii_starts_with_ignore_case,
+    etag_strong_eq,
+    etag_weak_eq,
+    format_content_range,
+    format_unsatisfied_content_range,
+    if_match_matches,
+    if_none_match_matches,
+    if_range_matches,
+    is_http_tchar,
+    parse_accept_encoding,
+    parse_byte_range,
+    parse_byte_range_from_headers,
+    parse_content_encoding_tokens,
+    parse_cookie_header,
+    parse_media_type,
+    select_accept_encoding,
+    trim_ows,
+    validate_cookie_domain,
+    validate_cookie_name,
+    validate_cookie_path,
+    validate_cookie_value,
+    weaken_etag,
 )

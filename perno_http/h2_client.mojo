@@ -58,6 +58,7 @@ from perno_http.spi.h2_codec import (
     H2Role,
     H2StepEvent,
     H2StepEventKind,
+    H2StreamIndexMap,
 )
 from perno_http.spi.h2_frame import (
     H2_DEFAULT_MAX_FRAME_SIZE,
@@ -328,11 +329,37 @@ def _h2_client_free_body_slot(raw: MutOpaquePointer[MutUntrackedOrigin]):
 # ===-----------------------------------------------------------------------===#
 
 
+struct _H2ClientDataEntry(Defaultable, Movable):
+    var hdr: BytesMut
+    var payload: Bytes
+
+    @inline(.always)
+    def __init__(out self):
+        self.hdr = BytesMut()
+        self.payload = Bytes()
+
+    @inline(.always)
+    def __init__(out self, var hdr: BytesMut, var payload: Bytes):
+        self.hdr = hdr^
+        self.payload = payload^
+
+    @inline(.always)
+    def __init__(out self, *, deinit move: Self):
+        self.hdr = move.hdr^
+        self.payload = move.payload^
+
+    @inline(.always)
+    def into_parts(deinit self) -> Tuple[BytesMut, Bytes]:
+        return (self.hdr^, self.payload^)
+
+
 struct _H2ClientOutboundQueue(Defaultable, Deinitable, not Movable):
     """Dual-ring priority queue using pooled `BytesMut` buffers.
 
     Producers acquire a dedicated `BytesMut` per frame/batch and transfer
-    ownership into the queue; the writer fiber drains into `ConnWriteBuf`, calls
+    ownership into the queue; bulk `DATA` payloads are attached as zero-copy
+    `Bytes` segments alongside the 9-byte frame header so large uploads avoid
+    copying into `BytesMut`. The writer fiber drains into `ConnWriteBuf`, calls
     `reset_after_write()` (restoring `refcount == 1`), and recycles each
     `BytesMut` back into the free pool for deterministic zero-alloc steady
     state under any scheduling order.
@@ -347,7 +374,7 @@ struct _H2ClientOutboundQueue(Defaultable, Deinitable, not Movable):
 
     var ctrl_queue: List[BytesMut]
     var ctrl_head: Int
-    var data_queue: List[BytesMut]
+    var data_queue: List[_H2ClientDataEntry]
     var data_head: Int
     var free_ctrl_bufs: List[BytesMut]
     var free_data_bufs: List[BytesMut]
@@ -358,7 +385,7 @@ struct _H2ClientOutboundQueue(Defaultable, Deinitable, not Movable):
     def __init__(out self):
         self.ctrl_queue = List[BytesMut](capacity=32)
         self.ctrl_head = 0
-        self.data_queue = List[BytesMut](capacity=64)
+        self.data_queue = List[_H2ClientDataEntry](capacity=64)
         self.data_head = 0
         self.free_ctrl_bufs = List[BytesMut](capacity=Self.MAX_POOL_KEEP)
         for _ in range(Self.CTRL_POOL_INIT):
@@ -427,7 +454,15 @@ struct _H2ClientOutboundQueue(Defaultable, Deinitable, not Movable):
         if self.closed or len(bm) == 0:
             self.recycle_data_buf(bm^)
             return
-        self.data_queue.append(bm^)
+        self.data_queue.append(_H2ClientDataEntry(bm^, Bytes()))
+        self.writer_notify.notify_one()
+
+    @inline(.always)
+    def push_data_segment(mut self, var hdr: BytesMut, var payload: Bytes):
+        if self.closed or (len(hdr) == 0 and len(payload) == 0):
+            self.recycle_data_buf(hdr^)
+            return
+        self.data_queue.append(_H2ClientDataEntry(hdr^, payload^))
         self.writer_notify.notify_one()
 
     def pop_ctrl_buf(mut self) -> Optional[BytesMut]:
@@ -443,19 +478,21 @@ struct _H2ClientOutboundQueue(Defaultable, Deinitable, not Movable):
             self.ctrl_head = 0
         return Optional(bm^)
 
-    def pop_data_buf(mut self) -> Optional[BytesMut]:
+    def pop_data_entry(mut self) -> Optional[_H2ClientDataEntry]:
         if self.data_head >= len(self.data_queue):
             return None
-        var bm = Pointer(
+        var entry = Pointer(
             to=self.data_queue[self.data_head]
         ).unsafe_take_pointee()
-        Pointer(to=self.data_queue[self.data_head]).unsafe_write(BytesMut())
+        Pointer(to=self.data_queue[self.data_head]).unsafe_write(
+            _H2ClientDataEntry()
+        )
         self.data_head += 1
         if self.data_head == len(self.data_queue):
             self.data_queue.clear()
             self.data_head = 0
         self.space_notify.notify_all()
-        return Optional(bm^)
+        return Optional(entry^)
 
     def close(mut self):
         self.closed = True
@@ -490,6 +527,7 @@ struct _H2ClientCore(Deinitable, not Movable):
 
     # Active & pooled stream slots
     var active_slots: List[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
+    var active_slot_index: H2StreamIndexMap
     var free_slots: List[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
     var free_body_slots: List[MutPointer[H2BodySlot, MutUntrackedOrigin]]
     var shutting_down_slots: Bool
@@ -541,6 +579,7 @@ struct _H2ClientCore(Deinitable, not Movable):
         self.active_slots = List[MutPointer[_H2StreamSlot, MutUntrackedOrigin]](
             capacity=32
         )
+        self.active_slot_index = H2StreamIndexMap(initial_buckets=256)
         self.free_slots = List[MutPointer[_H2StreamSlot, MutUntrackedOrigin]](
             capacity=32
         )
@@ -646,6 +685,10 @@ struct _H2ClientCore(Deinitable, not Movable):
     def push_data_buf(mut self, var bm: BytesMut):
         self.outbound.push_data_buf(bm^)
 
+    @inline(.always)
+    def push_data_segment(mut self, var hdr: BytesMut, var payload: Bytes):
+        self.outbound.push_data_segment(hdr^, payload^)
+
     def active_stream_count(self) -> Int:
         return len(self.active_slots)
 
@@ -701,14 +744,14 @@ struct _H2ClientCore(Deinitable, not Movable):
         slot[].caller_attached = True
         slot[].reader_bslot = Optional(bslot)
         slot[].caller_bslot = Optional(bslot)
+        var sidx = len(self.active_slots)
         self.active_slots.append(slot)
+        self.active_slot_index.put(stream_id, sidx)
         return slot
 
+    @inline(.always)
     def find_active_slot_idx(self, stream_id: UInt32) -> Int:
-        for i in range(len(self.active_slots)):
-            if self.active_slots[i][].stream_id == stream_id:
-                return i
-        return -1
+        return self.active_slot_index.get(stream_id)
 
     def detach_reader_slot(mut self, stream_id: UInt32):
         var idx = self.find_active_slot_idx(stream_id)
@@ -717,8 +760,11 @@ struct _H2ClientCore(Deinitable, not Movable):
         var slot = self.active_slots[idx]
         var last = len(self.active_slots) - 1
         if idx != last:
-            self.active_slots[idx] = self.active_slots[last]
+            var moved = self.active_slots[last]
+            self.active_slots[idx] = moved
+            self.active_slot_index.update(moved[].stream_id, idx)
         _ = self.active_slots.pop()
+        self.active_slot_index.remove(stream_id)
 
         slot[].reader_attached = False
         slot[].active = False
@@ -792,11 +838,12 @@ def _h2_writer_fiber[
     var wbuf = ConnWriteBuf(scratch_size=1024, chain_capacity=128)
     var in_ctrl = List[BytesMut](capacity=64)
     var in_data = List[BytesMut](capacity=64)
-    var stop_tok = core[].stop_src.token()
     var abort_tok = core[].writer_abort_src.token()
 
     with w_half^.closing(io) as w:
         while True:
+            if abort_tok.stop_requested():
+                break
             wbuf.reset_after_write()
             var pushed = 0
 
@@ -816,11 +863,18 @@ def _h2_writer_fiber[
                 and len(in_data) < 64
                 and core[].outbound.has_data()
             ):
-                if case .some(var bm) = core[].outbound.pop_data_buf():
-                    in_data.append(bm^)
-                    var idx = len(in_data) - 1
-                    wbuf.push_bytes(in_data[idx].split().freeze())
-                    pushed += 1
+                if case .some(var entry) = core[].outbound.pop_data_entry():
+                    var hdr_bm, payload_b = entry^.into_parts()
+                    if len(hdr_bm) > 0:
+                        in_data.append(hdr_bm^)
+                        var idx = len(in_data) - 1
+                        wbuf.push_bytes(in_data[idx].split().freeze())
+                        pushed += 1
+                    else:
+                        core[].outbound.recycle_data_buf(hdr_bm^)
+                    if len(payload_b) > 0:
+                        wbuf.push_bytes(payload_b^)
+                        pushed += 1
 
             if pushed > 0:
                 try:
@@ -859,11 +913,14 @@ def _h2_writer_fiber[
                 break
 
             try:
-                if stop_tok.stop_possible():
+                # Wait on `abort_tok` (not `stop_tok`) so graceful `close()`
+                # wakes via `outbound.close()` and always flushes queued
+                # `GOAWAY` before exiting.
+                if abort_tok.stop_possible():
                     io.async_op(
                         WithStopToken(
                             core[].outbound.writer_notify.notified(),
-                            stop_tok,
+                            abort_tok,
                         )
                     )
                 else:
@@ -1070,10 +1127,13 @@ def _h2_reader_fiber[
                                 core[].push_ctrl_buf(cbuf^)
                         else:
                             if len(ev.data) > 0:
+                                var chunk = Pointer(
+                                    to=ev.data
+                                ).unsafe_take_pointee()
+                                Pointer(to=ev.data).unsafe_write(Bytes())
                                 var ok = bs[].channel.try_send(
-                                    BodyEvent.data(ev.data.copy())
+                                    BodyEvent.data(chunk^)
                                 )
-                                ev.data = Bytes()
                                 if not ok:
                                     # Peer sent >256 tiny chunks without consumer draining
                                     var cbuf = (
@@ -1295,7 +1355,7 @@ struct H2ClientConn(
         self,
         mut io: I,
         sid: UInt32,
-        data: Span[UInt8, _],
+        var data: Bytes,
         end_stream: Bool,
         deadline_ns: Optional[UInt64],
         stop_token: StopToken,
@@ -1372,10 +1432,15 @@ struct H2ClientConn(
 
             var is_last = end_stream and (off + chunk_len == total)
             var dbuf = core[].outbound.acquire_data_buf()
-            dbuf.reserve(9 + chunk_len)
+            dbuf.reserve(9)
             encode_data_frame_header(dbuf, sid, chunk_len, end_stream=is_last)
-            dbuf.extend(data.unsafe_subspan(offset=off, length=chunk_len))
-            core[].push_data_buf(dbuf^)
+            if off == 0 and chunk_len == total:
+                core[].push_data_segment(dbuf^, data^)
+                if is_last:
+                    core[].codec.mark_local_end_stream(sid)
+                return
+            var seg = data.slice(off, off + chunk_len)
+            core[].push_data_segment(dbuf^, seg^)
             off += chunk_len
             if is_last:
                 core[].codec.mark_local_end_stream(sid)
@@ -1482,7 +1547,7 @@ struct H2ClientConn(
                                 self._send_data_bytes(
                                     io,
                                     sid,
-                                    chunk.as_span(),
+                                    chunk^,
                                     end_stream=False,
                                     deadline_ns=deadline_ns,
                                     stop_token=stop_token,
@@ -1506,7 +1571,7 @@ struct H2ClientConn(
                             self._send_data_bytes(
                                 io,
                                 sid,
-                                Span[UInt8, ImmStaticOrigin](),
+                                Bytes(),
                                 end_stream=True,
                                 deadline_ns=deadline_ns,
                                 stop_token=stop_token,
@@ -1515,7 +1580,7 @@ struct H2ClientConn(
                     self._send_data_bytes(
                         io,
                         sid,
-                        b.as_span(),
+                        b.copy(),
                         end_stream=True,
                         deadline_ns=deadline_ns,
                         stop_token=stop_token,

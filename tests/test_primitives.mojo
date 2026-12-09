@@ -1,6 +1,6 @@
 """Comprehensive M1 unit & `alloc_spy == 0` tests for `perno_http` core primitives."""
 
-from std.collections import List, Span
+from std.collections import Array, List, Span
 from std.memory import MutOpaquePointer, MutPointer, Pointer
 from std.sys import size_of
 from std.testing import (
@@ -11,10 +11,19 @@ from std.testing import (
     assert_true,
 )
 
-from perno import Duration, FiberIo, SockAddr, TcpStream, sim_run
+from perno import (
+    Duration,
+    FiberIo,
+    SockAddr,
+    StopSource,
+    StopToken,
+    TcpStream,
+    sim_run,
+)
 from perno.bytes import Bytes, BytesMut
 from perno.core.error import IoError
 from perno.core.traits import Send
+from perno.io.traits import IoGroup
 from perno.proactor import SimProactor
 from perno_tls import MaybeTlsStream
 from perno_tls.error import TlsError
@@ -22,12 +31,22 @@ from perno_http.body import (
     H1_STEP_EOF,
     H1_STEP_EVENT,
     H1_STEP_NEED_MORE,
+    TRY_CHUNK_DATA,
+    TRY_CHUNK_EOF,
+    TRY_CHUNK_WOULD_BLOCK,
     Body,
+    BodyChannel,
     BodyEvent,
+    BodySender,
     BodyStream,
     H2BodySlot,
 )
 from perno_http.connection_info import ArcConnectionInfo, ConnectionInfo
+from perno_http.date_cache import (
+    IMF_FIXDATE_LEN,
+    format_imf_fixdate,
+    parse_http_date,
+)
 from perno_http.error import H2ErrorCode, HttpError, HttpErrorCode
 from perno_http.extensions import Extensions
 from perno_http.headers import HeaderEntry, HeaderId, HeaderMap
@@ -36,8 +55,27 @@ from perno_http.request import Request, RequestBuilder
 from perno_http.response import Response, ResponseBuilder
 from perno_http.slab import ConnReadSlab, ConnWriteBuf
 from perno_http.status import StatusCode
-from perno_http.uri import Uri
+from perno_http.uri import Uri, parse_query_pairs, percent_decode_span
 from perno_http.version import Version
+from perno_http.wire import (
+    ByteRangeSpec,
+    Cookie,
+    SameSite,
+    etag_strong_eq,
+    etag_weak_eq,
+    format_content_range,
+    format_unsatisfied_content_range,
+    if_match_matches,
+    if_none_match_matches,
+    if_range_matches,
+    parse_accept_encoding,
+    parse_byte_range,
+    parse_content_encoding_tokens,
+    parse_cookie_header,
+    parse_media_type,
+    select_accept_encoding,
+    weaken_etag,
+)
 from tests.support.alloc_spy_guard import AllocSpy
 
 
@@ -678,6 +716,402 @@ def test_alloc_spy_slab_recycle_and_zero_alloc_steady_state() raises:
         )
         assert_equal(tcnt, UInt64(0))
         assert_true(delta <= Int64(0))
+
+
+def test_struct_sizes_and_8_new_web_header_ids() raises:
+    assert_true(size_of[Body]() <= 256)
+    assert_true(size_of[HeaderMap]() <= 800)
+    assert_true(size_of[Request]() <= 1152)
+    assert_true(size_of[Response]() <= 1024)
+    assert_equal(size_of[Extensions](), 8)
+
+    assert_equal(
+        HeaderId.from_span("X-Content-Type-Options".as_bytes()),
+        HeaderId.X_CONTENT_TYPE_OPTIONS,
+    )
+    assert_equal(
+        HeaderId.X_CONTENT_TYPE_OPTIONS.as_static_string(),
+        "x-content-type-options",
+    )
+    assert_equal(
+        HeaderId.from_span("X-Frame-Options".as_bytes()),
+        HeaderId.X_FRAME_OPTIONS,
+    )
+    assert_equal(
+        HeaderId.from_span("Referrer-Policy".as_bytes()),
+        HeaderId.REFERRER_POLICY,
+    )
+    assert_equal(
+        HeaderId.from_span("Strict-Transport-Security".as_bytes()),
+        HeaderId.STRICT_TRANSPORT_SECURITY,
+    )
+    assert_equal(
+        HeaderId.from_span("Sec-WebSocket-Protocol".as_bytes()),
+        HeaderId.SEC_WEBSOCKET_PROTOCOL,
+    )
+    assert_equal(
+        HeaderId.from_span("Access-Control-Request-Method".as_bytes()),
+        HeaderId.ACCESS_CONTROL_REQUEST_METHOD,
+    )
+    assert_equal(
+        HeaderId.from_span("Access-Control-Request-Headers".as_bytes()),
+        HeaderId.ACCESS_CONTROL_REQUEST_HEADERS,
+    )
+    assert_equal(
+        HeaderId.from_span("X-Accel-Buffering".as_bytes()),
+        HeaderId.X_ACCEL_BUFFERING,
+    )
+
+    var hm = HeaderMap()
+    hm.append(HeaderId.X_CONTENT_TYPE_OPTIONS, "nosniff")
+    hm.append(HeaderId.X_FRAME_OPTIONS, "DENY")
+    hm.append(HeaderId.REFERRER_POLICY, "strict-origin")
+    hm.append(HeaderId.STRICT_TRANSPORT_SECURITY, "max-age=63072000")
+    hm.append(HeaderId.SEC_WEBSOCKET_PROTOCOL, "chat")
+    hm.append(HeaderId.ACCESS_CONTROL_REQUEST_METHOD, "POST")
+    hm.append(HeaderId.ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
+    hm.append(HeaderId.X_ACCEL_BUFFERING, "no")
+    assert_equal(len(hm), 8)
+    assert_equal(hm.remove(HeaderId.X_FRAME_OPTIONS), 1)
+    assert_equal(len(hm), 7)
+    assert_false(hm.contains(HeaderId.X_FRAME_OPTIONS))
+    assert_equal(
+        hm.get(HeaderId.X_ACCEL_BUFFERING).value(), Bytes.from_static("no")
+    )
+
+
+def test_uri_forbidden_chars_spans_percent_decode_and_query_pairs() raises:
+    var bad_uris = List[StaticString]()
+    bad_uris.append("/a<b")
+    bad_uris.append("/a>b")
+    bad_uris.append('/a"b')
+    bad_uris.append("/a{b")
+    bad_uris.append("/a}b")
+    bad_uris.append("/a|b")
+    bad_uris.append("/a\\b")
+    bad_uris.append("/a^b")
+    bad_uris.append("/a`b")
+    bad_uris.append("http://example.com/x<y")
+    for i in range(len(bad_uris)):
+        var got_err = False
+        try:
+            _ = Uri.parse(Bytes.from_static(bad_uris[i]))
+        except err:
+            got_err = err.code == HttpErrorCode.INVALID_URI
+        assert_true(got_err)
+
+    var u1 = Uri.parse(
+        Bytes.from_static("/items/42?a=1&b=hello+world&flag&empty=&enc=%2F%3D")
+    )
+    assert_equal(String(from_utf8_lossy=u1.path_span()), "/items/42")
+    assert_equal(
+        String(from_utf8_lossy=u1.query_span().value()),
+        "a=1&b=hello+world&flag&empty=&enc=%2F%3D",
+    )
+
+    var u_abs = Uri.parse(Bytes.from_static("http://example.com"))
+    assert_equal(String(from_utf8_lossy=u_abs.path_span()), "/")
+    assert_false(Bool(u_abs.query_span()))
+
+    var pairs = parse_query_pairs(u1.query_span().value())
+    assert_equal(len(pairs), 5)
+    assert_equal(pairs[0].key, Bytes.from_static("a"))
+    assert_equal(pairs[0].value, Bytes.from_static("1"))
+    assert_equal(pairs[1].key, Bytes.from_static("b"))
+    assert_equal(pairs[1].value, Bytes.from_static("hello world"))
+    assert_equal(pairs[2].key, Bytes.from_static("flag"))
+    assert_equal(pairs[2].value, Bytes.from_static(""))
+    assert_equal(pairs[3].key, Bytes.from_static("empty"))
+    assert_equal(pairs[3].value, Bytes.from_static(""))
+    assert_equal(pairs[4].key, Bytes.from_static("enc"))
+    assert_equal(pairs[4].value, Bytes.from_static("/="))
+
+    var dec_no_plus = percent_decode_span(
+        "a+b%20c".as_bytes(), plus_as_space=False
+    )
+    assert_equal(dec_no_plus, Bytes.from_static("a+b c"))
+
+    var bad_pct = False
+    try:
+        _ = percent_decode_span("bad%2G".as_bytes())
+    except err:
+        bad_pct = err.code == HttpErrorCode.INVALID_URI
+    assert_true(bad_pct)
+
+
+def test_parse_http_date_all_three_rfc9110_formats() raises:
+    # Sun, 06 Nov 1994 08:49:37 GMT == 784111777
+    assert_equal(
+        parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT".as_bytes()).value(),
+        UInt64(784111777),
+    )
+    assert_equal(
+        parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT".as_bytes()).value(),
+        UInt64(784111777),
+    )
+    assert_equal(
+        parse_http_date("Sun Nov  6 08:49:37 1994".as_bytes()).value(),
+        UInt64(784111777),
+    )
+    assert_equal(
+        parse_http_date("Thu, 29 Feb 2024 00:00:00 GMT".as_bytes()).value(),
+        UInt64(1709164800),
+    )
+    assert_false(
+        Bool(parse_http_date("Wed, 29 Feb 2023 00:00:00 GMT".as_bytes()))
+    )
+    assert_false(Bool(parse_http_date("not-a-date".as_bytes())))
+
+    var ts_samples = List[UInt64]()
+    ts_samples.append(UInt64(0))
+    ts_samples.append(UInt64(784111777))
+    ts_samples.append(UInt64(1709164800))
+    ts_samples.append(UInt64(1796815200))
+    var buf = Array[UInt8, IMF_FIXDATE_LEN](fill=UInt8(0))
+    for i in range(len(ts_samples)):
+        format_imf_fixdate(ts_samples[i], buf)
+        var parsed = parse_http_date(Span(buf))
+        assert_true(Bool(parsed))
+        assert_equal(parsed.value(), ts_samples[i])
+
+
+def test_wire_rfc9110_and_rfc6265_helpers() raises:
+    # ByteRangeSpec
+    var r1 = parse_byte_range("bytes=0-99".as_bytes(), Int64(1000))
+    assert_true(r1.is_partial())
+    assert_equal(r1.start, Int64(0))
+    assert_equal(r1.end, Int64(99))
+    assert_equal(r1.content_length(), Int64(100))
+
+    var r_suf = parse_byte_range("bytes=-25".as_bytes(), Int64(100))
+    assert_true(r_suf.is_partial())
+    assert_equal(r_suf.start, Int64(75))
+    assert_equal(r_suf.end, Int64(99))
+
+    var r_unsat = parse_byte_range("bytes=500-600".as_bytes(), Int64(100))
+    assert_true(r_unsat.is_unsatisfiable())
+
+    var r_multi = parse_byte_range("bytes=0-10, 20-30".as_bytes(), Int64(100))
+    assert_true(r_multi.is_none())
+
+    assert_equal(
+        format_content_range(0, 99, 1000),
+        Bytes.from_static("bytes 0-99/1000"),
+    )
+    assert_equal(
+        format_unsatisfied_content_range(1000),
+        Bytes.from_static("bytes */1000"),
+    )
+
+    # ETag / conditional headers (RFC 9110 §8.8.3: W/ is strictly case-sensitive)
+    assert_true(etag_strong_eq('"abc"'.as_bytes(), '"abc"'.as_bytes()))
+    assert_false(etag_strong_eq('W/"abc"'.as_bytes(), '"abc"'.as_bytes()))
+    assert_true(etag_weak_eq('W/"abc"'.as_bytes(), '"abc"'.as_bytes()))
+    assert_false(etag_weak_eq('w/"abc"'.as_bytes(), '"abc"'.as_bytes()))
+    assert_equal(weaken_etag('"abc"'.as_bytes()), Bytes.from_static('W/"abc"'))
+
+    var ch = HeaderMap()
+    ch.append(HeaderId.IF_NONE_MATCH, '"x", W/"abc"')
+    assert_true(if_none_match_matches(ch, '"abc"'.as_bytes()))
+    ch.append(HeaderId.IF_MATCH, 'W/"abc"')
+    assert_false(if_match_matches(ch, '"abc"'.as_bytes()))
+    ch.insert(HeaderId.IF_RANGE, '"abc"')
+    assert_true(if_range_matches(ch, '"abc"'.as_bytes(), UInt64(100)))
+    ch.insert(HeaderId.IF_RANGE, 'W/"abc"')
+    assert_false(if_range_matches(ch, '"abc"'.as_bytes(), UInt64(100)))
+    ch.insert(HeaderId.IF_RANGE, "Sun, 06 Nov 1994 08:49:37 GMT")
+    assert_true(if_range_matches(ch, '"abc"'.as_bytes(), UInt64(784111777)))
+    assert_false(if_range_matches(ch, '"abc"'.as_bytes(), UInt64(784111778)))
+
+    # Accept-Encoding / Content-Encoding / MediaType
+    var eh = HeaderMap()
+    eh.append(HeaderId.ACCEPT_ENCODING, "gzip;q=0.5, br;q=0.9, zstd;q=0")
+    assert_equal(
+        select_accept_encoding(
+            eh,
+            allow_gzip=True,
+            allow_deflate=True,
+            allow_br=True,
+            allow_zstd=True,
+        ),
+        "br",
+    )
+    eh.append(HeaderId.CONTENT_ENCODING, "gzip, br")
+    var ce_toks = parse_content_encoding_tokens(eh)
+    assert_equal(len(ce_toks), 2)
+    assert_equal(ce_toks[0], Bytes.from_static("gzip"))
+    assert_equal(ce_toks[1], Bytes.from_static("br"))
+
+    var mt = parse_media_type(
+        'Application/JSON; charset="utf-8"; version=2'.as_bytes()
+    )
+    assert_equal(mt.essence, Bytes.from_static("application/json"))
+    assert_equal(mt.param("charset").value(), Bytes.from_static("utf-8"))
+    assert_equal(mt.param("version").value(), Bytes.from_static("2"))
+
+    # Cookie (RFC 6265 / 6265bis)
+    var ck = Cookie(
+        name=String("__Host-sid"),
+        value=String("tok123"),
+        http_only=True,
+        secure=True,
+        same_site=Optional(SameSite.Strict),
+        path=Optional(String("/")),
+        max_age=Optional(Int64(3600)),
+    )
+    var set_hdr = ck.to_set_cookie_bytes()
+    var ck2 = Cookie.parse_set_cookie(set_hdr.as_span())
+    assert_equal(ck2, ck)
+
+    var bad_ck = Cookie(
+        name=String("a"),
+        value=String("b"),
+        secure=False,
+        same_site=Optional(SameSite.None_),
+    )
+    var bad_ck_err = False
+    try:
+        bad_ck.validate()
+    except err:
+        bad_ck_err = err.code == HttpErrorCode.INVALID_HEADER_VALUE
+    assert_true(bad_ck_err)
+
+    var cpairs = parse_cookie_header('a=1; b="two"; c=3'.as_bytes())
+    assert_equal(len(cpairs), 3)
+    assert_equal(cpairs[0].name, Bytes.from_static("a"))
+    assert_equal(cpairs[0].value, Bytes.from_static("1"))
+    assert_equal(cpairs[1].name, Bytes.from_static("b"))
+    assert_equal(cpairs[1].value, Bytes.from_static("two"))
+    assert_equal(cpairs[2].name, Bytes.from_static("c"))
+    assert_equal(cpairs[2].value, Bytes.from_static("3"))
+
+
+struct _BodyChanProdArg(Deinitable, Movable):
+    var tx: BodySender
+
+    def __init__(out self, var tx: BodySender):
+        self.tx = tx^
+
+    def into_sender(deinit self) -> BodySender:
+        return self.tx^
+
+
+def _body_chan_producer(
+    mut io: FiberIo[SimProactor], var arg: _BodyChanProdArg
+) raises:
+    var tx = arg^.into_sender()
+    tx.send_data(io, Bytes.from_static("c1-"))
+    tx.send_data(io, Bytes.from_static("c2-"))
+    tx.send_data(io, Bytes.from_static("c3-"))
+    tx.send_data(io, Bytes.from_static("c4"))
+    var tr = HeaderMap()
+    tr.append("x-sum", "ok")
+    tx.send_trailers(io, tr^)
+    tx.close()
+
+
+def test_body_channel_backpressure_trailers_fail_and_peer_stop() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises:
+        # 1. Bounded capacity=2 backpressure + trailers
+        var tx, body = BodyChannel.open(io, capacity=2)
+        var grp = IoGroup.for_io(io)
+        grp.spawn(io, _BodyChanProdArg(tx^), _body_chan_producer)
+
+        var bs_opt = body.take_stream()
+        var bs = bs_opt.unsafe_take()
+        var out = bs.collect_bytes(io)
+        assert_equal(out, Bytes.from_static("c1-c2-c3-c4"))
+        assert_equal(
+            bs.trailers().value()[].get("x-sum").value(),
+            Bytes.from_static("ok"),
+        )
+        _ = grp^.wait_all(io)
+
+        # 2. try_next_chunk + non-blocking fail() propagation
+        var tx2, body2 = BodyChannel.open(io, capacity=4)
+        var bs2_opt = body2.take_stream()
+        var bs2 = bs2_opt.unsafe_take()
+        var st_wb, _ = bs2.try_next_chunk()
+        assert_equal(st_wb, TRY_CHUNK_WOULD_BLOCK)
+        assert_true(tx2.try_send_data(Bytes.from_static("hello")))
+        var st_d, tc_out = bs2.try_next_chunk()
+        assert_equal(st_d, TRY_CHUNK_DATA)
+        assert_equal(tc_out, Bytes.from_static("hello"))
+        tx2.fail(HttpError.simple(HttpErrorCode.TIMEOUT, "boom"))
+        var got_fail = False
+        try:
+            _ = bs2.next_chunk(io)
+        except err:
+            got_fail = err.code == HttpErrorCode.TIMEOUT
+        assert_true(got_fail)
+
+        # 3. Dropping/aborting consumer triggers is_closed() + peer_stop_token()
+        var tx3, body3 = BodyChannel.open(io, capacity=2)
+        var peer_tok = tx3.peer_stop_token()
+        assert_false(tx3.is_closed())
+        assert_false(peer_tok.stop_requested())
+        _ = body3^
+        assert_true(tx3.is_closed())
+        assert_true(peer_tok.stop_requested())
+        _ = tx3^
+
+        # 4. Parent StopSource firing triggers peer_stop_token() + is_closed()
+        var p_ss = StopSource()
+        var tx4, body4 = BodyChannel.open(
+            io, capacity=2, stop_token=p_ss.token()
+        )
+        var p_peer_tok = tx4.peer_stop_token()
+        assert_false(tx4.is_closed())
+        assert_false(p_peer_tok.stop_requested())
+        _ = p_ss.request_stop(io.worker())
+        assert_true(tx4.is_closed())
+        assert_true(p_peer_tok.stop_requested())
+        _ = body4^
+        _ = tx4^
+        _ = p_ss^
+
+        # 5. Consumer next_chunk timeout aborts BodyChannel & fires peer_stop_token()
+        var tx5, body5 = BodyChannel.open(io, capacity=2)
+        var peer_tok5 = tx5.peer_stop_token()
+        var bs5_opt = body5.take_stream()
+        var bs5 = bs5_opt.unsafe_take()
+        var got_to5 = False
+        try:
+            _ = bs5.next_chunk(io, timeout=Optional(Duration.ms(10)))
+        except err:
+            got_to5 = err.code == HttpErrorCode.TIMEOUT
+        assert_true(got_to5)
+        assert_true(tx5.is_closed())
+        assert_true(peer_tok5.stop_requested())
+        _ = bs5^
+        _ = tx5^
+
+        # 6. HeaderMap remove promotes overflow entries into MaybeUninit inline slots
+        var hm_prom = HeaderMap()
+        for idx in range(16):
+            if idx == 3 or idx == 13:
+                hm_prom.append(HeaderId.X_ACCEL_BUFFERING, "yes")
+            else:
+                hm_prom.append(
+                    String("x-custom-", idx),
+                    String("v", idx),
+                )
+        assert_equal(len(hm_prom), 16)
+        assert_equal(hm_prom.remove(HeaderId.X_ACCEL_BUFFERING), 2)
+        assert_equal(len(hm_prom), 14)
+        var hm_moved = hm_prom^
+        var hm_copied = hm_moved.copy()
+        assert_equal(len(hm_copied), 14)
+        assert_equal(
+            hm_copied.get("x-custom-15").value(), Bytes.from_static("v15")
+        )
+        assert_equal(
+            hm_copied.get("x-custom-0").value(), Bytes.from_static("v0")
+        )
+        _ = hm_moved^
+        _ = hm_copied^
+
+    _ = sim_run(_entry, seed=101, strict_fds=True)
 
 
 def main() raises:

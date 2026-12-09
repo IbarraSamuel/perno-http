@@ -45,6 +45,8 @@ from perno_http import (
     Body,
     ClientBuilder,
     DateCache,
+    HeaderId,
+    HeaderMap,
     HttpClient,
     HttpError,
     HttpServer,
@@ -69,9 +71,20 @@ comptime _MEASURED_ROUNDS: Int = 500
 
 
 def _zero_alloc_handler(var req: Request) -> Response:
+    var p = req.uri.path_span()
+    var is_post = req.method == Method.POST
+    var ok_full = (not is_post) or req.body.is_full()
+    var ok_path = len(p) > 0
     _ = req^
+    var hdrs = HeaderMap()
+    hdrs.append_validated(
+        HeaderId.X_CONTENT_TYPE_OPTIONS, Bytes(), Bytes.from_static("nosniff")
+    )
     return Response(
-        status=StatusCode.OK,
+        status=StatusCode.OK if (
+            ok_full and ok_path
+        ) else StatusCode.BAD_REQUEST,
+        headers=hdrs^,
         body=Body.from_static("ok"),
     )
 
@@ -215,7 +228,7 @@ def _run_plain_h1_keepalive[
             usable_stack_bytes=256 * 1024,
         )
 
-        var cli = ClientBuilder().http1_only().build_local(io)
+        var cli = ClientBuilder().no_tls().http1_only().build_local(io)
         with cli^.closing(io) as c:
             var url_str = String("http://127.0.0.1:", addr.port(), "/h1")
             var uri = Uri.parse(Bytes.copy_from(url_str.as_bytes()))
@@ -300,11 +313,13 @@ def _run_plain_h1_pipelined[
         var tcp = TcpStream.connect(io, addr)
         with tcp^.closing(io) as conn:
             # 4 pipelined requests per batch * 125 batches = 500 requests
+            # (includes buffered fixed-length POST exercising Body.full fast-path!)
             var batch_req = Bytes.from_static(
-                "GET /p1 HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                "GET /p2 HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                "GET /p3 HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                "GET /p4 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                "GET /p1 HTTP/1.1\r\nHost: localhost\r\n\r\nPOST /p2"
+                " HTTP/1.1\r\nHost: localhost\r\nContent-Length:"
+                " 4\r\n\r\npingGET /p3 HTTP/1.1\r\nHost: localhost\r\n\r\nPOST"
+                " /p4 HTTP/1.1\r\nHost: localhost\r\nContent-Length:"
+                " 4\r\n\r\npong"
             )
             var rx = Array[UInt8, 4096](fill=UInt8(0))
 
@@ -397,7 +412,9 @@ def _run_plain_h2c_multiplexed[
             usable_stack_bytes=256 * 1024,
         )
 
-        var cli = ClientBuilder().http2_prior_knowledge().build_local(io)
+        var cli = (
+            ClientBuilder().no_tls().http2_prior_knowledge().build_local(io)
+        )
         with cli^.closing(io) as c:
             var url_str = String("http://127.0.0.1:", addr.port(), "/h2c")
             var uri = Uri.parse(Bytes.copy_from(url_str.as_bytes()))

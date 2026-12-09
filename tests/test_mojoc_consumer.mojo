@@ -32,14 +32,17 @@ from perno.spi import Proactor, Runtime, with_default_runtime
 from perno_http import (
     PERNO_HTTP_VERSION,
     Body,
+    BodyChannel,
     ClientBuilder,
     DateCache,
     Extensions,
+    H2SettingsConfig,
     HeaderId,
     HeaderMap,
     HttpClient,
     HttpError,
     HttpServer,
+    LimitsConfig,
     Method,
     Request,
     Response,
@@ -51,7 +54,16 @@ from perno_http import (
 )
 from perno_http._compat import PERNO_HTTP_VERSION as COMPAT_VERSION
 from perno_http.experimental import HttpRuntimeStats
-from perno_http.spi import H1Parser, H2Codec, H2Role, HpackDecoder
+from perno_http.spi import (
+    HTTP_DEFAULT_FIBER_STACK_BYTES,
+    Cookie,
+    H1Parser,
+    H2Codec,
+    H2Role,
+    HpackDecoder,
+    parse_byte_range,
+    parse_http_date,
+)
 
 
 @fieldwise_init
@@ -127,6 +139,38 @@ def test_consumer_tiers_primitives_and_extensions() raises:
     var stats = HttpRuntimeStats()
     stats.record_h1_request()
     assert_equal(stats.h1_requests, UInt64(1))
+
+    # Exercise Wave-1 Tier-1 & Tier-2 exports across `.mojoc` boundary
+    var hdrs_web = HeaderMap()
+    hdrs_web.append(HeaderId.X_CONTENT_TYPE_OPTIONS, "nosniff")
+    hdrs_web.append(HeaderId.X_ACCEL_BUFFERING, "no")
+    assert_equal(len(hdrs_web), 2)
+
+    var cfg_nt = (
+        ClientBuilder()
+        .no_tls()
+        .h1_limits(LimitsConfig())
+        .h2_settings(H2SettingsConfig())
+        .build()
+    )
+    assert_true(cfg_nt.tls_disabled)
+
+    var u_sp = Uri.parse(Bytes.from_static("/hello?a=1"))
+    assert_equal(String(from_utf8_lossy=u_sp.path_span()), "/hello")
+    assert_equal(
+        parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT".as_bytes()).value(),
+        UInt64(784111777),
+    )
+    var rng = parse_byte_range("bytes=0-9".as_bytes(), Int64(100))
+    assert_true(rng.is_partial())
+    var ck = Cookie(name=String("sid"), value=String("ok"))
+    assert_true(len(ck.to_set_cookie_bytes()) > 0)
+
+    var tx_c, body_c = BodyChannel.create(capacity=4)
+    assert_true(tx_c.try_send_data(Bytes.from_static("chan")))
+    tx_c.close()
+    _ = body_c^
+    assert_true(HTTP_DEFAULT_FIBER_STACK_BYTES >= 64 * 1024)
 
     var p = H1Parser()
     _ = p^

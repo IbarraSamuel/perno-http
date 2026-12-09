@@ -16,38 +16,33 @@ Features:
 
 from std.collections import Span
 from std.memory import MutOpaquePointer, MutPointer, Pointer
-from std.reflection import reflect
 
 from perno.bytes import Bytes
-from perno.core.combinators import WithStopToken
 from perno.core.duration import Duration
 from perno.core.error import IoError
 from perno.core.stop import StopToken
-from perno.fiber.executor import FiberIo
-from perno.io.tcp import RecvTimeoutSender, TcpStream
-from perno.io.traits import Deadline, Io, ProactorIo
-from perno.proactor import (
-    EpollProactor,
-    IoUringProactor,
-    KqueueProactor,
-    NoopProactor,
-    SimProactor,
-)
+from perno.io.tcp import TcpStream
+from perno.io.traits import Deadline, Io
 from perno.service import Service
 from perno_tls.maybe_tls import MaybeTlsStream
 from perno_http._compat import rebind_var
+from perno_http._io_util import _stream_read_with
 from perno_http.body import (
     H1_STEP_EOF,
     H1_STEP_EVENT,
     H1_STEP_NEED_MORE,
+    TRY_CHUNK_DATA,
+    TRY_CHUNK_EOF,
     Body,
     BodyEvent,
     BodyStream,
     H1ServerAbortFn,
+    H1ServerBodyLease,
 )
 from perno_http.connection_info import ArcConnectionInfo
 from perno_http.date_cache import DateCache
 from perno_http.error import HttpError, HttpErrorCode
+from perno_http.experimental import HttpRuntimeStats
 from perno_http.extensions import Extensions
 from perno_http.headers import HeaderId, HeaderMap
 from perno_http.method import Method
@@ -67,83 +62,11 @@ from perno_http.version import Version
 
 
 # ===-----------------------------------------------------------------------===#
-# Transport Read Helper (Timeout + StopToken, Zero Alloc)
+# Transport Read Helper & Connection-Scoped Body Lease Guard
 # ===-----------------------------------------------------------------------===#
 
 
-def _plain_recv_timeout_stoppable[
-    I: Io
-](
-    mut io: I,
-    fd: Int32,
-    buf: Span[mut=True, UInt8, _],
-    timeout_ns: UInt64,
-    stop_token: StopToken,
-) raises IoError -> Int:
-    var bptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-    var blen = len(buf)
-    comptime if I == FiberIo[SimProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[SimProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[SimProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, timeout_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[KqueueProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[KqueueProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[KqueueProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, timeout_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[IoUringProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[IoUringProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[IoUringProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, timeout_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[EpollProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[EpollProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[EpollProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, timeout_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[NoopProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[NoopProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[NoopProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, timeout_ns
-            ),
-            stop_token,
-        )
-    elif reflect[I].base_name() == "ProactorIo":
-        if io.io_is_simulated():
-            var pio = Pointer(to=io).unsafe_bitcast[
-                ProactorIo[origin=MutUntrackedOrigin, P=SimProactor]
-            ]()
-            return pio[].async_op(
-                WithStopToken(
-                    RecvTimeoutSender[SimProactor](
-                        pio[].proactor_ptr(), fd, bptr, blen, timeout_ns
-                    ),
-                    stop_token,
-                )
-            )
-        if stop_token.stop_requested():
-            raise IoError.STOPPED
-        return io.io_recv_timeout(fd, bptr, blen, timeout_ns)
-    else:
-        if stop_token.stop_requested():
-            raise IoError.STOPPED
-        return io.io_recv_timeout(fd, bptr, blen, timeout_ns)
-
-
+@inline(.always)
 def _h1_stream_read_with[
     I: Io
 ](
@@ -153,26 +76,48 @@ def _h1_stream_read_with[
     timeout: Optional[Duration],
     stop_token: StopToken,
 ) raises IoError -> Int:
-    if stop_token.stop_requested():
-        raise IoError.STOPPED
-    if stream.is_tls():
-        return stream._tls.unsafe_ptr()[].read_with(
-            io, buf, timeout, stop_token
-        )
-    if case .some(t) = timeout:
-        var ns = t.as_ns()
-        if ns == 0:
-            ns = 1
-        if stop_token.stop_possible():
-            return _plain_recv_timeout_stoppable(
-                io, stream._plain.unsafe_ptr()[].fd, buf, ns, stop_token
-            )
-        return stream._plain.unsafe_ptr()[].recv_timeout(io, buf, ns)
-    if stop_token.stop_possible():
-        return stream._plain.unsafe_ptr()[].recv_stoppable(
-            io, buf.unsafe_ptr(), len(buf), stop_token
-        )
-    return stream._plain.unsafe_ptr()[].read(io, buf)
+    return _stream_read_with(stream, io, buf, timeout, stop_token)
+
+
+struct _H1LeaseGuard(Deinitable, Movable):
+    """RAII holder for lazily allocated per-connection `H1ServerBodyLease`."""
+
+    var lease: Optional[MutPointer[H1ServerBodyLease, MutUntrackedOrigin]]
+
+    @inline(.always)
+    def __init__(out self):
+        self.lease = None
+
+    @inline(.always)
+    def get_or_alloc(
+        mut self,
+        stream_ptr: MutPointer[MaybeTlsStream[TcpStream], MutUntrackedOrigin],
+        slab_ptr: MutPointer[ConnReadSlab, MutUntrackedOrigin],
+        state_ptr: MutOpaquePointer[MutUntrackedOrigin],
+    ) -> MutPointer[H1ServerBodyLease, MutUntrackedOrigin]:
+        if case .some(ptr) = self.lease:
+            return ptr
+        var ptr = H1ServerBodyLease.allocate(stream_ptr, slab_ptr, state_ptr)
+        self.lease = Optional(ptr)
+        return ptr
+
+    @inline(.always)
+    def end_active(mut self) -> Tuple[Bool, Bool]:
+        """Invalidates any active request lease; returns `(unused_100_continue, io_errored)`.
+        """
+        if case .some(ptr) = self.lease:
+            var unused_100 = ptr[].pending_100_continue
+            var io_err = ptr[].io_errored
+            ptr[].pending_100_continue = False
+            ptr[].io_errored = False
+            ptr[].end_request()
+            return (unused_100, io_err)
+        return (False, False)
+
+    def __deinit__(deinit self):
+        if case .some(ptr) = self.lease:
+            ptr[].end_request()
+            H1ServerBodyLease.release(ptr)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -463,6 +408,7 @@ def serve_h1_connection[
     config: ServerConfig,
     mut upgrade_handler: U,
     stop_token: StopToken = StopToken(),
+    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
 ) raises:
     var slab = ConnReadSlab(
         slab_size=config.limits.read_slab_size,
@@ -478,6 +424,7 @@ def serve_h1_connection[
         config,
         upgrade_handler,
         stop_token,
+        stats,
     )
 
 
@@ -495,6 +442,7 @@ def serve_h1_connection_with_slab[
     config: ServerConfig,
     mut upgrade_handler: U,
     stop_token: StopToken = StopToken(),
+    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
 ) raises:
     """Drives an HTTP/1.1 connection over `MaybeTlsStream[TcpStream]` using `initial_slab`.
 
@@ -513,6 +461,7 @@ def serve_h1_connection_with_slab[
     var body_state = _H1ServerBodyState(
         Pointer(to=parser).unsafe_origin_cast[MutUntrackedOrigin]()
     )
+    var lease_guard = _H1LeaseGuard()
 
     var hit_eof = False
     var keep_alive = True
@@ -649,6 +598,8 @@ def serve_h1_connection_with_slab[
                 if n == 0:
                     hit_eof = True
                 else:
+                    if case .some(sp) = stats:
+                        sp[].bytes_read += UInt64(n)
                     slab.commit_read(n)
                     if not header_dl_armed:
                         if case .some(hrt) = config.header_read_timeout:
@@ -660,8 +611,13 @@ def serve_h1_connection_with_slab[
 
             var head = head_opt.unsafe_take()
             had_any_request = True
+            if case .some(sp) = stats:
+                sp[].record_h1_request()
 
-            # Handle Expect: 100-continue
+            # Deferred `Expect: 100-continue` (RFC 9110 §10.1.1):
+            # Reject oversized Content-Length immediately with 413; otherwise defer
+            # `HTTP/1.1 100 Continue` until the handler actually reads the body.
+            var pending_100 = False
             if head.expect_100_continue:
                 if case .some(cl) = head.content_length:
                     if cl > config.limits.max_body_bytes:
@@ -698,41 +654,70 @@ def serve_h1_connection_with_slab[
                             force_abort = True
                             _close_or_abort_stream(io, stream^, force_abort)
                             return
-                    H1Encoder.encode_100_continue(wbuf)
-                    try:
-                        _flush_write_buf(
-                            io,
-                            stream,
-                            wbuf,
-                            _drain_flush_timeout(config, stop_token),
-                        )
-                    except:
-                        wbuf.reset_after_write()
-                        force_abort = True
-                        _close_or_abort_stream(io, stream^, force_abort)
-                        return
+                    if slab.readable_len() == 0:
+                        pending_100 = True
 
-            # Build Request
+            # Build Request (fast-path already-buffered fixed-length bodies as `Body.full`)
             body_state.aborted = False
             body_state.had_error = False
-            var req_body: Body
+            var req_body = Body.empty()
+            var used_stream_lease = False
             if head.has_body:
-                var bs = BodyStream.from_h1_server(
-                    stream_ptr=Pointer(to=stream).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ](),
-                    slab_ptr=Pointer(to=slab).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ](),
-                    state_ptr=Pointer(to=body_state)
-                    .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin](),
-                    step_fn=_h1_server_body_step,
-                    abort_fn=Optional[H1ServerAbortFn](_h1_server_body_abort),
-                )
-                req_body = Body.stream(bs^)
-            else:
-                req_body = Body.empty()
+                var fast_buffered = False
+                if (
+                    not head.is_chunked
+                    and not head.close_delimited
+                    and not pending_100
+                ):
+                    if case .some(cl) = head.content_length:
+                        if (
+                            cl <= slab.readable_len()
+                            and cl <= config.limits.max_unread_body_drain_bytes
+                        ):
+                            var full_data = slab.split_to(cl)
+                            parser.finish_fixed_body_fast()
+                            req_body = Body.full(full_data^)
+                            fast_buffered = True
+                if not fast_buffered:
+                    var lease = lease_guard.get_or_alloc(
+                        Pointer(to=stream).unsafe_origin_cast[
+                            MutUntrackedOrigin
+                        ](),
+                        Pointer(to=slab).unsafe_origin_cast[
+                            MutUntrackedOrigin
+                        ](),
+                        Pointer(to=body_state)
+                        .unsafe_bitcast[NoneType]()
+                        .unsafe_origin_cast[MutUntrackedOrigin](),
+                    )
+                    var gen = lease[].begin_request(
+                        pending_100_continue=pending_100,
+                        read_timeout=None,
+                        stop_token=stop_token,
+                    )
+                    used_stream_lease = True
+                    var bs = BodyStream.from_h1_server_leased(
+                        lease=lease,
+                        gen=gen,
+                        step_fn=_h1_server_body_step,
+                        abort_fn=Optional[H1ServerAbortFn](
+                            _h1_server_body_abort
+                        ),
+                    )
+                    req_body = Body.stream(bs^)
+
+            var is_head_req = head.method == Method.HEAD
+            var is_connect_req = head.method == Method.CONNECT
+            var may_upgrade = head.is_upgrade or is_connect_req
+
+            # Preserve req.headers and req.extensions for UpgradeHandler.on_upgrade
+            # with zero overhead on non-upgrade requests.
+            var saved_upgrade_headers = HeaderMap()
+            var req_extensions = Extensions()
+            var saved_upgrade_extensions = Extensions()
+            if may_upgrade:
+                saved_upgrade_headers = headers.copy()
+                saved_upgrade_extensions = req_extensions._share_ref()
 
             var req = Request(
                 method=head.method.copy(),
@@ -740,21 +725,26 @@ def serve_h1_connection_with_slab[
                 version=head.version,
                 headers=headers^,
                 body=req_body^,
-                extensions=Extensions(),
+                extensions=req_extensions^,
                 connection_info=Optional(conn_info.copy()),
             )
             headers = HeaderMap()
 
-            var is_head_req = head.method == Method.HEAD
-            var is_connect_req = head.method == Method.CONNECT
-
             var resp: Response
+            var unused_100_continue = False
+            var lease_io_errored = False
             try:
                 var raw_resp = svc.call(
                     io, rebind_var[S.Request](req^), stop_token
                 )
+                if used_stream_lease:
+                    var lease_flags = lease_guard.end_active()
+                    unused_100_continue = lease_flags[0]
+                    lease_io_errored = lease_flags[1]
                 resp = rebind_var[Response](raw_resp^)
             except svc_err:
+                if used_stream_lease:
+                    _ = lease_guard.end_active()
                 if wbuf.total_len() > 0:
                     try:
                         _flush_write_buf(
@@ -785,7 +775,11 @@ def serve_h1_connection_with_slab[
 
             # Bounded unread request-body auto-drain before response framing
             var can_keep_alive = True
-            if body_state.had_error:
+            if body_state.had_error or lease_io_errored:
+                can_keep_alive = False
+            elif unused_100_continue:
+                # Handler rejected/returned without reading the body and we never
+                # sent `100 Continue`; skip body drain and close cleanly per RFC 9110 §10.1.1.
                 can_keep_alive = False
             elif head.has_body and not parser.is_done():
                 can_keep_alive = _drain_unread_h1_body(
@@ -805,6 +799,8 @@ def serve_h1_connection_with_slab[
             ) or (is_connect_req and resp.status.is_success())
 
             if is_upgrade_handoff:
+                if case .some(sp) = stats:
+                    sp[].record_upgrade()
                 # Flush any prior pipelined responses first
                 if wbuf.total_len() > 0:
                     try:
@@ -862,6 +858,8 @@ def serve_h1_connection_with_slab[
                     method=head.method.copy(),
                     uri=head.uri.copy(),
                     version=head.version,
+                    headers=saved_upgrade_headers^,
+                    extensions=saved_upgrade_extensions^,
                     connection_info=Optional(conn_info.copy()),
                 )
                 try:
@@ -873,6 +871,15 @@ def serve_h1_connection_with_slab[
                 return
 
             var resp_wants_close = _response_wants_close(resp)
+            # RFC 9112 §6.1: Never emit Transfer-Encoding: chunked to HTTP/1.0 peers
+            if (
+                head.version == Version.HTTP_1_0
+                and resp.body.is_stream()
+                and not resp.headers.contains(HeaderId.CONTENT_LENGTH)
+            ):
+                resp.version = Version.HTTP_1_0
+                resp_wants_close = True
+
             var should_close = (
                 (not head.keep_alive)
                 or (not can_keep_alive)
@@ -880,7 +887,7 @@ def serve_h1_connection_with_slab[
                 or stop_token.stop_requested()
             )
 
-            # Streaming response (`Body.Stream`)
+            # Streaming response (`Body.Stream`) with 64 KiB write coalescing
             if resp.body.is_stream():
                 if wbuf.total_len() > 0:
                     try:
@@ -915,70 +922,139 @@ def serve_h1_connection_with_slab[
                         auto_framing=True,
                     )
                 wbuf.finish_scratch_into_chain()
-                try:
-                    _flush_write_buf(
-                        io,
-                        stream,
-                        wbuf,
-                        _drain_flush_timeout(config, stop_token),
-                    )
-                except:
-                    wbuf.reset_after_write()
-                    force_abort = True
-                    _close_or_abort_stream(io, stream^, force_abort)
-                    return
 
                 if not is_head_req and not resp.status.must_omit_body():
-                    var is_chunked = _response_is_chunked(resp)
+                    var is_chunked = _response_is_chunked(resp) and (
+                        resp.version != Version.HTTP_1_0
+                    )
                     var bstream_opt = resp.body.take_stream()
                     var bstream = bstream_opt.unsafe_take()
-                    while True:
-                        var chunk_opt: Optional[Bytes]
-                        try:
-                            chunk_opt = bstream.next_chunk(io)
-                        except:
-                            # Mid-stream error after headers flushed: abort TCP immediately
-                            # without writing `0\r\n\r\n` terminator!
-                            bstream.abort()
-                            _ = resp^
-                            _close_or_abort_stream(io, stream^, True)
-                            return
-                        if not chunk_opt:
+                    var batch_bytes = config.limits.max_outbound_batch_bytes
+                    if batch_bytes < 65536:
+                        batch_bytes = 65536
+                    var stream_done = False
+
+                    while not stream_done:
+                        # Greedily coalesce immediately-ready chunks (headers + chunks + 0\r\n\r\n)
+                        # without ever blocking while data is buffered (zero added SSE latency).
+                        var would_block = False
+                        while wbuf.total_len() < batch_bytes:
+                            var try_res: Tuple[UInt8, Optional[Bytes]]
+                            try:
+                                try_res = bstream.try_next_chunk()
+                            except:
+                                # Mid-stream error: flush any already-queued chunks (no 0\r\n\r\n)
+                                # then abort TCP immediately!
+                                if wbuf.total_len() > 0:
+                                    try:
+                                        _flush_write_buf(
+                                            io,
+                                            stream,
+                                            wbuf,
+                                            _drain_flush_timeout(
+                                                config, stop_token
+                                            ),
+                                        )
+                                    except:
+                                        wbuf.reset_after_write()
+                                bstream.abort()
+                                _ = resp^
+                                _close_or_abort_stream(io, stream^, True)
+                                return
+                            var kind = try_res[0]
+                            if kind == TRY_CHUNK_DATA:
+                                var chunk = try_res[1].unsafe_take()
+                                if is_chunked:
+                                    H1Encoder.encode_chunk(wbuf, chunk^)
+                                else:
+                                    wbuf.push_bytes(chunk^)
+                            elif kind == TRY_CHUNK_EOF:
+                                if is_chunked:
+                                    var tr = bstream.take_trailers()
+                                    H1Encoder.encode_chunk_end(wbuf, tr)
+                                stream_done = True
+                                break
+                            else:
+                                would_block = True
+                                break
+
+                        if wbuf.total_len() > 0:
+                            var write_sz = wbuf.total_len()
+                            try:
+                                _flush_write_buf(
+                                    io,
+                                    stream,
+                                    wbuf,
+                                    _drain_flush_timeout(config, stop_token),
+                                )
+                            except:
+                                wbuf.reset_after_write()
+                                bstream.abort()
+                                _ = resp^
+                                _close_or_abort_stream(io, stream^, True)
+                                return
+                            if case .some(sp) = stats:
+                                sp[].bytes_written += UInt64(write_sz)
+
+                        if stream_done:
                             break
-                        var chunk = chunk_opt.unsafe_take()
-                        if is_chunked:
-                            H1Encoder.encode_chunk(wbuf, chunk^)
-                        else:
-                            wbuf.push_bytes(chunk^)
-                        try:
-                            _flush_write_buf(
-                                io,
-                                stream,
-                                wbuf,
-                                _drain_flush_timeout(config, stop_token),
-                            )
-                        except:
-                            wbuf.reset_after_write()
-                            bstream.abort()
-                            _ = resp^
-                            _close_or_abort_stream(io, stream^, True)
-                            return
-                    if is_chunked:
-                        var tr = bstream.take_trailers()
-                        H1Encoder.encode_chunk_end(wbuf, tr)
-                        try:
-                            _flush_write_buf(
-                                io,
-                                stream,
-                                wbuf,
-                                _drain_flush_timeout(config, stop_token),
-                            )
-                        except:
-                            wbuf.reset_after_write()
-                            _ = resp^
-                            _close_or_abort_stream(io, stream^, True)
-                            return
+
+                        if would_block:
+                            var chunk_opt: Optional[Bytes]
+                            try:
+                                chunk_opt = bstream.next_chunk(
+                                    io, stop_token=stop_token
+                                )
+                            except:
+                                bstream.abort()
+                                _ = resp^
+                                _close_or_abort_stream(io, stream^, True)
+                                return
+                            if not chunk_opt:
+                                if is_chunked:
+                                    var tr = bstream.take_trailers()
+                                    H1Encoder.encode_chunk_end(wbuf, tr)
+                                    var end_sz = wbuf.total_len()
+                                    try:
+                                        _flush_write_buf(
+                                            io,
+                                            stream,
+                                            wbuf,
+                                            _drain_flush_timeout(
+                                                config, stop_token
+                                            ),
+                                        )
+                                    except:
+                                        wbuf.reset_after_write()
+                                        _ = resp^
+                                        _close_or_abort_stream(
+                                            io, stream^, True
+                                        )
+                                        return
+                                    if case .some(sp) = stats:
+                                        sp[].bytes_written += UInt64(end_sz)
+                                break
+                            var chunk = chunk_opt.unsafe_take()
+                            if is_chunked:
+                                H1Encoder.encode_chunk(wbuf, chunk^)
+                            else:
+                                wbuf.push_bytes(chunk^)
                 else:
+                    var hdr_sz = wbuf.total_len()
+                    try:
+                        _flush_write_buf(
+                            io,
+                            stream,
+                            wbuf,
+                            _drain_flush_timeout(config, stop_token),
+                        )
+                    except:
+                        wbuf.reset_after_write()
+                        force_abort = True
+                        _close_or_abort_stream(io, stream^, force_abort)
+                        return
+                    if case .some(sp) = stats:
+                        sp[].bytes_written += UInt64(hdr_sz)
                     var drop_body = resp.take_body()
                     drop_body^.abort()
 
@@ -1026,6 +1102,7 @@ def serve_h1_connection_with_slab[
 
         # End of batch: flush accumulated responses once
         if wbuf.total_len() > 0:
+            var flush_sz = wbuf.total_len()
             try:
                 _flush_write_buf(
                     io,
@@ -1037,5 +1114,7 @@ def serve_h1_connection_with_slab[
                 wbuf.reset_after_write()
                 force_abort = True
                 break
+            if case .some(sp) = stats:
+                sp[].bytes_written += UInt64(flush_sz)
 
     _close_or_abort_stream(io, stream^, force_abort)

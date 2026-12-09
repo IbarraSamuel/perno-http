@@ -158,6 +158,9 @@ struct ConnWriteBuf(Defaultable, Deinitable, Movable):
 
     @inline(.always)
     def reset_after_write(mut self):
-        """Clears `chain` (retaining vector capacity) and resets `scratch`."""
+        """Clears `chain` (retaining vector capacity) and reclaims `scratch` in place.
+        """
         self.chain.clear()
         self.scratch.clear()
+        if self.scratch.spare_capacity() < self.scratch_size:
+            self.scratch.reserve(self.scratch_size)

@@ -41,6 +41,7 @@ from perno_tls.stream import TlsStream
 
 from perno_http.connection_info import ArcConnectionInfo
 from perno_http.date_cache import DateCache
+from perno_http.experimental import HttpRuntimeStats
 from perno_http.h1_server import (
     _h1_stream_read_with,
     serve_h1_connection,
@@ -113,6 +114,24 @@ def _is_h2_alpn(alpn: Optional[String]) -> Bool:
     return False
 
 
+struct _StatsConnGuard(Deinitable, not Movable):
+    var _stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]],
+    ):
+        self._stats = stats
+        if case .some(sp) = self._stats:
+            sp[].record_accept()
+
+    @inline(.always)
+    def __deinit__(deinit self):
+        if case .some(sp) = self._stats:
+            sp[].record_close()
+
+
 def serve_connection_stream[
     I: Io,
     S: Service & Copyable & Deinitable,
@@ -126,6 +145,7 @@ def serve_connection_stream[
     var upgrade_handler: U,
     conn_info: Optional[ArcConnectionInfo] = None,
     stop_token: StopToken = StopToken(),
+    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
 ) raises:
     """Dispatches an already-established `MaybeTlsStream[TcpStream]` to H2 or H1.1.
 
@@ -133,17 +153,19 @@ def serve_connection_stream[
     and plaintext connections via optional HTTP/2 prior-knowledge preface sniffing
     (`PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n`) without losing pre-read bytes.
     """
+    var _stats_guard = _StatsConnGuard(stats)
     var eff_ci = conn_info.value().copy() if conn_info else ArcConnectionInfo()
     if stream.is_tls():
         var is_h2 = False
-        try:
-            var tls_info = stream.connection_info()
-            if case .some(ref info) = tls_info:
-                is_h2 = _is_h2_alpn(info.alpn)
-        except:
-            pass
-        if not is_h2:
+        if eff_ci.is_tls():
             is_h2 = _is_h2_alpn(eff_ci.alpn())
+        else:
+            try:
+                var tls_info = stream.connection_info()
+                if case .some(ref info) = tls_info:
+                    is_h2 = _is_h2_alpn(info.alpn)
+            except:
+                pass
 
         if is_h2:
             if config.enable_h2:
@@ -155,6 +177,7 @@ def serve_connection_stream[
                     date_cache,
                     config,
                     stop_token,
+                    stats,
                 )
             else:
                 _close_or_abort_stream(io, stream^)
@@ -169,6 +192,7 @@ def serve_connection_stream[
                     config,
                     upgrade_handler,
                     stop_token,
+                    stats,
                 )
             else:
                 _close_or_abort_stream(io, stream^)
@@ -189,6 +213,7 @@ def serve_connection_stream[
             date_cache,
             config,
             stop_token,
+            stats,
         )
         return
 
@@ -221,6 +246,7 @@ def serve_connection_stream[
                         date_cache,
                         config,
                         stop_token,
+                        stats,
                     )
                     return
                 if pm == PrefaceMatch.MISMATCH:
@@ -235,6 +261,7 @@ def serve_connection_stream[
                             config,
                             upgrade_handler,
                             stop_token,
+                            stats,
                         )
                     else:
                         serve_h2_connection_with_slab(
@@ -246,6 +273,7 @@ def serve_connection_stream[
                             date_cache,
                             config,
                             stop_token,
+                            stats,
                         )
                     return
 
@@ -275,6 +303,8 @@ def serve_connection_stream[
             if n <= 0:
                 _close_or_abort_stream(io, stream^)
                 return
+            if case .some(stp) = stats:
+                stp[].bytes_read += UInt64(n)
             slab.commit_read(n)
 
     if config.enable_h1:
@@ -287,6 +317,7 @@ def serve_connection_stream[
             config,
             upgrade_handler,
             stop_token,
+            stats,
         )
     elif config.enable_h2:
         serve_h2_connection(
@@ -297,6 +328,7 @@ def serve_connection_stream[
             date_cache,
             config,
             stop_token,
+            stats,
         )
     else:
         _close_or_abort_stream(io, stream^)
@@ -313,6 +345,7 @@ def serve_connection_stream[
     config: ServerConfig,
     conn_info: Optional[ArcConnectionInfo] = None,
     stop_token: StopToken = StopToken(),
+    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
 ) raises:
     """Dispatches a `MaybeTlsStream[TcpStream]` using `NoopUpgradeHandler`."""
     serve_connection_stream(
@@ -324,6 +357,7 @@ def serve_connection_stream[
         NoopUpgradeHandler(),
         conn_info,
         stop_token,
+        stats,
     )
 
 
@@ -340,6 +374,7 @@ def serve_accepted_tcp[
     var upgrade_handler: U,
     peer_addr: Optional[SockAddr] = None,
     stop_token: StopToken = StopToken(),
+    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
 ) raises:
     """Completes optional off-loop TLS handshake on `tcp`, populates `ArcConnectionInfo`, and serves.
     """
@@ -373,6 +408,7 @@ def serve_accepted_tcp[
             upgrade_handler^,
             Optional(ci^),
             stop_token,
+            stats,
         )
         return
 
@@ -386,6 +422,7 @@ def serve_accepted_tcp[
         upgrade_handler^,
         Optional(ci^),
         stop_token,
+        stats,
     )
 
 
@@ -402,6 +439,7 @@ def serve_accepted_tls[
     config: ServerConfig,
     var upgrade_handler: U,
     stop_token: StopToken = StopToken(),
+    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
 ) raises:
     """Completes `TlsIncoming.handshake` inside the connection fiber, populates `ArcConnectionInfo`, and serves.
     """
@@ -426,6 +464,7 @@ def serve_accepted_tls[
         upgrade_handler^,
         Optional(ci^),
         stop_token,
+        stats,
     )
 
 
@@ -512,6 +551,9 @@ struct ClosingHttpConnection[io_origin: MutOrigin, //, I: Io](
         config: ServerConfig,
         var upgrade_handler: U,
         stop_token: StopToken = StopToken(),
+        stats: Optional[
+            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+        ] = None,
     ) raises:
         """Serves the connection through H2/H1.1 and consumes this linear handle.
         """
@@ -524,6 +566,7 @@ struct ClosingHttpConnection[io_origin: MutOrigin, //, I: Io](
             upgrade_handler^,
             self._conn_info,
             stop_token,
+            stats,
         )
 
     def serve[
@@ -534,6 +577,9 @@ struct ClosingHttpConnection[io_origin: MutOrigin, //, I: Io](
         mut date_cache: DateCache,
         config: ServerConfig,
         stop_token: StopToken = StopToken(),
+        stats: Optional[
+            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+        ] = None,
     ) raises:
         """Serves the connection using `NoopUpgradeHandler` and consumes this linear handle.
         """
@@ -546,6 +592,7 @@ struct ClosingHttpConnection[io_origin: MutOrigin, //, I: Io](
             NoopUpgradeHandler(),
             self._conn_info,
             stop_token,
+            stats,
         )
 
     def close(deinit self):
@@ -686,6 +733,7 @@ struct _TcpConnTaskArg[
     var cfg: MutPointer[ServerConfig, MutUntrackedOrigin]
     var uh: Self.U
     var tok: StopToken
+    var stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]]
 
     def __init__(
         out self,
@@ -695,6 +743,9 @@ struct _TcpConnTaskArg[
         cfg: MutPointer[ServerConfig, MutUntrackedOrigin],
         var uh: Self.U,
         tok: StopToken,
+        stats: Optional[
+            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+        ] = None,
     ):
         self.tcp = tcp^
         self.svc = svc^
@@ -702,6 +753,7 @@ struct _TcpConnTaskArg[
         self.cfg = cfg
         self.uh = uh^
         self.tok = tok.copy()
+        self.stats = stats
 
     def into_parts(
         deinit self,
@@ -716,6 +768,7 @@ def _tcp_conn_fiber[
 ](mut cio: I, var arg: _TcpConnTaskArg[S, U]) raises:
     var dc_ptr = arg.dc
     var cfg_ptr = arg.cfg
+    var stats_ptr = arg.stats
     var c, conn_svc, conn_uh, tok = arg^.into_parts()
     try:
         serve_accepted_tcp(
@@ -727,6 +780,7 @@ def _tcp_conn_fiber[
             conn_uh^,
             None,
             tok,
+            stats_ptr,
         )
     except:
         pass
@@ -742,6 +796,7 @@ struct _TlsConnTaskArg[
     var cfg: MutPointer[ServerConfig, MutUntrackedOrigin]
     var uh: Self.U
     var tok: StopToken
+    var stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]]
 
     def __init__(
         out self,
@@ -752,6 +807,9 @@ struct _TlsConnTaskArg[
         cfg: MutPointer[ServerConfig, MutUntrackedOrigin],
         var uh: Self.U,
         tok: StopToken,
+        stats: Optional[
+            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+        ] = None,
     ):
         self.inc = inc^
         self.paddr = paddr.copy()
@@ -760,6 +818,7 @@ struct _TlsConnTaskArg[
         self.cfg = cfg
         self.uh = uh^
         self.tok = tok.copy()
+        self.stats = stats
 
     def into_parts(
         deinit self,
@@ -774,6 +833,7 @@ def _tls_conn_fiber[
 ](mut cio: I, var arg: _TlsConnTaskArg[S, U]) raises:
     var dc_ptr = arg.dc
     var cfg_ptr = arg.cfg
+    var stats_ptr = arg.stats
     var inc, paddr, conn_svc, conn_uh, tok = arg^.into_parts()
     try:
         serve_accepted_tls(
@@ -785,6 +845,7 @@ def _tls_conn_fiber[
             cfg_ptr[],
             conn_uh^,
             tok,
+            stats_ptr,
         )
     except:
         pass
@@ -1083,6 +1144,9 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         mut date_cache: DateCache,
         conn_info: Optional[ArcConnectionInfo] = None,
         stop_token: StopToken = StopToken(),
+        stats: Optional[
+            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+        ] = None,
     ) raises:
         """Serves a single `MaybeTlsStream[TcpStream]` connection with `NoopUpgradeHandler`.
         """
@@ -1095,6 +1159,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
             NoopUpgradeHandler(),
             conn_info,
             stop_token,
+            stats,
         )
 
     def serve_connection[
@@ -1110,6 +1175,9 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         var upgrade_handler: U,
         conn_info: Optional[ArcConnectionInfo] = None,
         stop_token: StopToken = StopToken(),
+        stats: Optional[
+            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+        ] = None,
     ) raises:
         """Serves a single `MaybeTlsStream[TcpStream]` connection with a custom `UpgradeHandler`.
         """
@@ -1122,6 +1190,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
             upgrade_handler^,
             conn_info,
             stop_token,
+            stats,
         )
 
     def serve_listener[
@@ -1137,6 +1206,9 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         var upgrade_handler: U,
         stop_token: StopToken = StopToken(),
         usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
+        stats: Optional[
+            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+        ] = None,
     ) raises:
         """Accepts and serves connections on a single shard over any `I: Io` (including `SimProactor`).
         """
@@ -1174,6 +1246,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
                         cfg_ptr,
                         upgrade_handler.copy(),
                         stop_token,
+                        stats,
                     )
                     grp.spawn(
                         io,
@@ -1202,6 +1275,9 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         mut date_cache: DateCache,
         stop_token: StopToken = StopToken(),
         usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
+        stats: Optional[
+            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+        ] = None,
     ) raises:
         """Accepts and serves connections on a single shard using `NoopUpgradeHandler`.
         """
@@ -1213,6 +1289,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
             NoopUpgradeHandler(),
             stop_token,
             usable_stack_bytes,
+            stats,
         )
 
     def serve_tls_listener[
@@ -1228,6 +1305,9 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         var upgrade_handler: U,
         stop_token: StopToken = StopToken(),
         usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
+        stats: Optional[
+            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+        ] = None,
     ) raises:
         """Accepts via `TlsListener.accept_incoming` and handshakes off-loop in connection fibers.
         """
@@ -1243,6 +1323,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
             MutUntrackedOrigin
         ]()
 
+        var tls_backoff_ns: UInt64 = 5_000_000
         var loop_err: Optional[Error] = None
         try:
             with listener^.closing(io) as l:
@@ -1250,12 +1331,36 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
                     var accepted: Tuple[TlsIncoming, SockAddr]
                     try:
                         accepted = l[].accept_incoming(io, stop_token)
+                        tls_backoff_ns = 5_000_000
                     except acc_err:
                         if (
                             acc_err == IoError.STOPPED
                             or acc_err == IoError.CANCELED
                         ):
                             break
+                        if (
+                            acc_err == IoError.CONNABORTED
+                            or acc_err == IoError.CONNRESET
+                            or acc_err == IoError.INTR
+                            or acc_err == IoError.AGAIN
+                        ):
+                            continue
+                        if (
+                            acc_err.is_transient_accept_error()
+                            or acc_err.is_transient()
+                        ):
+                            if stop_token.stop_requested():
+                                break
+                            try:
+                                io.io_sleep_ns(tls_backoff_ns)
+                            except:
+                                break
+                            var next_b = tls_backoff_ns * 2
+                            tls_backoff_ns = (
+                                next_b if next_b
+                                <= 100_000_000 else UInt64(100_000_000)
+                            )
+                            continue
                         raise acc_err.to_error()
 
                     var inc, paddr = accepted^
@@ -1267,6 +1372,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
                         cfg_ptr,
                         upgrade_handler.copy(),
                         stop_token,
+                        stats,
                     )
                     grp.spawn(
                         io,
@@ -1295,6 +1401,9 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         mut date_cache: DateCache,
         stop_token: StopToken = StopToken(),
         usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
+        stats: Optional[
+            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+        ] = None,
     ) raises:
         """Accepts via `TlsListener.accept_incoming` using `NoopUpgradeHandler`.
         """
@@ -1306,6 +1415,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
             NoopUpgradeHandler(),
             stop_token,
             usable_stack_bytes,
+            stats,
         )
 
     def serve_all_shards[

@@ -1,10 +1,18 @@
-"""Small-vector `HeaderMap` (16 inline slots), `HeaderEntry`, and interned `HeaderId` tags."""
+"""Small-vector `HeaderMap` (`MaybeUninit` inline slots), `HeaderEntry`, and interned `HeaderId` tags."""
 
 from std.collections import Array, Span
+from std.memory import MaybeUninit, MutPointer, Pointer
+from std.sys import size_of
 
 from perno.bytes import Bytes
 from perno.core.traits import Send
+from perno_http._compat import forget_deinit
 from perno_http.error import HttpError, HttpErrorCode
+from perno_http.spi.simd_scan import (
+    ascii_eq_ignore_case_simd,
+    validate_header_name_simd,
+    validate_header_value_simd,
+)
 
 
 @inline(.always)
@@ -50,13 +58,7 @@ def _ascii_lower(b: UInt8) -> UInt8:
 
 @inline(.always)
 def _eq_ascii_ignore_case(a: Span[UInt8, _], b: Span[UInt8, _]) -> Bool:
-    var n = len(a)
-    if n != len(b):
-        return False
-    for i in range(n):
-        if _ascii_lower(a[i]) != _ascii_lower(b[i]):
-            return False
-    return True
+    return ascii_eq_ignore_case_simd(a, b)
 
 
 @inline(.always)
@@ -72,27 +74,26 @@ def _eq_ascii_lower_static(span: Span[UInt8, _], lower: StaticString) -> Bool:
 
 
 def validate_header_name(name: Span[UInt8, _]) raises HttpError:
-    """Validates HTTP header field name per RFC 9110 (`1*tchar`)."""
+    """Validates HTTP header field name per RFC 9110 (`1*tchar`) via SIMD."""
     if len(name) == 0:
         raise HttpError.simple(
             HttpErrorCode.INVALID_HEADER_NAME, "empty header name"
         )
-    for i in range(len(name)):
-        if not _is_header_tchar(name[i]):
-            raise HttpError.simple(
-                HttpErrorCode.INVALID_HEADER_NAME,
-                "invalid character in header name",
-            )
+    if not validate_header_name_simd(name):
+        raise HttpError.simple(
+            HttpErrorCode.INVALID_HEADER_NAME,
+            "invalid character in header name",
+        )
 
 
 def validate_header_value(value: Span[UInt8, _]) raises HttpError:
-    """Validates HTTP header field value (rejects NUL, CR, LF, and CTLs)."""
-    for i in range(len(value)):
-        if not _is_header_vchar(value[i]):
-            raise HttpError.simple(
-                HttpErrorCode.INVALID_HEADER_VALUE,
-                "invalid control character in header value",
-            )
+    """Validates HTTP header field value via SIMD (rejects NUL, CR, LF, and CTLs).
+    """
+    if not validate_header_value_simd(value):
+        raise HttpError.simple(
+            HttpErrorCode.INVALID_HEADER_VALUE,
+            "invalid control character in header value",
+        )
 
 
 # ===-----------------------------------------------------------------------===#
@@ -174,6 +175,14 @@ struct HeaderId(
     comptime X_FORWARDED_HOST = Self(62)
     comptime X_FORWARDED_PROTO = Self(63)
     comptime X_REQUEST_ID = Self(64)
+    comptime X_CONTENT_TYPE_OPTIONS = Self(65)
+    comptime X_FRAME_OPTIONS = Self(66)
+    comptime REFERRER_POLICY = Self(67)
+    comptime STRICT_TRANSPORT_SECURITY = Self(68)
+    comptime SEC_WEBSOCKET_PROTOCOL = Self(69)
+    comptime ACCESS_CONTROL_REQUEST_METHOD = Self(70)
+    comptime ACCESS_CONTROL_REQUEST_HEADERS = Self(71)
+    comptime X_ACCEL_BUFFERING = Self(72)
 
     @inline(.always)
     def __init__(out self):
@@ -314,6 +323,22 @@ struct HeaderId(
                 return "x-forwarded-proto"
             case 64:
                 return "x-request-id"
+            case 65:
+                return "x-content-type-options"
+            case 66:
+                return "x-frame-options"
+            case 67:
+                return "referrer-policy"
+            case 68:
+                return "strict-transport-security"
+            case 69:
+                return "sec-websocket-protocol"
+            case 70:
+                return "access-control-request-method"
+            case 71:
+                return "access-control-request-headers"
+            case 72:
+                return "x-accel-buffering"
             case _:
                 return ""
 
@@ -506,10 +531,18 @@ struct HeaderId(
                     name, "accept-language"
                 ):
                     return Self.ACCEPT_LANGUAGE
+                if c0 == UInt8(ord("r")) and _eq_ascii_lower_static(
+                    name, "referrer-policy"
+                ):
+                    return Self.REFERRER_POLICY
                 if c0 == UInt8(ord("x")) and _eq_ascii_lower_static(
                     name, "x-forwarded-for"
                 ):
                     return Self.X_FORWARDED_FOR
+                if c0 == UInt8(ord("x")) and _eq_ascii_lower_static(
+                    name, "x-frame-options"
+                ):
+                    return Self.X_FRAME_OPTIONS
             case 16:
                 if c0 == UInt8(ord("c")) and _eq_ascii_lower_static(
                     name, "content-encoding"
@@ -552,6 +585,10 @@ struct HeaderId(
                     name, "x-forwarded-proto"
                 ):
                     return Self.X_FORWARDED_PROTO
+                if c0 == UInt8(ord("x")) and _eq_ascii_lower_static(
+                    name, "x-accel-buffering"
+                ):
+                    return Self.X_ACCEL_BUFFERING
             case 18:
                 if c0 == UInt8(ord("p")) and _eq_ascii_lower_static(
                     name, "proxy-authenticate"
@@ -585,6 +622,19 @@ struct HeaderId(
                     name, "access-control-max-age"
                 ):
                     return Self.ACCESS_CONTROL_MAX_AGE
+                if c0 == UInt8(ord("s")) and _eq_ascii_lower_static(
+                    name, "sec-websocket-protocol"
+                ):
+                    return Self.SEC_WEBSOCKET_PROTOCOL
+                if c0 == UInt8(ord("x")) and _eq_ascii_lower_static(
+                    name, "x-content-type-options"
+                ):
+                    return Self.X_CONTENT_TYPE_OPTIONS
+            case 25:
+                if c0 == UInt8(ord("s")) and _eq_ascii_lower_static(
+                    name, "strict-transport-security"
+                ):
+                    return Self.STRICT_TRANSPORT_SECURITY
             case 27:
                 if c0 == UInt8(ord("a")) and _eq_ascii_lower_static(
                     name, "access-control-allow-origin"
@@ -604,6 +654,15 @@ struct HeaderId(
                     name, "access-control-expose-headers"
                 ):
                     return Self.ACCESS_CONTROL_EXPOSE_HEADERS
+                if c0 == UInt8(ord("a")) and _eq_ascii_lower_static(
+                    name, "access-control-request-method"
+                ):
+                    return Self.ACCESS_CONTROL_REQUEST_METHOD
+            case 30:
+                if c0 == UInt8(ord("a")) and _eq_ascii_lower_static(
+                    name, "access-control-request-headers"
+                ):
+                    return Self.ACCESS_CONTROL_REQUEST_HEADERS
             case 32:
                 if c0 == UInt8(ord("a")) and _eq_ascii_lower_static(
                     name, "access-control-allow-credentials"
@@ -701,7 +760,7 @@ struct HeaderEntry(
 
 
 # ===-----------------------------------------------------------------------===#
-# HeaderMap (16 Inline Slots + Overflow List)
+# HeaderMap (12 Uninitialized Inline Slots + Overflow List)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -715,28 +774,74 @@ struct HeaderMap(
     Sized,
     Writable,
 ):
-    """Order-preserving multi-value HTTP header map with 16 inline slots.
+    """Order-preserving multi-value HTTP header map with 12 `MaybeUninit` inline slots.
 
-    Allocates zero heap memory for messages with `<= 16` headers and preserves
-    duplicate headers (e.g. `Set-Cookie`) without comma-folding.
+    Allocates zero heap memory for messages with `<= 12` headers, avoids zero-filling
+    unused inline slots on construction, copies/moves only `0.._inline_len` live entries,
+    and preserves duplicate headers (e.g. `Set-Cookie`) without comma-folding.
     """
 
-    comptime INLINE_CAP: Int = 16
+    comptime INLINE_CAP: Int = 12
 
-    var _inline: Array[HeaderEntry, Self.INLINE_CAP]
+    var _inline: MaybeUninit[Array[HeaderEntry, Self.INLINE_CAP]]
     var _inline_len: Int
     var _overflow: List[HeaderEntry]
 
     @inline(.always)
     def __init__(out self):
-        self._inline = Array[HeaderEntry, Self.INLINE_CAP](fill=HeaderEntry())
+        comptime assert (
+            size_of[Array[HeaderEntry, Self.INLINE_CAP]]()
+            == Self.INLINE_CAP * size_of[HeaderEntry]()
+        )
+        self._inline = MaybeUninit[Array[HeaderEntry, Self.INLINE_CAP]]()
         self._inline_len = 0
         self._overflow = List[HeaderEntry]()
 
     def __init__(out self, *, copy: Self):
-        self._inline = copy._inline.copy()
+        self._inline = MaybeUninit[Array[HeaderEntry, Self.INLINE_CAP]]()
         self._inline_len = copy._inline_len
-        self._overflow = copy._overflow.copy()
+        if len(copy._overflow) > 0:
+            self._overflow = copy._overflow.copy()
+        else:
+            self._overflow = List[HeaderEntry]()
+        var dst = self._inline_base_ptr()
+        var src = copy._inline_base_ptr()
+        for i in range(copy._inline_len):
+            dst.unsafe_offset(i).unsafe_write(src.unsafe_offset(i)[].copy())
+
+    def __init__(out self, *, deinit move: Self):
+        self._inline = MaybeUninit[Array[HeaderEntry, Self.INLINE_CAP]]()
+        self._inline_len = move._inline_len
+        var src = (
+            move._inline.unsafe_ptr()
+            .unsafe_bitcast[HeaderEntry]()
+            .unsafe_mut_cast[True]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        self._overflow = move._overflow^
+        var dst = self._inline_base_ptr()
+        for i in range(self._inline_len):
+            dst.unsafe_offset(i).unsafe_write(
+                src.unsafe_offset(i).unsafe_take_pointee()
+            )
+        forget_deinit(move._inline^)
+
+    def __deinit__(deinit self):
+        var base = self._inline_base_ptr()
+        for i in range(self._inline_len):
+            base.unsafe_offset(i).unsafe_deinit_pointee()
+        forget_deinit(self._inline^)
+
+    @inline(.always)
+    def _inline_base_ptr(
+        ref self,
+    ) -> MutPointer[HeaderEntry, MutUntrackedOrigin]:
+        return (
+            self._inline.unsafe_ptr()
+            .unsafe_bitcast[HeaderEntry]()
+            .unsafe_mut_cast[True]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
 
     @inline(.always)
     def __len__(self) -> Int:
@@ -749,8 +854,9 @@ struct HeaderMap(
     def clear(mut self):
         """Clears all entries while retaining overflow capacity and releasing slab refcounts.
         """
+        var base = self._inline_base_ptr()
         for i in range(self._inline_len):
-            self._inline[i] = HeaderEntry()
+            base.unsafe_offset(i).unsafe_deinit_pointee()
         self._inline_len = 0
         self._overflow.clear()
 
@@ -758,15 +864,18 @@ struct HeaderMap(
     def entry_at(self, idx: Int) -> HeaderEntry:
         debug_assert(0 <= idx < len(self), "HeaderMap index out of bounds")
         if idx < self._inline_len:
-            return self._inline[idx].copy()
+            return self._inline_base_ptr().unsafe_offset(idx)[].copy()
         return self._overflow[idx - self._inline_len].copy()
 
     @inline(.always)
     def _entry_ref(ref self, idx: Int) -> ref[self] HeaderEntry:
         if idx < self._inline_len:
-            return Pointer(to=self._inline[idx]).unsafe_origin_cast[
-                origin_of(self)
-            ]()[]
+            return (
+                self._inline_base_ptr()
+                .unsafe_offset(idx)
+                .unsafe_mut_cast[origin_of(self).mut]()
+                .unsafe_origin_cast[origin_of(self)]()[]
+            )
         return Pointer(
             to=self._overflow[idx - self._inline_len]
         ).unsafe_origin_cast[origin_of(self)]()[]
@@ -784,7 +893,9 @@ struct HeaderMap(
         """
         var entry = HeaderEntry(id, name^, value^)
         if self._inline_len < Self.INLINE_CAP:
-            self._inline[self._inline_len] = entry^
+            self._inline_base_ptr().unsafe_offset(
+                self._inline_len
+            ).unsafe_write(entry^)
             self._inline_len += 1
         else:
             self._overflow.append(entry^)
@@ -862,68 +973,98 @@ struct HeaderMap(
         """
         if id == HeaderId.CUSTOM:
             return 0
+        var base = self._inline_base_ptr()
         var removed = 0
         var write_inline = 0
         for i in range(self._inline_len):
-            if self._inline[i].id == id:
+            if base.unsafe_offset(i)[].id == id:
+                base.unsafe_offset(i).unsafe_deinit_pointee()
                 removed += 1
             else:
                 if write_inline != i:
-                    self._inline[write_inline] = self._inline[i].copy()
+                    base.unsafe_offset(write_inline).unsafe_write(
+                        base.unsafe_offset(i).unsafe_take_pointee()
+                    )
                 write_inline += 1
 
-        var write_over = 0
-        for i in range(len(self._overflow)):
-            if self._overflow[i].id == id:
-                removed += 1
-            else:
-                if write_inline < Self.INLINE_CAP:
-                    self._inline[write_inline] = self._overflow[i].copy()
-                    write_inline += 1
+        var over_len = len(self._overflow)
+        if over_len > 0:
+            var over_base = self._overflow.unsafe_ptr().unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var write_over = 0
+            for i in range(over_len):
+                if over_base.unsafe_offset(i)[].id == id:
+                    removed += 1
                 else:
-                    if write_over != i:
-                        self._overflow[write_over] = self._overflow[i].copy()
-                    write_over += 1
-
-        for i in range(write_inline, self._inline_len):
-            self._inline[i] = HeaderEntry()
+                    if write_inline < Self.INLINE_CAP:
+                        base.unsafe_offset(write_inline).unsafe_write(
+                            over_base.unsafe_offset(i).unsafe_take_pointee()
+                        )
+                        over_base.unsafe_offset(i).unsafe_write(HeaderEntry())
+                        write_inline += 1
+                    else:
+                        if write_over != i:
+                            var tmp = over_base.unsafe_offset(
+                                i
+                            ).unsafe_take_pointee()
+                            over_base.unsafe_offset(i).unsafe_write(
+                                HeaderEntry()
+                            )
+                            over_base.unsafe_offset(write_over)[] = tmp^
+                        write_over += 1
+            if write_over < over_len:
+                self._overflow.shrink(write_over)
         self._inline_len = write_inline
-        if write_over < len(self._overflow):
-            self._overflow.resize(write_over, HeaderEntry())
         return removed
 
     def remove(mut self, name: Span[UInt8, _]) -> Int:
         var id = HeaderId.from_span(name)
         if id != HeaderId.CUSTOM:
             return self.remove(id)
+        var base = self._inline_base_ptr()
         var removed = 0
         var write_inline = 0
         for i in range(self._inline_len):
-            if self._inline[i].matches_name(name):
+            if base.unsafe_offset(i)[].matches_name(name):
+                base.unsafe_offset(i).unsafe_deinit_pointee()
                 removed += 1
             else:
                 if write_inline != i:
-                    self._inline[write_inline] = self._inline[i].copy()
+                    base.unsafe_offset(write_inline).unsafe_write(
+                        base.unsafe_offset(i).unsafe_take_pointee()
+                    )
                 write_inline += 1
 
-        var write_over = 0
-        for i in range(len(self._overflow)):
-            if self._overflow[i].matches_name(name):
-                removed += 1
-            else:
-                if write_inline < Self.INLINE_CAP:
-                    self._inline[write_inline] = self._overflow[i].copy()
-                    write_inline += 1
+        var over_len = len(self._overflow)
+        if over_len > 0:
+            var over_base = self._overflow.unsafe_ptr().unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var write_over = 0
+            for i in range(over_len):
+                if over_base.unsafe_offset(i)[].matches_name(name):
+                    removed += 1
                 else:
-                    if write_over != i:
-                        self._overflow[write_over] = self._overflow[i].copy()
-                    write_over += 1
-
-        for i in range(write_inline, self._inline_len):
-            self._inline[i] = HeaderEntry()
+                    if write_inline < Self.INLINE_CAP:
+                        base.unsafe_offset(write_inline).unsafe_write(
+                            over_base.unsafe_offset(i).unsafe_take_pointee()
+                        )
+                        over_base.unsafe_offset(i).unsafe_write(HeaderEntry())
+                        write_inline += 1
+                    else:
+                        if write_over != i:
+                            var tmp = over_base.unsafe_offset(
+                                i
+                            ).unsafe_take_pointee()
+                            over_base.unsafe_offset(i).unsafe_write(
+                                HeaderEntry()
+                            )
+                            over_base.unsafe_offset(write_over)[] = tmp^
+                        write_over += 1
+            if write_over < over_len:
+                self._overflow.shrink(write_over)
         self._inline_len = write_inline
-        if write_over < len(self._overflow):
-            self._overflow.resize(write_over, HeaderEntry())
         return removed
 
     @inline(.always)
@@ -1010,9 +1151,10 @@ struct HeaderMap(
     def get(self, id: HeaderId) -> Optional[Bytes]:
         if id == HeaderId.CUSTOM:
             return None
+        var base = self._inline_base_ptr()
         for i in range(self._inline_len):
-            if self._inline[i].id == id:
-                return Optional(self._inline[i].value.copy())
+            if base.unsafe_offset(i)[].id == id:
+                return Optional(base.unsafe_offset(i)[].value.copy())
         for i in range(len(self._overflow)):
             if self._overflow[i].id == id:
                 return Optional(self._overflow[i].value.copy())
@@ -1023,9 +1165,10 @@ struct HeaderMap(
         var id = HeaderId.from_span(name)
         if id != HeaderId.CUSTOM:
             return self.get(id)
+        var base = self._inline_base_ptr()
         for i in range(self._inline_len):
-            if self._inline[i].matches_name(name):
-                return Optional(self._inline[i].value.copy())
+            if base.unsafe_offset(i)[].matches_name(name):
+                return Optional(base.unsafe_offset(i)[].value.copy())
         for i in range(len(self._overflow)):
             if self._overflow[i].matches_name(name):
                 return Optional(self._overflow[i].value.copy())
@@ -1040,10 +1183,11 @@ struct HeaderMap(
     ) -> Optional[Span[UInt8, ImmOrigin(origin_of(self))]]:
         if id == HeaderId.CUSTOM:
             return None
+        var base = self._inline_base_ptr()
         for i in range(self._inline_len):
-            if self._inline[i].id == id:
+            if base.unsafe_offset(i)[].id == id:
                 return Optional(
-                    self._inline[i]
+                    base.unsafe_offset(i)[]
                     .value.as_span()
                     .unsafe_origin_cast[ImmOrigin(origin_of(self))]()
                 )
@@ -1062,10 +1206,11 @@ struct HeaderMap(
         var id = HeaderId.from_span(name)
         if id != HeaderId.CUSTOM:
             return self.get_span(id)
+        var base = self._inline_base_ptr()
         for i in range(self._inline_len):
-            if self._inline[i].matches_name(name):
+            if base.unsafe_offset(i)[].matches_name(name):
                 return Optional(
-                    self._inline[i]
+                    base.unsafe_offset(i)[]
                     .value.as_span()
                     .unsafe_origin_cast[ImmOrigin(origin_of(self))]()
                 )
@@ -1096,9 +1241,10 @@ struct HeaderMap(
         """Appends all values matching `id` into `out` without comma-folding."""
         if id == HeaderId.CUSTOM:
             return
+        var base = self._inline_base_ptr()
         for i in range(self._inline_len):
-            if self._inline[i].id == id:
-                out.append(self._inline[i].value.copy())
+            if base.unsafe_offset(i)[].id == id:
+                out.append(base.unsafe_offset(i)[].value.copy())
         for i in range(len(self._overflow)):
             if self._overflow[i].id == id:
                 out.append(self._overflow[i].value.copy())
@@ -1108,9 +1254,10 @@ struct HeaderMap(
         if id != HeaderId.CUSTOM:
             self.get_all_into(id, out)
             return
+        var base = self._inline_base_ptr()
         for i in range(self._inline_len):
-            if self._inline[i].matches_name(name):
-                out.append(self._inline[i].value.copy())
+            if base.unsafe_offset(i)[].matches_name(name):
+                out.append(base.unsafe_offset(i)[].value.copy())
         for i in range(len(self._overflow)):
             if self._overflow[i].matches_name(name):
                 out.append(self._overflow[i].value.copy())

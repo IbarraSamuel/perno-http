@@ -158,5 +158,14 @@ def test_fail_tier1_no_spi_leak() raises:
     )
 
 
+def test_fail_copy_body_sender() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_copy_body_sender.mojo",
+        "/tmp/perno_http_cf_copy_body_sender",
+        "BodySender",
+        "copy",
+    )
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

@@ -1,5 +1,6 @@
 """8-byte zero-alloc-when-empty `Extensions` type map with collision-free keys & typed destructors."""
 
+from std.atomic import Atomic, Ordering
 from std.memory import (
     Allocation,
     ImmPointer,
@@ -50,9 +51,17 @@ struct _ExtEntry(Copyable, Movable):
 
 struct _ExtensionsBox(Defaultable, Deinitable, Movable):
     var entries: List[_ExtEntry]
+    var refcount: Atomic[Int64]
 
     def __init__(out self):
         self.entries = List[_ExtEntry]()
+        self.refcount = Atomic[Int64](1)
+
+    def __init__(out self, *, deinit move: Self):
+        self.entries = move.entries^
+        self.refcount = Atomic[Int64](
+            move.refcount.load[ordering=Ordering.relaxed]()
+        )
 
     def clear(mut self):
         for i in range(len(self.entries)):
@@ -78,15 +87,35 @@ struct Extensions(Defaultable, Deinitable, Movable, Send):
     def __init__(out self):
         self._box = None
 
+    @doc_hidden
+    @inline(.always)
+    def __init__(
+        out self,
+        *,
+        _box: Optional[MutPointer[_ExtensionsBox, MutUntrackedOrigin]],
+    ):
+        self._box = _box
+
+    def _share_ref(mut self) -> Self:
+        """Creates a second `Extensions` handle sharing the same refcounted box.
+        """
+        var ptr = self._ensure_box()
+        _ = ptr[].refcount.fetch_add[ordering=Ordering.relaxed](Int64(1))
+        return Self(_box=Optional(ptr))
+
     def __deinit__(deinit self):
         if case .some(box_ptr) = self._box:
-            _ = box_ptr.unsafe_take_pointee()
-            dealloc(
-                Allocation[_ExtensionsBox](
-                    unsafe_owned_ptr=box_ptr,
-                    layout=Layout[_ExtensionsBox].single(),
+            var prev = box_ptr[].refcount.fetch_sub[
+                ordering=Ordering.acquire_release
+            ](Int64(1))
+            if prev == Int64(1):
+                _ = box_ptr.unsafe_take_pointee()
+                dealloc(
+                    Allocation[_ExtensionsBox](
+                        unsafe_owned_ptr=box_ptr,
+                        layout=Layout[_ExtensionsBox].single(),
+                    )
                 )
-            )
 
     @inline(.always)
     def is_empty(self) -> Bool:

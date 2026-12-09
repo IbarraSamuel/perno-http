@@ -199,3 +199,229 @@ struct DateCache(Defaultable, Deinitable, Movable):
         if self._has_cached:
             return Optional(self._last_sec)
         return None
+
+
+# ===-----------------------------------------------------------------------===#
+# RFC 9110 §5.6.7 HTTP-date Parser (IMF-fixdate, RFC 850, ANSI C asctime)
+# ===-----------------------------------------------------------------------===#
+
+
+@inline(.always)
+def _trim_date_ows[o: Origin](raw: Span[UInt8, o]) -> Span[UInt8, o]:
+    var start = 0
+    var end = len(raw)
+    while start < end and (raw[start] == 0x20 or raw[start] == 0x09):
+        start += 1
+    while end > start and (raw[end - 1] == 0x20 or raw[end - 1] == 0x09):
+        end -= 1
+    return raw.unsafe_subspan(offset=start, length=end - start)
+
+
+@inline(.always)
+def _date_lower(b: UInt8) -> UInt8:
+    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
+        return b + 32
+    return b
+
+
+@inline(.always)
+def _date_eq_lower3(sp: Span[UInt8, _], off: Int, lit: StaticString) -> Bool:
+    if off + 3 > len(sp):
+        return False
+    var lb = lit.as_bytes()
+    return (
+        _date_lower(sp[off]) == lb[0]
+        and _date_lower(sp[off + 1]) == lb[1]
+        and _date_lower(sp[off + 2]) == lb[2]
+    )
+
+
+@inline(.always)
+def _parse_2d(sp: Span[UInt8, _], off: Int) -> Int:
+    if off + 2 > len(sp):
+        return -1
+    var a = sp[off]
+    var b = sp[off + 1]
+    if (
+        a < UInt8(ord("0"))
+        or a > UInt8(ord("9"))
+        or b < UInt8(ord("0"))
+        or b > UInt8(ord("9"))
+    ):
+        return -1
+    return Int(a - UInt8(ord("0"))) * 10 + Int(b - UInt8(ord("0")))
+
+
+@inline(.always)
+def _parse_4d(sp: Span[UInt8, _], off: Int) -> Int:
+    var hi = _parse_2d(sp, off)
+    var lo = _parse_2d(sp, off + 2)
+    if hi < 0 or lo < 0:
+        return -1
+    return hi * 100 + lo
+
+
+def _parse_month3(sp: Span[UInt8, _], off: Int) -> Int:
+    if _date_eq_lower3(sp, off, "jan"):
+        return 1
+    if _date_eq_lower3(sp, off, "feb"):
+        return 2
+    if _date_eq_lower3(sp, off, "mar"):
+        return 3
+    if _date_eq_lower3(sp, off, "apr"):
+        return 4
+    if _date_eq_lower3(sp, off, "may"):
+        return 5
+    if _date_eq_lower3(sp, off, "jun"):
+        return 6
+    if _date_eq_lower3(sp, off, "jul"):
+        return 7
+    if _date_eq_lower3(sp, off, "aug"):
+        return 8
+    if _date_eq_lower3(sp, off, "sep"):
+        return 9
+    if _date_eq_lower3(sp, off, "oct"):
+        return 10
+    if _date_eq_lower3(sp, off, "nov"):
+        return 11
+    if _date_eq_lower3(sp, off, "dec"):
+        return 12
+    return -1
+
+
+@inline(.always)
+def _days_in_month(year: Int, month: Int) -> Int:
+    if month == 2:
+        var leap = (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+        return 29 if leap else 28
+    if month == 4 or month == 6 or month == 9 or month == 11:
+        return 30
+    return 31
+
+
+@inline(.always)
+def _days_from_civil(year: Int, month: Int, day: Int) -> Int64:
+    var y = Int64(year) - Int64(1 if month <= 2 else 0)
+    var era = (y if y >= 0 else y - 399) // 400
+    var yoe = y - era * 400
+    var m = Int64(month)
+    var doy = (153 * (m + Int64(-3 if m > 2 else 9)) + 2) // 5 + Int64(day) - 1
+    var doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+
+def _civil_to_epoch(
+    year: Int, month: Int, day: Int, hour: Int, minute: Int, sec: Int
+) -> Optional[UInt64]:
+    if year < 1970 or month < 1 or month > 12:
+        return None
+    if day < 1 or day > _days_in_month(year, month):
+        return None
+    if (
+        hour < 0
+        or hour > 23
+        or minute < 0
+        or minute > 59
+        or sec < 0
+        or sec > 59
+    ):
+        return None
+    var days = _days_from_civil(year, month, day)
+    if days < 0:
+        return None
+    return Optional(
+        UInt64(days) * UInt64(86400) + UInt64(hour * 3600 + minute * 60 + sec)
+    )
+
+
+def parse_http_date(raw: Span[UInt8, _]) -> Optional[UInt64]:
+    """Parses an RFC 9110 §5.6.7 HTTP-date into Unix epoch seconds (zero allocs).
+
+    Supports IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`), obsolete RFC 850
+    (`Sunday, 06-Nov-94 08:49:37 GMT`), and ANSI C `asctime()`
+    (`Sun Nov  6 08:49:37 1994`).
+    """
+    var sp = _trim_date_ows(raw)
+    var n = len(sp)
+
+    # 1. Preferred IMF-fixdate: "Day, DD Mon YYYY HH:MM:SS GMT" (29 bytes)
+    if (
+        n == 29
+        and sp[3] == UInt8(ord(","))
+        and sp[4] == UInt8(ord(" "))
+        and sp[7] == UInt8(ord(" "))
+        and sp[11] == UInt8(ord(" "))
+        and sp[16] == UInt8(ord(" "))
+        and sp[19] == UInt8(ord(":"))
+        and sp[22] == UInt8(ord(":"))
+        and sp[25] == UInt8(ord(" "))
+        and _date_eq_lower3(sp, 26, "gmt")
+    ):
+        return _civil_to_epoch(
+            _parse_4d(sp, 12),
+            _parse_month3(sp, 8),
+            _parse_2d(sp, 5),
+            _parse_2d(sp, 17),
+            _parse_2d(sp, 20),
+            _parse_2d(sp, 23),
+        )
+
+    # 2. ANSI C asctime(): "Sun Nov  6 08:49:37 1994" (24 bytes)
+    if (
+        n == 24
+        and sp[3] == UInt8(ord(" "))
+        and sp[7] == UInt8(ord(" "))
+        and sp[10] == UInt8(ord(" "))
+        and sp[13] == UInt8(ord(":"))
+        and sp[16] == UInt8(ord(":"))
+        and sp[19] == UInt8(ord(" "))
+    ):
+        var day: Int
+        if sp[8] == UInt8(ord(" ")):
+            var d = sp[9]
+            if d < UInt8(ord("0")) or d > UInt8(ord("9")):
+                return None
+            day = Int(d - UInt8(ord("0")))
+        else:
+            day = _parse_2d(sp, 8)
+        return _civil_to_epoch(
+            _parse_4d(sp, 20),
+            _parse_month3(sp, 4),
+            day,
+            _parse_2d(sp, 11),
+            _parse_2d(sp, 14),
+            _parse_2d(sp, 17),
+        )
+
+    # 3. Obsolete RFC 850: "<Weekday>, DD-Mon-YY HH:MM:SS GMT"
+    var comma = -1
+    for i in range(n):
+        if sp[i] == UInt8(ord(",")):
+            comma = i
+            break
+    if comma >= 6 and comma + 24 == n:
+        var base = comma + 2
+        if (
+            sp[comma + 1] == UInt8(ord(" "))
+            and sp[base + 2] == UInt8(ord("-"))
+            and sp[base + 6] == UInt8(ord("-"))
+            and sp[base + 9] == UInt8(ord(" "))
+            and sp[base + 12] == UInt8(ord(":"))
+            and sp[base + 15] == UInt8(ord(":"))
+            and sp[base + 18] == UInt8(ord(" "))
+            and _date_eq_lower3(sp, base + 19, "gmt")
+        ):
+            var yy = _parse_2d(sp, base + 7)
+            if yy < 0:
+                return None
+            var year = 1900 + yy if yy >= 70 else 2000 + yy
+            return _civil_to_epoch(
+                year,
+                _parse_month3(sp, base + 3),
+                _parse_2d(sp, base),
+                _parse_2d(sp, base + 10),
+                _parse_2d(sp, base + 13),
+                _parse_2d(sp, base + 16),
+            )
+
+    return None

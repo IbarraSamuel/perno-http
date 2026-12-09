@@ -33,7 +33,7 @@ from perno.bytes import Bytes, BytesMut
 from perno.core.combinators import with_stop_token
 from perno.core.duration import Duration
 from perno.core.error import IoError
-from perno.core.stop import StopToken
+from perno.core.stop import StopSource, StopToken
 from perno.fiber.executor import FiberIo
 from perno.io.tcp import (
     OwnedReadHalf,
@@ -66,6 +66,7 @@ from perno_http.body import (
 from perno_http.connection_info import ArcConnectionInfo
 from perno_http.date_cache import DateCache
 from perno_http.error import H2ErrorCode, HttpError, HttpErrorCode
+from perno_http.experimental import HttpRuntimeStats
 from perno_http.extensions import Extensions
 from perno_http.headers import HeaderId, HeaderMap
 from perno_http.method import Method
@@ -78,6 +79,7 @@ from perno_http.spi.h2_codec import (
     H2Role,
     H2StepEvent,
     H2StepEventKind,
+    H2StreamIndexMap,
     H2StreamState,
 )
 from perno_http.spi.h2_frame import (
@@ -495,14 +497,20 @@ struct _H2ConnCore(Deinitable, not Movable):
     var config: ServerConfig
 
     var active_streams: List[_H2ActiveStream]
+    var active_index: H2StreamIndexMap
     var slot_free_list: Optional[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
     var tearing_down: Bool
+    var teardown_stop: StopSource
+    var stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]]
 
     def __init__(
         out self,
         conn_info: ArcConnectionInfo,
         date_cache: MutPointer[DateCache, MutUntrackedOrigin],
         config: ServerConfig,
+        stats: Optional[
+            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+        ] = None,
     ):
         self.codec = H2Codec(
             role=H2Role.SERVER, config=config.h2.to_h2_config()
@@ -515,8 +523,11 @@ struct _H2ConnCore(Deinitable, not Movable):
         self.date_cache = date_cache
         self.config = config.copy()
         self.active_streams = List[_H2ActiveStream](capacity=64)
+        self.active_index = H2StreamIndexMap(initial_buckets=256)
         self.slot_free_list = None
         self.tearing_down = False
+        self.teardown_stop = StopSource()
+        self.stats = stats
 
     def __deinit__(deinit self):
         while self.slot_free_list:
@@ -571,20 +582,32 @@ struct _H2ConnCore(Deinitable, not Movable):
         sp[].req_headers.clear()
         return sp
 
+    @inline(.always)
+    def add_active(
+        mut self,
+        stream_id: UInt32,
+        slot: MutPointer[_H2StreamSlot, MutUntrackedOrigin],
+    ):
+        var idx = len(self.active_streams)
+        self.active_streams.append(_H2ActiveStream(stream_id, slot))
+        self.active_index.put(stream_id, idx)
+
+    @inline(.always)
     def find_active_idx(self, stream_id: UInt32) -> Int:
-        for i in range(len(self.active_streams)):
-            if self.active_streams[i].stream_id == stream_id:
-                return i
-        return -1
+        return self.active_index.get(stream_id)
 
     def remove_active_at(
         mut self, idx: Int
     ) -> MutPointer[_H2StreamSlot, MutUntrackedOrigin]:
+        var removed_sid = self.active_streams[idx].stream_id
         var sp = self.active_streams[idx].slot
         var last = len(self.active_streams) - 1
         if idx != last:
-            self.active_streams[idx] = self.active_streams[last]
+            var moved = self.active_streams[last]
+            self.active_streams[idx] = moved
+            self.active_index.update(moved.stream_id, idx)
         _ = self.active_streams.pop()
+        self.active_index.remove(removed_sid)
         return sp
 
 
@@ -824,6 +847,26 @@ def _send_h2_response[
     )
     slot[].hpack_scratch.clear()
 
+    # Fast path: coalesce HEADERS + small/medium replayable DATA into ONE
+    # outbound queue item & writev batch when flow-control window permits.
+    if not is_stream_resp and not omit_body and len(static_or_full_body) > 0:
+        var blen = len(static_or_full_body)
+        var sw_opt = core[].codec.get_stream_send_window(stream_id)
+        if (
+            blen <= core[].codec.peer_max_frame_size
+            and core[].codec.conn_send_window >= Int64(blen)
+            and Bool(sw_opt)
+            and sw_opt.unsafe_value() >= Int64(blen)
+        ):
+            encode_data_frame_header(fbuf, stream_id, blen, end_stream=True)
+            _ = core[].codec.consume_send_window(stream_id, blen)
+            core[].codec.mark_local_end_stream(stream_id)
+            _ = core[].queue.enqueue_data_buf(
+                io, fbuf^, static_or_full_body^, stop_token
+            )
+            _ = resp^
+            return
+
     if send_end_on_headers:
         core[].codec.mark_local_end_stream(stream_id)
 
@@ -838,7 +881,7 @@ def _send_h2_response[
         while True:
             var chunk_opt: Optional[Bytes]
             try:
-                chunk_opt = bstream.next_chunk(io)
+                chunk_opt = bstream.next_chunk(io, stop_token=stop_token)
             except:
                 bstream.abort()
                 var st2 = core[].codec.get_stream_state(stream_id)
@@ -849,6 +892,8 @@ def _send_h2_response[
                         core[].ctrl_scratch,
                     )
                     core[].flush_ctrl()
+                    if case .some(stp) = core[].stats:
+                        stp[].record_h2_stream_reset()
                 return
             if not chunk_opt:
                 break
@@ -1009,7 +1054,8 @@ def _h2_stream_fiber[
         resp = Response(status=st_code, version=Version.HTTP_2_0)
 
     _ = call_failed
-    _send_h2_response(io, core, slot, sid, resp^, is_head, StopToken())
+    var resp_stop = core[].teardown_stop.token()
+    _send_h2_response(io, core, slot, sid, resp^, is_head, resp_stop)
 
     # Ensure unread remote request body triggers RST_STREAM(NO_ERROR) ONLY
     # after the response (`END_STREAM`) has been emitted.
@@ -1122,6 +1168,7 @@ def _h2_writer_fiber[I: Io](mut io: I, var arg: _H2WriterArg) raises:
                 break
             continue
 
+        var written_len = wbuf.total_len()
         try:
             _ = w_half.write_chain(io, wbuf.chain)
         except:
@@ -1134,6 +1181,8 @@ def _h2_writer_fiber[I: Io](mut io: I, var arg: _H2WriterArg) raises:
             core[].queue.mark_closed()
             force_abort = True
             break
+        if case .some(stp) = core[].stats:
+            stp[].bytes_written += UInt64(written_len)
         wbuf.reset_after_write()
         while len(in_batch_ctrl) > 0:
             core[].queue.return_ctrl_buf(in_batch_ctrl.pop())
@@ -1165,13 +1214,22 @@ def serve_h2_connection[
     mut date_cache: DateCache,
     config: ServerConfig,
     stop_token: StopToken = StopToken(),
+    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
 ) raises:
     var slab = ConnReadSlab(
         slab_size=config.limits.read_slab_size,
         min_read_chunk=config.limits.min_read_chunk,
     )
     serve_h2_connection_with_slab(
-        io, stream^, conn_info, slab^, svc, date_cache, config, stop_token
+        io,
+        stream^,
+        conn_info,
+        slab^,
+        svc,
+        date_cache,
+        config,
+        stop_token,
+        stats,
     )
 
 
@@ -1187,6 +1245,7 @@ def serve_h2_connection_with_slab[
     mut date_cache: DateCache,
     config: ServerConfig,
     stop_token: StopToken = StopToken(),
+    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
 ) raises:
     """Drives an HTTP/2 server connection over `MaybeTlsStream[TcpStream].into_split()`.
     """
@@ -1205,6 +1264,7 @@ def serve_h2_connection_with_slab[
         conn_info,
         Pointer(to=date_cache).unsafe_origin_cast[MutUntrackedOrigin](),
         config,
+        stats,
     )
     var core_ptr = Pointer(to=core).unsafe_origin_cast[MutUntrackedOrigin]()
 
@@ -1289,6 +1349,8 @@ def serve_h2_connection_with_slab[
                         else:
                             var path_b = pseudo.path.unsafe_take()
                             uri = Uri.parse(path_b^, allow_fragment=False)
+                            if uri.is_absolute() or uri.is_authority():
+                                parse_ok = False
                             if case .some(ref auth_b) = pseudo.authority:
                                 if not headers.contains(HeaderId.HOST):
                                     headers.append_validated(
@@ -1308,7 +1370,12 @@ def serve_h2_connection_with_slab[
                             core.ctrl_scratch,
                         )
                         core.flush_ctrl()
+                        if case .some(stp) = stats:
+                            stp[].record_h2_stream_reset()
                         continue
+
+                    if case .some(stp) = stats:
+                        stp[].record_h2_stream_open()
 
                     var sp = core.acquire_slot(ev.stream_id)
                     sp[].req_headers = headers^
@@ -1321,9 +1388,7 @@ def serve_h2_connection_with_slab[
                                 MutUntrackedOrigin
                             ]()
                         )
-                        core.active_streams.append(
-                            _H2ActiveStream(ev.stream_id, sp)
-                        )
+                        core.add_active(ev.stream_id, sp)
                     else:
                         # If stream has no body, release reader's initial ref only
                         # after stream task takes ownership (refcount stays 1)
@@ -1561,11 +1626,14 @@ def serve_h2_connection_with_slab[
         if n == 0:
             hit_eof = True
         else:
+            if case .some(stp) = stats:
+                stp[].bytes_read += UInt64(n)
             slab.commit_read(n)
 
     # Structured teardown: fail any still-open active request bodies, signal writer,
     # wait for all stream fibers + writer fiber, then close/abort r_half.
     core.tearing_down = True
+    _ = core.teardown_stop.request_stop(io.worker())
     while len(core.active_streams) > 0:
         var sp = core.remove_active_at(len(core.active_streams) - 1)
         sp[].body_slot.aborted = True

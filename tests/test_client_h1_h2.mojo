@@ -40,12 +40,14 @@ from perno_http import (
     ClientConnection,
     DateCache,
     H2ErrorCode,
+    H2SettingsConfig,
     HeaderId,
     HeaderMap,
     HttpClient,
     HttpError,
     HttpErrorCode,
     HttpServer,
+    LimitsConfig,
     Method,
     PoolKey,
     RedirectPolicy,
@@ -241,6 +243,20 @@ struct _ClientTestService(Copyable, Deinitable, Movable, Service):
             chunks.append(Bytes.copy_from(Span(big)))
             var bs = BodyStream.from_chunks(chunks^)
             return Response(status=StatusCode.OK, body=Body.stream(bs^))
+
+        if path == "/redir-big-body":
+            _ = req^
+            var chunks = List[Bytes]()
+            var big = List[UInt8](capacity=2048)
+            big.resize(2048, UInt8(ord("R")))
+            chunks.append(Bytes.copy_from(Span(big)))
+            chunks.append(Bytes.copy_from(Span(big)))
+            var r = Response(
+                status=StatusCode.FOUND,
+                body=Body.stream(BodyStream.from_chunks(chunks^)),
+            )
+            r.headers.append("location", "/final")
+            return r^
 
         if path == "/redir-302":
             _ = req^
@@ -1824,6 +1840,208 @@ def test_redirects_policy_and_rfc_semantics() raises:
         return True
 
     assert_true(sim_run(_entry, seed=108, strict_fds=True).into_value())
+
+
+struct _RawGoawaySrvArg(Deinitable, Movable):
+    var listener: TcpListener
+    var saw_goaway: MutPointer[Bool, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        var listener: TcpListener,
+        saw_goaway: MutPointer[Bool, MutUntrackedOrigin],
+    ):
+        self.listener = listener^
+        self.saw_goaway = saw_goaway
+
+    def into_listener(deinit self) -> TcpListener:
+        return self.listener^
+
+
+def _raw_h2_read_exact[
+    I: Io
+](mut io: I, mut tcp: TcpStream, n: Int) raises -> List[UInt8]:
+    var out = List[UInt8](capacity=n)
+    out.resize(n, UInt8(0))
+    var got = 0
+    while got < n:
+        var r = tcp.read(
+            io, Span(out).unsafe_subspan(offset=got, length=n - got)
+        )
+        if r <= 0:
+            raise IoError.EOF
+        got += r
+    return out^
+
+
+def _raw_goaway_h2_srv(
+    mut io: FiberIo[SimProactor], var arg: _RawGoawaySrvArg
+) raises:
+    var saw_ptr = arg.saw_goaway
+    var listener = arg^.into_listener()
+    with listener^.closing(io) as l:
+        var tcp = l[].accept(io)
+        with tcp^.closing(io) as conn:
+            # Read 24-byte H2 client preface
+            _ = _raw_h2_read_exact(io, conn[], 24)
+            # Send empty server SETTINGS
+            var srv_s = BytesMut(capacity=16)
+            var empty_s = List[H2Setting]()
+            encode_settings_frame(srv_s, Span(empty_s))
+            _ = conn[].send_all(io, srv_s.as_span())
+
+            var enc = HpackEncoder(
+                max_table_size=4096, use_huffman=False, use_dynamic_table=False
+            )
+            while True:
+                var hdr_bytes: List[UInt8]
+                try:
+                    hdr_bytes = _raw_h2_read_exact(
+                        io, conn[], H2_FRAME_HEADER_LEN
+                    )
+                except:
+                    break
+                var fh = H2FrameHeader.decode(Span(hdr_bytes))
+                if fh.length > 0:
+                    try:
+                        _ = _raw_h2_read_exact(io, conn[], Int(fh.length))
+                    except:
+                        break
+                if (
+                    fh.frame_type == H2FrameType.SETTINGS.code
+                    and (fh.flags & H2Flags.ACK) == 0
+                ):
+                    var ack = BytesMut(capacity=16)
+                    encode_settings_ack(ack)
+                    _ = conn[].send_all(io, ack.as_span())
+                elif fh.frame_type == H2FrameType.HEADERS.code:
+                    var rbuf = BytesMut(capacity=64)
+                    var resp = Response.ok(Body.from_static("goaway-ok"))
+                    var hblk = BytesMut(capacity=64)
+                    enc.encode_response(resp, hblk)
+                    encode_headers_and_continuations(
+                        rbuf, fh.stream_id, hblk.as_span(), False
+                    )
+                    encode_data_frame_header(rbuf, fh.stream_id, 9, True)
+                    rbuf.extend("goaway-ok")
+                    _ = conn[].send_all(io, rbuf.as_span())
+                elif fh.frame_type == H2FrameType.GOAWAY.code:
+                    saw_ptr[] = True
+                    break
+
+
+def test_client_no_tls_tier1_config_bounded_redirect_drain_and_h2_close_goaway() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        # 1. ClientBuilder.no_tls() builds ZERO TlsConnectors + Tier-1 LimitsConfig/H2SettingsConfig
+        var cfg_nt = (
+            ClientBuilder()
+            .no_tls()
+            .http1_only()
+            .h1_limits(LimitsConfig())
+            .h2_settings(H2SettingsConfig())
+            .max_unread_body_drain_bytes(256)
+            .follow_redirects(max_redirects=3)
+            .build()
+        )
+        assert_true(cfg_nt.tls_disabled)
+        assert_false(Bool(cfg_nt.tls_connector))
+
+        # Default TLS-enabled ClientBuilder.build() materializes ONE shared TlsConnector
+        var cfg_tls = ClientBuilder().build()
+        assert_false(cfg_tls.tls_disabled)
+        assert_true(Bool(cfg_tls.tls_connector))
+
+        # 2. Plaintext no_tls() client serves HTTP/1.1 + bounded redirect drain (4096B > 256B cap)
+        var acc_cnt = 0
+        var srv = HttpServer(ServerConfig())
+        var svc = _ClientTestService(
+            Pointer(to=acc_cnt).unsafe_origin_cast[MutUntrackedOrigin](),
+            UInt16(0),
+            UInt16(0),
+        )
+        var dc = DateCache()
+        var l = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr = l.local_addr()
+        var ss = StopSource()
+        var tok = ss.token()
+        var sgrp = IoGroup.for_io(io)
+        sgrp.spawn(
+            io,
+            _SrvListenArg(
+                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                l^,
+                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                tok,
+            ),
+            _srv_listen_entry,
+            usable_stack_bytes=256 * 1024,
+        )
+
+        var cli_nt = cfg_nt.build_local(io)
+        with cli_nt^.closing(io) as c:
+            # Redirect with 4096B body (> 256B drain cap) drains boundedly and follows cleanly
+            var r1 = c.get(
+                io, String("http://127.0.0.1:", addr.port(), "/redir-big-body")
+            )
+            assert_equal(r1.status, StatusCode.OK)
+            assert_equal(
+                String(from_utf8_lossy=r1.take_body().collect(io).as_span()),
+                "reached-final",
+            )
+            # https:// rejected cleanly when no_tls() is configured
+            var got_https_err = False
+            try:
+                _ = c.get(
+                    io, String("https://127.0.0.1:", addr.port(), "/version")
+                )
+            except err:
+                got_https_err = (
+                    err.code == HttpErrorCode.INVALID_CONFIG
+                    or err.code == HttpErrorCode.TLS
+                )
+            assert_true(got_https_err)
+
+        _ = ss.request_stop(io.worker())
+        _ = sgrp^.wait_all(io)
+        _ = tok^
+        _ = srv^
+        _ = svc^
+        _ = dc^
+
+        # 3. H2ClientConn.close(io) flushes queued GOAWAY(NO_ERROR) before tearing down
+        var saw_goaway = False
+        var l2 = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr2 = l2.local_addr()
+        var g2 = IoGroup.for_io(io)
+        g2.spawn(
+            io,
+            _RawGoawaySrvArg(
+                l2^,
+                Pointer(to=saw_goaway).unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            _raw_goaway_h2_srv,
+            usable_stack_bytes=256 * 1024,
+        )
+        var cli_h2 = (
+            ClientBuilder().no_tls().http2_prior_knowledge().build_local(io)
+        )
+        with cli_h2^.closing(io) as c2:
+            var resp_h2 = c2.get(
+                io, String("http://127.0.0.1:", addr2.port(), "/ping")
+            )
+            assert_equal(resp_h2.status, StatusCode.OK)
+            assert_equal(
+                String(
+                    from_utf8_lossy=resp_h2.take_body().collect(io).as_span()
+                ),
+                "goaway-ok",
+            )
+        _ = g2^.wait_all(io)
+        assert_true(saw_goaway)
+        return True
+
+    assert_true(sim_run(_entry, seed=109, strict_fds=True).into_value())
 
 
 def main() raises:

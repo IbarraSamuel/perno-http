@@ -5,8 +5,9 @@ handling for `0..SIMD_WIDTH-1` unaligned lengths and arbitrary chunk splits.
 """
 
 from std.benchmark import keep
+from std.bit import count_trailing_zeros
 from std.collections import MutSpan, Span
-from std.memory import ImmPointer, MutPointer
+from std.memory import ImmPointer, MutPointer, pack_bits
 from std.sys.info import simd_width_of
 
 
@@ -64,34 +65,35 @@ def _is_tchar_scalar(b: UInt8) -> Bool:
 def _is_tchar_simd[
     w: SIMDLength
 ](v: SIMD[DType.uint8, w]) -> SIMD[DType.bool, w]:
-    """Vectorized RFC 9110 Section 5.6.2 `tchar` check."""
-    var is_lower = v.ge(SIMD[DType.uint8, w](UInt8(97))) & v.le(
-        SIMD[DType.uint8, w](UInt8(122))
+    """Vectorized RFC 9110 Section 5.6.2 `tchar` check via compact range/bitmask ops.
+
+    Exact match for `0-9`, `A-Z`, `a-z`, and `!#$%&'*+-.^_`|~` across all 256 byte values.
+    """
+    var is_alpha = (
+        (v | SIMD[DType.uint8, w](UInt8(0x20)))
+        - SIMD[DType.uint8, w](UInt8(0x61))
+    ).le(SIMD[DType.uint8, w](UInt8(25)))
+    var is_digit = (v - SIMD[DType.uint8, w](UInt8(0x30))).le(
+        SIMD[DType.uint8, w](UInt8(9))
     )
-    var is_upper = v.ge(SIMD[DType.uint8, w](UInt8(65))) & v.le(
-        SIMD[DType.uint8, w](UInt8(90))
+    var is_caret_under_tick = (v - SIMD[DType.uint8, w](UInt8(0x5E))).le(
+        SIMD[DType.uint8, w](UInt8(2))
     )
-    var is_digit = v.ge(SIMD[DType.uint8, w](UInt8(48))) & v.le(
-        SIMD[DType.uint8, w](UInt8(57))
+    var is_pipe_tilde = (v & SIMD[DType.uint8, w](UInt8(0xFD))).eq(
+        SIMD[DType.uint8, w](UInt8(0x7C))
     )
-    var is_sym = (
-        v.eq(SIMD[DType.uint8, w](UInt8(ord("!"))))
-        | v.eq(SIMD[DType.uint8, w](UInt8(ord("#"))))
-        | v.eq(SIMD[DType.uint8, w](UInt8(ord("$"))))
-        | v.eq(SIMD[DType.uint8, w](UInt8(ord("%"))))
-        | v.eq(SIMD[DType.uint8, w](UInt8(ord("&"))))
-        | v.eq(SIMD[DType.uint8, w](UInt8(ord("'"))))
-        | v.eq(SIMD[DType.uint8, w](UInt8(ord("*"))))
-        | v.eq(SIMD[DType.uint8, w](UInt8(ord("+"))))
-        | v.eq(SIMD[DType.uint8, w](UInt8(ord("-"))))
-        | v.eq(SIMD[DType.uint8, w](UInt8(ord("."))))
-        | v.eq(SIMD[DType.uint8, w](UInt8(ord("^"))))
-        | v.eq(SIMD[DType.uint8, w](UInt8(ord("_"))))
-        | v.eq(SIMD[DType.uint8, w](UInt8(ord("`"))))
-        | v.eq(SIMD[DType.uint8, w](UInt8(ord("|"))))
-        | v.eq(SIMD[DType.uint8, w](UInt8(ord("~"))))
+    # 0x21..0x2E excluding 0x22 ('"'), 0x28 ('('), 0x29 (')'), 0x2C (',')
+    var is_punct = (
+        (v - SIMD[DType.uint8, w](UInt8(0x21))).le(
+            SIMD[DType.uint8, w](UInt8(13))
+        )
+        & v.ne(SIMD[DType.uint8, w](UInt8(0x22)))
+        & (v - SIMD[DType.uint8, w](UInt8(0x28))).gt(
+            SIMD[DType.uint8, w](UInt8(1))
+        )
+        & v.ne(SIMD[DType.uint8, w](UInt8(0x2C)))
     )
-    return is_lower | is_upper | is_digit | is_sym
+    return is_alpha | is_digit | is_caret_under_tick | is_pipe_tilde | is_punct
 
 
 @inline(.always)
@@ -135,12 +137,10 @@ def find_byte(data: Span[UInt8, _], needle: UInt8) -> Int:
     var i = 0
     while i + w <= n:
         var chunk = ptr.unsafe_load[width=w, invariant=True](i)
-        var eq = chunk.eq(target)
-        if eq.reduce_or():
-            for lane in range(w):
-                if eq[lane]:
-                    keep(data)
-                    return i + lane
+        var bits = pack_bits(chunk.eq(target))
+        if bits != 0:
+            keep(data)
+            return i + Int(count_trailing_zeros(bits))
         i += w
     while i < n:
         if ptr[unsafe_offset=i] == needle:
@@ -151,12 +151,44 @@ def find_byte(data: Span[UInt8, _], needle: UInt8) -> Int:
     return -1
 
 
+def find_cr_or_lf(data: Span[UInt8, _]) -> Int:
+    """Single-pass SIMD scan returning the first index of `\\r` or `\\n`, or `-1`.
+    """
+    var n = len(data)
+    if n == 0:
+        return -1
+    var ptr = (
+        data.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+    comptime w = SIMD_WIDTH
+    var cr_v = SIMD[DType.uint8, w](UInt8(13))
+    var lf_v = SIMD[DType.uint8, w](UInt8(10))
+    var i = 0
+    while i + w <= n:
+        var chunk = ptr.unsafe_load[width=w, invariant=True](i)
+        var bits = pack_bits(chunk.eq(cr_v) | chunk.eq(lf_v))
+        if bits != 0:
+            keep(data)
+            return i + Int(count_trailing_zeros(bits))
+        i += w
+    while i < n:
+        var b = ptr[unsafe_offset=i]
+        if b == UInt8(13) or b == UInt8(10):
+            keep(data)
+            return i
+        i += 1
+    keep(data)
+    return -1
+
+
 def find_crlf(data: Span[UInt8, _]) -> Int:
     """SIMD scan returning the index of the first `\\r\\n` in `data`, or `-1`.
 
-    Vectorizes `\\n` discovery across `SIMD_WIDTH` lanes and verifies the
-    preceding `\\r` byte, handling arbitrary chunk boundaries and unaligned
-    `0..SIMD_WIDTH-1` tails.
+    Vectorizes `\\n` discovery across `SIMD_WIDTH` lanes using `pack_bits` +
+    `count_trailing_zeros` and verifies the preceding `\\r` byte, handling
+    arbitrary chunk boundaries and unaligned `0..SIMD_WIDTH-1` tails.
     """
     var n = len(data)
     if n < 2:
@@ -171,14 +203,14 @@ def find_crlf(data: Span[UInt8, _]) -> Int:
     var i = 1
     while i + w <= n:
         var chunk = ptr.unsafe_load[width=w, invariant=True](i)
-        var eq_lf = chunk.eq(lf_v)
-        if eq_lf.reduce_or():
-            for lane in range(w):
-                if eq_lf[lane]:
-                    var pos = i + lane
-                    if ptr[unsafe_offset=pos - 1] == UInt8(13):
-                        keep(data)
-                        return pos - 1
+        var bits = pack_bits(chunk.eq(lf_v))
+        while bits != 0:
+            var lane = Int(count_trailing_zeros(bits))
+            var pos = i + lane
+            if ptr[unsafe_offset=pos - 1] == UInt8(13):
+                keep(data)
+                return pos - 1
+            bits &= bits - 1
         i += w
     while i < n:
         if ptr[unsafe_offset=i] == UInt8(10) and ptr[
@@ -214,12 +246,10 @@ def find_crlf_crlf(data: Span[UInt8, _]) -> Int:
         if hit0.reduce_or():
             var c2 = ptr.unsafe_load[width=w, invariant=True](i + 2)
             var c3 = ptr.unsafe_load[width=w, invariant=True](i + 3)
-            var hit = hit0 & c2.eq(cr_v) & c3.eq(lf_v)
-            if hit.reduce_or():
-                for lane in range(w):
-                    if hit[lane]:
-                        keep(data)
-                        return i + lane
+            var bits = pack_bits(hit0 & c2.eq(cr_v) & c3.eq(lf_v))
+            if bits != 0:
+                keep(data)
+                return i + Int(count_trailing_zeros(bits))
         i += w
     while i < limit:
         if (
@@ -259,23 +289,22 @@ def scan_header_name_end(data: Span[UInt8, _]) -> Tuple[Int, Bool]:
         var v = ptr.unsafe_load[width=w, invariant=True](i)
         var is_colon = v.eq(colon_v)
         var is_tchar = _is_tchar_simd[w](v)
-        var bad = (~is_tchar) & (~is_colon)
-        if is_colon.reduce_or() or bad.reduce_or():
-            for lane in range(w):
-                var b = v[lane]
-                if b == UInt8(ord(":")):
-                    var pos = i + lane
-                    keep(data)
-                    return (pos, pos > 0)
-                if not _is_tchar_scalar(b):
-                    # Scan forward for colon just to report accurate index if needed,
-                    # or return invalid immediately.
-                    for k in range(i + lane + 1, n):
-                        if ptr[unsafe_offset=k] == UInt8(ord(":")):
-                            keep(data)
-                            return (k, False)
-                    keep(data)
-                    return (-1, False)
+        var stop_bits = pack_bits(is_colon | (~is_tchar))
+        if stop_bits != 0:
+            var lane = Int(count_trailing_zeros(stop_bits))
+            var pos = i + lane
+            if ptr[unsafe_offset=pos] == UInt8(ord(":")):
+                keep(data)
+                return (pos, pos > 0)
+            # Invalid byte before colon; scan forward for colon if present.
+            var tail_colon = find_byte(
+                data.unsafe_subspan(offset=pos + 1, length=n - pos - 1),
+                UInt8(ord(":")),
+            )
+            keep(data)
+            if tail_colon >= 0:
+                return (pos + 1 + tail_colon, False)
+            return (-1, False)
         i += w
     while i < n:
         var b = ptr[unsafe_offset=i]
@@ -283,15 +312,45 @@ def scan_header_name_end(data: Span[UInt8, _]) -> Tuple[Int, Bool]:
             keep(data)
             return (i, i > 0)
         if not _is_tchar_scalar(b):
-            for k in range(i + 1, n):
-                if ptr[unsafe_offset=k] == UInt8(ord(":")):
-                    keep(data)
-                    return (k, False)
+            var tail_colon = find_byte(
+                data.unsafe_subspan(offset=i + 1, length=n - i - 1),
+                UInt8(ord(":")),
+            )
             keep(data)
+            if tail_colon >= 0:
+                return (i + 1 + tail_colon, False)
             return (-1, False)
         i += 1
     keep(data)
     return (-1, True)
+
+
+def validate_header_name_simd(data: Span[UInt8, _]) -> Bool:
+    """Validates HTTP field name bytes via SIMD (`1*tchar` per RFC 9110 §5.6.2).
+    """
+    var n = len(data)
+    if n == 0:
+        return False
+    var ptr = (
+        data.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+    comptime w = SIMD_WIDTH
+    var i = 0
+    while i + w <= n:
+        var v = ptr.unsafe_load[width=w, invariant=True](i)
+        if not _is_tchar_simd[w](v).reduce_and():
+            keep(data)
+            return False
+        i += w
+    while i < n:
+        if not _is_tchar_scalar(ptr[unsafe_offset=i]):
+            keep(data)
+            return False
+        i += 1
+    keep(data)
+    return True
 
 
 def validate_header_value_simd(data: Span[UInt8, _]) -> Bool:

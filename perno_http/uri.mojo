@@ -85,10 +85,28 @@ def _ascii_lower(b: UInt8) -> UInt8:
     return b
 
 
+@inline(.always)
+def _is_forbidden_uri_byte(b: UInt8) -> Bool:
+    """Rejects CTLs, SP, non-ASCII, and RFC 3986 unsafe bytes `< > \" { } | \\ ^ ``.
+    """
+    if b <= 0x20 or b >= 0x7F:
+        return True
+    if b >= 0x7B and b <= 0x7D:  # '{', '|', '}'
+        return True
+    return (
+        b == UInt8(ord("<"))
+        or b == UInt8(ord(">"))
+        or b == UInt8(ord('"'))
+        or b == UInt8(ord("\\"))
+        or b == UInt8(ord("^"))
+        or b == UInt8(ord("`"))
+    )
+
+
 def _validate_uri_bytes(
     span: Span[UInt8, _], allow_fragment: Bool
 ) raises HttpError -> Int:
-    """Validates URI bytes against CTLs, spaces, `#` fragments, and bad `%` escapes.
+    """Validates URI bytes against CTLs, spaces, forbidden chars, `#` fragments, and bad `%` escapes.
 
     Returns the effective length (truncated at `#` when `allow_fragment=True`).
     """
@@ -99,8 +117,7 @@ def _validate_uri_bytes(
     var i = 0
     while i < n:
         var b = span[i]
-        # Reject CTLs, SP, non-ASCII, and forbidden delimiters (<, >, ", {, }, |, \, ^, `)
-        if b <= 0x20 or b >= 0x7F:
+        if _is_forbidden_uri_byte(b):
             raise HttpError.simple(
                 HttpErrorCode.INVALID_URI, "illegal byte in URI"
             )
@@ -127,6 +144,51 @@ def _validate_uri_bytes(
     if eff_len == 0:
         raise HttpError.simple(HttpErrorCode.INVALID_URI, "empty URI")
     return eff_len
+
+
+def _validate_origin_uri_single_pass(
+    span: Span[UInt8, _], allow_fragment: Bool
+) raises HttpError -> Tuple[Int, Int]:
+    """Single-pass validation + `?` discovery for origin-form URIs (`/path?query`).
+
+    Returns `(eff_len, q_idx)` where `q_idx == -1` if no `?` was present.
+    """
+    var n = len(span)
+    var eff_len = n
+    var q_idx = -1
+    var i = 1  # span[0] is already known to be '/'
+    while i < n:
+        var b = span[i]
+        if _is_forbidden_uri_byte(b):
+            raise HttpError.simple(
+                HttpErrorCode.INVALID_URI, "illegal byte in URI"
+            )
+        if b == UInt8(ord("?")):
+            if q_idx < 0:
+                q_idx = i
+            i += 1
+            continue
+        if b == UInt8(ord("#")):
+            if not allow_fragment:
+                raise HttpError.simple(
+                    HttpErrorCode.INVALID_URI,
+                    "fragment '#' not allowed in HTTP wire target",
+                )
+            eff_len = i
+            break
+        if b == UInt8(ord("%")):
+            if (
+                i + 2 >= n
+                or not _is_hex(span[i + 1])
+                or not _is_hex(span[i + 2])
+            ):
+                raise HttpError.simple(
+                    HttpErrorCode.INVALID_URI, "invalid percent-encoding in URI"
+                )
+            i += 3
+            continue
+        i += 1
+    return (eff_len, q_idx)
 
 
 def _parse_port_digits(
@@ -454,8 +516,42 @@ struct Uri(
         var raw: Bytes, allow_fragment: Bool = False
     ) raises HttpError -> Self:
         """Parses an HTTP URI from owned `Bytes` with zero extra allocations."""
-        var eff_len: Int
-        eff_len = _validate_uri_bytes(raw.as_span(), allow_fragment)
+        var raw_sp = raw.as_span()
+        var raw_n = len(raw_sp)
+        if raw_n == 0:
+            raise HttpError.simple(HttpErrorCode.INVALID_URI, "empty URI")
+
+        # Fast path: single-pass origin-form "/path?query" (most HTTP server traffic)
+        if raw_sp[0] == UInt8(ord("/")):
+            var res = _validate_origin_uri_single_pass(raw_sp, allow_fragment)
+            var eff_len = res[0]
+            var q_idx = res[1]
+            var sliced = raw^
+            if eff_len < raw_n:
+                sliced.truncate(eff_len)
+            var path_range: _ByteRange
+            var query_range: _ByteRange
+            if q_idx >= 0:
+                path_range = _ByteRange(0, Int32(q_idx))
+                query_range = _ByteRange(
+                    Int32(q_idx + 1), Int32(eff_len - q_idx - 1)
+                )
+            else:
+                path_range = _ByteRange(0, Int32(eff_len))
+                query_range = _ByteRange()
+            return Self(
+                _raw=sliced^,
+                _form=_FORM_ORIGIN,
+                _scheme=_ByteRange(),
+                _userinfo=_ByteRange(),
+                _host=_ByteRange(),
+                _port_range=_ByteRange(),
+                _port=None,
+                _path=path_range,
+                _query=query_range,
+            )
+
+        var eff_len = _validate_uri_bytes(raw_sp, allow_fragment)
         var sliced = raw^
         if eff_len < len(sliced):
             sliced.truncate(eff_len)
@@ -474,33 +570,6 @@ struct Uri(
                 _port=None,
                 _path=_ByteRange(0, 1),
                 _query=_ByteRange(),
-            )
-
-        # Origin-form: "/path?query"
-        if sp[0] == UInt8(ord("/")):
-            var q_idx = -1
-            for i in range(n):
-                if sp[i] == UInt8(ord("?")):
-                    q_idx = i
-                    break
-            var path_range: _ByteRange
-            var query_range: _ByteRange
-            if q_idx >= 0:
-                path_range = _ByteRange(0, Int32(q_idx))
-                query_range = _ByteRange(Int32(q_idx + 1), Int32(n - q_idx - 1))
-            else:
-                path_range = _ByteRange(0, Int32(n))
-                query_range = _ByteRange()
-            return Self(
-                _raw=sliced^,
-                _form=_FORM_ORIGIN,
-                _scheme=_ByteRange(),
-                _userinfo=_ByteRange(),
-                _host=_ByteRange(),
-                _port_range=_ByteRange(),
-                _port=None,
-                _path=path_range,
-                _query=query_range,
             )
 
         # Check for "://" before any "/" or "?"
@@ -758,6 +827,21 @@ struct Uri(
         return self._path.slice_from(self._raw)
 
     @inline(.always)
+    def path_span(self) -> Span[UInt8, origin_of(self)]:
+        """Zero-copy borrowed path span (`/` when empty on an absolute URI)."""
+        if self._path.is_empty():
+            if self._form == _FORM_ABSOLUTE:
+                return (
+                    StaticString("/")
+                    .as_bytes()
+                    .unsafe_origin_cast[origin_of(self)]()
+                )
+            return Span[UInt8, origin_of(self)]()
+        return self._path.span_from(self._raw).unsafe_origin_cast[
+            origin_of(self)
+        ]()
+
+    @inline(.always)
     def raw_path(self) -> Bytes:
         return self._path.slice_from(self._raw)
 
@@ -766,6 +850,25 @@ struct Uri(
         if self._query.is_empty():
             return None
         return Optional(self._query.slice_from(self._raw))
+
+    @inline(.always)
+    def query_span(self) -> Optional[Span[UInt8, origin_of(self)]]:
+        """Zero-copy borrowed query span (without leading `?`), or `None`."""
+        if self._query.is_empty():
+            return None
+        return Optional(
+            self._query.span_from(self._raw).unsafe_origin_cast[
+                origin_of(self)
+            ]()
+        )
+
+    @inline(.always)
+    def query_pairs(self) -> QueryPairIter[origin_of(self)]:
+        """Returns a zero-allocation iterator over raw `(key, value)` query byte spans.
+        """
+        if case .some(q) = self.query_span():
+            return QueryPairIter[origin_of(self)](q)
+        return QueryPairIter[origin_of(self)](Span[UInt8, origin_of(self)]())
 
     def path_and_query(self) -> Bytes:
         """Returns origin-form `path[?query]` (or `*` / `authority` for asterisk/authority forms).
@@ -934,3 +1037,147 @@ struct Uri(
 
     def write_to(self, mut writer: Some[Writer]):
         writer.write(StringSpan(unsafe_from_utf8=self._raw.as_span()))
+
+
+# ===-----------------------------------------------------------------------===#
+# Percent-Decoding & Query-Pair Iteration (RFC 3986 / application/x-www-form-urlencoded)
+# ===-----------------------------------------------------------------------===#
+
+
+@inline(.always)
+def _hex_nibble(b: UInt8) -> Int:
+    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
+        return Int(b - UInt8(ord("0")))
+    if b >= UInt8(ord("a")) and b <= UInt8(ord("f")):
+        return Int(b - UInt8(ord("a"))) + 10
+    if b >= UInt8(ord("A")) and b <= UInt8(ord("F")):
+        return Int(b - UInt8(ord("A"))) + 10
+    return -1
+
+
+def percent_decode_into(
+    src: Span[UInt8, _],
+    mut dst: BytesMut,
+    plus_as_space: Bool = False,
+) raises HttpError:
+    """Decodes percent-encoded bytes (`%XX`, optionally `+` -> ` `) into `dst`.
+    """
+    var n = len(src)
+    dst.reserve(n)
+    var i = 0
+    while i < n:
+        var b = src[i]
+        if b == UInt8(ord("%")):
+            if i + 2 >= n:
+                raise HttpError.simple(
+                    HttpErrorCode.INVALID_URI,
+                    "truncated percent-encoding escape",
+                )
+            var hi = _hex_nibble(src[i + 1])
+            var lo = _hex_nibble(src[i + 2])
+            if hi < 0 or lo < 0:
+                raise HttpError.simple(
+                    HttpErrorCode.INVALID_URI,
+                    "invalid hex digit in percent-encoding",
+                )
+            dst.push(UInt8((hi << 4) | lo))
+            i += 3
+        elif plus_as_space and b == UInt8(ord("+")):
+            dst.push(UInt8(0x20))
+            i += 1
+        else:
+            dst.push(b)
+            i += 1
+
+
+def percent_decode_span(
+    src: Span[UInt8, _],
+    plus_as_space: Bool = False,
+) raises HttpError -> Bytes:
+    """Decodes a percent-encoded byte span into owned `Bytes`."""
+    if len(src) == 0:
+        return Bytes()
+    var bm = BytesMut(capacity=len(src))
+    percent_decode_into(src, bm, plus_as_space=plus_as_space)
+    return bm^.freeze()
+
+
+@fieldwise_init
+struct QueryPair(Copyable, Deinitable, Equatable, Movable, Send, Writable):
+    """Decoded `(key, value)` query parameter pair."""
+
+    var key: Bytes
+    var value: Bytes
+
+    def __init__(out self, *, copy: Self):
+        self.key = copy.key.copy()
+        self.value = copy.value.copy()
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(
+            StringSpan(unsafe_from_utf8=self.key.as_span()),
+            "=",
+            StringSpan(unsafe_from_utf8=self.value.as_span()),
+        )
+
+
+struct QueryPairIter[origin: ImmOrigin](Copyable, Movable):
+    """Zero-allocation iterator over raw `(key_span, val_span)` pairs in a query string.
+    """
+
+    var _query: Span[UInt8, Self.origin]
+    var _pos: Int
+
+    @inline(.always)
+    def __init__(out self, query: Span[UInt8, Self.origin]):
+        self._query = query
+        self._pos = 0
+
+    @inline(.always)
+    def next(
+        mut self,
+    ) -> Optional[Tuple[Span[UInt8, Self.origin], Span[UInt8, Self.origin]]]:
+        var n = len(self._query)
+        while self._pos < n and self._query[self._pos] == UInt8(ord("&")):
+            self._pos += 1
+        if self._pos >= n:
+            return None
+        var start = self._pos
+        var amp = start
+        var eq = -1
+        while amp < n and self._query[amp] != UInt8(ord("&")):
+            if eq < 0 and self._query[amp] == UInt8(ord("=")):
+                eq = amp
+            amp += 1
+        self._pos = amp + 1 if amp < n else n
+        if eq >= 0:
+            var k = self._query.unsafe_subspan(offset=start, length=eq - start)
+            var v = self._query.unsafe_subspan(
+                offset=eq + 1, length=amp - eq - 1
+            )
+            return Optional((k, v))
+        var k = self._query.unsafe_subspan(offset=start, length=amp - start)
+        return Optional((k, Span[UInt8, Self.origin]()))
+
+
+def parse_query_pairs(
+    query: Span[UInt8, _], plus_as_space: Bool = True
+) raises HttpError -> List[QueryPair]:
+    """Parses and percent-decodes `&`-delimited query parameters."""
+    var out = List[QueryPair]()
+    var q_imm = Span[UInt8, ImmUntrackedOrigin](
+        unsafe_ptr=query.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        length=len(query),
+    )
+    var it = QueryPairIter[ImmUntrackedOrigin](q_imm)
+    while True:
+        var pair_opt = it.next()
+        if not pair_opt:
+            break
+        var pair = pair_opt.value()
+        var k = percent_decode_span(pair[0], plus_as_space=plus_as_space)
+        var v = percent_decode_span(pair[1], plus_as_space=plus_as_space)
+        out.append(QueryPair(k^, v^))
+    return out^

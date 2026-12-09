@@ -528,11 +528,29 @@ struct HpackDecoder(Defaultable, Deinitable, Movable):
         )
         var v_sp = val.as_span()
 
-        if validate_h2_rules and not validate_header_value_simd(v_sp):
-            raise HttpError.simple(
-                HttpErrorCode.PROTOCOL_ERROR,
-                "invalid control character in HTTP/2 header value",
-            )
+        if validate_h2_rules:
+            if not validate_header_value_simd(v_sp):
+                raise HttpError.simple(
+                    HttpErrorCode.PROTOCOL_ERROR,
+                    "invalid control character in HTTP/2 header value",
+                )
+            var vn = len(v_sp)
+            if vn > 0:
+                var first_b = v_sp[0]
+                var last_b = v_sp[vn - 1]
+                if (
+                    first_b == 0x20
+                    or first_b == 0x09
+                    or last_b == 0x20
+                    or last_b == 0x09
+                ):
+                    raise HttpError.simple(
+                        HttpErrorCode.PROTOCOL_ERROR,
+                        (
+                            "HTTP/2 header value must not have leading or"
+                            " trailing SP/HTAB"
+                        ),
+                    )
 
         if (
             id == HeaderId.CUSTOM
@@ -825,13 +843,17 @@ struct HpackEncoder(Defaultable, Deinitable, Movable):
     var dyn_table: HpackDynamicTable
     var use_huffman: Bool
     var use_dynamic_table: Bool
+    var pending_min_size_update: Optional[Int]
     var pending_size_update: Optional[Int]
+    var _date_slab: BytesMut
 
     def __init__(out self):
         self.dyn_table = HpackDynamicTable()
         self.use_huffman = True
         self.use_dynamic_table = True
+        self.pending_min_size_update = None
         self.pending_size_update = None
+        self._date_slab = BytesMut(capacity=512)
 
     def __init__(
         out self,
@@ -845,19 +867,32 @@ struct HpackEncoder(Defaultable, Deinitable, Movable):
         )
         self.use_huffman = use_huffman
         self.use_dynamic_table = use_dynamic_table
+        self.pending_min_size_update = None
         self.pending_size_update = None
+        self._date_slab = BytesMut(capacity=512)
 
     def reset(mut self):
         self.dyn_table.clear()
+        self.pending_min_size_update = None
         self.pending_size_update = None
 
     def set_max_table_size(mut self, new_max: Int) raises HttpError:
         self.dyn_table.set_max_size(new_max)
-        self.pending_size_update = Optional(self.dyn_table.max_size)
+        var sz = self.dyn_table.max_size
+        if case .some(prev_min) = self.pending_min_size_update:
+            if sz < prev_min:
+                self.pending_min_size_update = Optional(sz)
+        else:
+            self.pending_min_size_update = Optional(sz)
+        self.pending_size_update = Optional(sz)
 
     def _flush_pending_size_update(mut self, mut dst: BytesMut):
-        if case .some(sz) = self.pending_size_update:
-            _encode_int(dst, 5, UInt8(0x20), sz)
+        if case .some(final_sz) = self.pending_size_update:
+            if case .some(min_sz) = self.pending_min_size_update:
+                if min_sz < final_sz:
+                    _encode_int(dst, 5, UInt8(0x20), min_sz)
+            _encode_int(dst, 5, UInt8(0x20), final_sz)
+            self.pending_min_size_update = None
             self.pending_size_update = None
 
     def _encode_str(
@@ -1166,9 +1201,27 @@ struct HpackEncoder(Defaultable, Deinitable, Movable):
         if len(date_value) > 0:
             if not resp.headers.contains(HeaderId.DATE):
                 self._flush_pending_size_update(dst)
-                # Static index 33 = date, encode without dyn alloc
-                _encode_int(dst, 4, UInt8(0x00), 33)
-                self._encode_str(dst, date_value, lowercase=False)
+                var dt = self.dyn_table.find(
+                    HeaderId.DATE, "date".as_bytes(), date_value
+                )
+                if dt[1]:
+                    # Dynamic table exact hit: 1-byte indexed header!
+                    _encode_int(dst, 7, UInt8(0x80), dt[0])
+                elif (
+                    self.use_dynamic_table
+                    and self.dyn_table.max_size >= 36 + len(date_value)
+                ):
+                    # Static index 33 = date; incrementally index using pre-allocated slab
+                    _encode_int(dst, 6, UInt8(0x40), 33)
+                    self._encode_str(dst, date_value, lowercase=False)
+                    self._date_slab.reserve(len(date_value))
+                    self._date_slab.extend(date_value)
+                    var cached_val = self._date_slab.split().freeze()
+                    self.dyn_table.insert(HeaderId.DATE, Bytes(), cached_val^)
+                else:
+                    # Static index 33 = date, literal without indexing
+                    _encode_int(dst, 4, UInt8(0x00), 33)
+                    self._encode_str(dst, date_value, lowercase=False)
 
         if (
             auto_content_length

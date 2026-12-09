@@ -6,6 +6,7 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 from perno import sim_run
 from perno.bytes import Bytes
 from perno.core.stop import StopSource, StopToken
+from perno.core.traits import Send
 from perno.io.tcp import SockAddr, TcpListener, TcpStream
 from perno.io.traits import Io, IoGroup
 from perno.sched.runtime import FiberIo, SimProactor
@@ -14,6 +15,7 @@ from perno.service import Service
 from perno_http.body import Body
 from perno_http.date_cache import DateCache
 from perno_http.error import HttpError
+from perno_http.headers import HeaderId
 from perno_http.method import Method
 from perno_http.request import Request
 from perno_http.response import Response
@@ -21,6 +23,11 @@ from perno_http.server import HttpServer
 from perno_http.server_config import ServerConfig, UpgradeHandler
 from perno_http.status import StatusCode
 from perno_http.upgrade import UpgradedIo
+
+
+@fieldwise_init
+struct _UpgradeExtTag(Copyable, Deinitable, Movable, Send):
+    var token_id: Int
 
 
 @fieldwise_init
@@ -41,6 +48,7 @@ struct _UpgradeTestService(Copyable, Deinitable, Movable, Service):
             return Response(StatusCode.OK)
         var path = String(from_utf8_lossy=req.uri.path().as_span())
         if path == "/ws":
+            _ = req.extensions.insert(_UpgradeExtTag(777))
             _ = req^
             var r = Response(StatusCode.SWITCHING_PROTOCOLS)
             try:
@@ -95,9 +103,18 @@ struct _EchoUpgradeHandler(Copyable, Deinitable, Movable, UpgradeHandler):
             return
 
         var has_pre = upgraded.prebuffered_len() > 0
+        var proto_hdr = String("none")
+        if case .some(pv) = req.headers.get_span(
+            HeaderId.SEC_WEBSOCKET_PROTOCOL
+        ):
+            proto_hdr = String(from_utf8_lossy=pv)
+        var ext_id = 0
+        if case .some(ep) = req.extensions.get[_UpgradeExtTag]():
+            ext_id = ep[].token_id
         with upgraded^.closing(io) as u:
             var acc = String("pre=")
             acc += "1:" if has_pre else "0:"
+            acc += String("proto=", proto_hdr, ":ext=", ext_id, ":")
             var buf = List[UInt8](capacity=256)
             buf.resize(256, UInt8(0))
             var n = u[].read(io, Span(buf))
@@ -193,13 +210,16 @@ def test_h1_upgrade_prebuf_and_pipelining_stop() raises:
             var payload = String(
                 "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\nGET /ws"
                 " HTTP/1.1\r\nHost: localhost\r\nConnection:"
-                " Upgrade\r\nUpgrade: websocket\r\n\r\nRAW_FRAME_BYTES"
+                " Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Protocol:"
+                " chat\r\n\r\nRAW_FRAME_BYTES"
             )
             _ = client[].send_all(io, payload.as_bytes())
             var wire = _read_until_close(io, client[])
             assert_true(Bool(wire.find("http:/first")))
             assert_true(Bool(wire.find("101 Switching Protocols")))
-            assert_true(Bool(wire.find("pre=1:RAW_FRAME_BYTES")))
+            assert_true(
+                Bool(wire.find("pre=1:proto=chat:ext=777:RAW_FRAME_BYTES"))
+            )
 
         _ = stop_src.request_stop(io.worker())
         _ = grp^.wait_all(io)

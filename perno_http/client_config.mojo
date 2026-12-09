@@ -22,8 +22,7 @@ from perno_http.client_pool import (
     TimeoutConfig,
 )
 from perno_http.error import HttpError, HttpErrorCode
-from perno_http.spi.h1_codec import H1Limits
-from perno_http.spi.h2_codec import H2Config
+from perno_http.server_config import H2SettingsConfig, LimitsConfig
 from perno_tls.config import (
     SessionCacheConfig,
     SessionCacheMode,
@@ -33,11 +32,33 @@ from perno_tls.config import (
 from perno_tls.connector import TlsConnector
 
 
+def _build_default_tls_connector(
+    enable_h1: Bool, enable_h2: Bool
+) raises HttpError -> TlsConnector:
+    var alpn = List[String]()
+    if enable_h2:
+        alpn.append(String("h2"))
+    if enable_h1:
+        alpn.append(String("http/1.1"))
+    var tls_cfg = TlsConfig(alpn_protocols=alpn^)
+    var client_cfg = TlsClientConfig(
+        tls_config=tls_cfg^,
+        session_cache=SessionCacheConfig(mode=SessionCacheMode.SHARD_LOCAL),
+    )
+    try:
+        return TlsConnector(client_cfg^)
+    except err:
+        raise HttpError.from_tls_error(
+            err, "failed building default shard-local TlsConnector"
+        )
+
+
 struct ClientConfig(Copyable, Defaultable, Movable, Send):
     """Sendable, copyable configuration used to construct shard-local `HttpClient` instances.
     """
 
     var tls_connector: Optional[TlsConnector]
+    var tls_disabled: Bool
     var connect_timeout: Duration
     var request_timeout: Optional[Duration]
     var pool_idle_timeout: Duration
@@ -50,11 +71,12 @@ struct ClientConfig(Copyable, Defaultable, Movable, Send):
     var h2_prior_knowledge: Bool
     var max_unread_body_drain_bytes: Int
     var dns_nameserver: Optional[SockAddr]
-    var h2_settings: H2Config
-    var h1_limits: H1Limits
+    var h2_settings: H2SettingsConfig
+    var h1_limits: LimitsConfig
 
     def __init__(out self):
         self.tls_connector = None
+        self.tls_disabled = False
         self.connect_timeout = Duration.secs(10)
         self.request_timeout = Optional(Duration.secs(30))
         self.pool_idle_timeout = Duration.secs(90)
@@ -67,8 +89,8 @@ struct ClientConfig(Copyable, Defaultable, Movable, Send):
         self.h2_prior_knowledge = False
         self.max_unread_body_drain_bytes = 65536
         self.dns_nameserver = None
-        self.h2_settings = H2Config()
-        self.h1_limits = H1Limits()
+        self.h2_settings = H2SettingsConfig()
+        self.h1_limits = LimitsConfig()
 
     @staticmethod
     @inline(.always)
@@ -138,7 +160,9 @@ struct ClientConfig(Copyable, Defaultable, Movable, Send):
         self.validate()
 
         var shard_tls: Optional[TlsConnector]
-        if case .some(ref tc) = self.tls_connector:
+        if self.tls_disabled:
+            shard_tls = None
+        elif case .some(ref tc) = self.tls_connector:
             try:
                 shard_tls = Optional(tc.with_shard_local_cache())
             except err:
@@ -146,24 +170,9 @@ struct ClientConfig(Copyable, Defaultable, Movable, Send):
                     err, "failed cloning TlsConnector with shard-local cache"
                 )
         else:
-            var alpn = List[String]()
-            if self.enable_h2:
-                alpn.append(String("h2"))
-            if self.enable_h1:
-                alpn.append(String("http/1.1"))
-            var tls_cfg = TlsConfig(alpn_protocols=alpn^)
-            var client_cfg = TlsClientConfig(
-                tls_config=tls_cfg^,
-                session_cache=SessionCacheConfig(
-                    mode=SessionCacheMode.SHARD_LOCAL
-                ),
+            shard_tls = Optional(
+                _build_default_tls_connector(self.enable_h1, self.enable_h2)
             )
-            try:
-                shard_tls = Optional(TlsConnector(client_cfg^))
-            except err:
-                raise HttpError.from_tls_error(
-                    err, "failed building default shard-local TlsConnector"
-                )
 
         var dns_res: Optional[AsyncDnsResolver] = None
         if case .some(ref ns) = self.dns_nameserver:
@@ -178,8 +187,8 @@ struct ClientConfig(Copyable, Defaultable, Movable, Send):
             timeout_config=self.timeout_config(),
             tls_connector=shard_tls^,
             dns_resolver=dns_res^,
-            h2_settings=self.h2_settings,
-            h1_limits=self.h1_limits,
+            h2_settings=self.h2_settings.to_h2_config(),
+            h1_limits=self.h1_limits.to_h1_limits(),
         )
         return HttpClient(pool^, redirect_policy=self.redirect_policy)
 
@@ -195,11 +204,15 @@ struct ClientBuilder(Copyable, Defaultable, Movable, Send):
     @inline(.always)
     def tls_connector(var self, var connector: TlsConnector) -> Self:
         self._cfg.tls_connector = Optional(connector^)
+        self._cfg.tls_disabled = False
         return self^
 
     @inline(.always)
     def no_tls(var self) -> Self:
+        """Disables TLS completely; `build()` / `build_local()` construct zero `TlsConnector`s.
+        """
         self._cfg.tls_connector = None
+        self._cfg.tls_disabled = True
         return self^
 
     @inline(.always)
@@ -287,19 +300,30 @@ struct ClientBuilder(Copyable, Defaultable, Movable, Send):
         return self^
 
     @inline(.always)
-    def h2_settings(var self, settings: H2Config) -> Self:
+    def h2_settings(var self, settings: H2SettingsConfig) -> Self:
         self._cfg.h2_settings = settings
         return self^
 
     @inline(.always)
-    def h1_limits(var self, limits: H1Limits) -> Self:
+    def h1_limits(var self, limits: LimitsConfig) -> Self:
         self._cfg.h1_limits = limits
         return self^
 
     def build(self) raises HttpError -> ClientConfig:
+        """Validates and materializes a shared `ClientConfig`.
+
+        When TLS is enabled and no custom `TlsConnector` was provided, builds
+        one shared default `TlsConnector` upfront so copying `ClientConfig`
+        across shards reuses the shared `SSL_CTX` via `.with_shard_local_cache()`.
+        """
         self._cfg.validate()
-        return self._cfg.copy()
+        var out = self._cfg.copy()
+        if not out.tls_disabled and not Bool(out.tls_connector):
+            out.tls_connector = Optional(
+                _build_default_tls_connector(out.enable_h1, out.enable_h2)
+            )
+        return out^
 
     def build_local[I: Io](self, mut io: I) raises HttpError -> HttpClient:
-        var cfg = self.build()
-        return cfg.build_local(io)
+        self._cfg.validate()
+        return self._cfg.build_local(io)

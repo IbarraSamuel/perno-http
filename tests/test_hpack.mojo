@@ -423,5 +423,91 @@ def test_hpack_interned_header_dyn_table_eviction_and_lowercase_custom() raises:
     assert_equal(dst[0], UInt8(0x80 | 62))
 
 
+def test_hpack_ows_rejection_min_size_update_and_dynamic_date() raises:
+    # 1. RFC 9113 §8.2.1: leading or trailing SP / HTAB in H2 header values -> PROTOCOL_ERROR
+    var dec = HpackDecoder(max_table_size=4096, max_header_list_size=4096)
+    var pseudo = HpackPseudoHeaders()
+    var hdrs = HeaderMap()
+    var enc_bad = HpackEncoder(
+        max_table_size=4096, use_huffman=False, use_dynamic_table=False
+    )
+    var bad_vals = List[StaticString]()
+    bad_vals.append(" leading")
+    bad_vals.append("trailing ")
+    bad_vals.append("\tleading-tab")
+    bad_vals.append("trailing-tab\t")
+    for i in range(len(bad_vals)):
+        var bdst = BytesMut(capacity=64)
+        enc_bad.encode_field_bytes(
+            HeaderId.CUSTOM,
+            Bytes.from_static("x-test"),
+            Bytes.from_static(bad_vals[i]),
+            bdst,
+        )
+        var got_err = False
+        try:
+            dec.decode_into(
+                bdst.as_span(), pseudo, hdrs, validate_h2_rules=True
+            )
+        except err:
+            got_err = err.code == HttpErrorCode.PROTOCOL_ERROR
+        assert_true(got_err)
+
+    # 2. RFC 7541 §4.2: shrink then grow before flush emits BOTH min and final updates
+    var enc2 = HpackEncoder(
+        max_table_size=4096, use_huffman=False, use_dynamic_table=True
+    )
+    enc2.set_max_table_size(128)
+    enc2.set_max_table_size(256)
+    var ubuf = BytesMut(capacity=64)
+    enc2.encode_field_bytes(
+        HeaderId.CUSTOM, Bytes.from_static("x-k"), Bytes.from_static("v"), ubuf
+    )
+    # First update: 0x20 | 31, (128-31)=97 -> 0x3f, 0x61
+    # Second update: 0x20 | 31, (256-31)=225 -> 0x3f, 0xe1, 0x01
+    assert_equal(ubuf[0], UInt8(0x3F))
+    assert_equal(ubuf[1], UInt8(97))
+    assert_equal(ubuf[2], UInt8(0x3F))
+    var dec2 = HpackDecoder(max_table_size=4096, max_header_list_size=4096)
+    dec2.decode_into(ubuf.as_span(), pseudo, hdrs, validate_h2_rules=True)
+    assert_equal(dec2.dyn_table.max_size, 256)
+    assert_equal(hdrs.get("x-k").value(), Bytes.from_static("v"))
+
+    # 3. Dynamic-indexed Date: 1st response inserts, 2nd hits 1-byte indexed entry!
+    var enc_d = HpackEncoder(
+        max_table_size=4096, use_huffman=True, use_dynamic_table=True
+    )
+    var dec_d = HpackDecoder(max_table_size=4096, max_header_list_size=4096)
+    var resp = Response.ok(Body.from_static("hi"))
+    var d1 = StringSpan("Mon, 07 Dec 2026 00:00:00 GMT").as_bytes()
+    var d2 = StringSpan("Mon, 07 Dec 2026 00:00:01 GMT").as_bytes()
+    var b1 = BytesMut(capacity=128)
+    var b2 = BytesMut(capacity=128)
+    enc_d.encode_response(resp, b1, date_value=Optional(d1))
+    enc_d.encode_response(resp, b2, date_value=Optional(d1))
+    # 2nd block saves the entire ~25-byte literal Date header!
+    assert_true(len(b2) + 15 < len(b1))
+
+    dec_d.decode_into(b1.as_span(), pseudo, hdrs, validate_h2_rules=True)
+    assert_equal(
+        hdrs.get(HeaderId.DATE).value(),
+        Bytes.from_static("Mon, 07 Dec 2026 00:00:00 GMT"),
+    )
+    dec_d.decode_into(b2.as_span(), pseudo, hdrs, validate_h2_rules=True)
+    assert_equal(
+        hdrs.get(HeaderId.DATE).value(),
+        Bytes.from_static("Mon, 07 Dec 2026 00:00:00 GMT"),
+    )
+
+    # Next second updates dynamic table cleanly and decodes to d2
+    var b3 = BytesMut(capacity=128)
+    enc_d.encode_response(resp, b3, date_value=Optional(d2))
+    dec_d.decode_into(b3.as_span(), pseudo, hdrs, validate_h2_rules=True)
+    assert_equal(
+        hdrs.get(HeaderId.DATE).value(),
+        Bytes.from_static("Mon, 07 Dec 2026 00:00:01 GMT"),
+    )
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

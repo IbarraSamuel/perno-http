@@ -7,8 +7,8 @@
   `HttpClient`, `ClosingClient`, `ClientHandle`, `ClientConfig`, `ClientBuilder`,
   `ClientConnection`, `ClosingClientConnection`, `ClientConnectionHandle`,
   `PoolConfig`, `RedirectPolicy`, `TimeoutConfig`, `PoolKey`, `Request`,
-  `RequestBuilder`, `Response`, `ResponseBuilder`, `Body`, `BodyEvent`,
-  `BodyStream`, `LinearBody`, `HeaderId`, `HeaderEntry`, `HeaderMap`, `Uri`,
+  `RequestBuilder`, `Response`, `ResponseBuilder`, `Body`, `BodyChannel`,
+  `BodyEvent`, `BodyStream`, `LinearBody`, `HeaderId`, `HeaderEntry`, `HeaderMap`, `Uri`,
   `Method`, `StatusCode`, `Version`, `Extensions`, `ConnectionInfo`,
   `ArcConnectionInfo`, `DateCache`, `UpgradedIo`, `ClosingUpgradedIo`, and
   `HttpError`/`HttpErrorCode`/`H2ErrorCode`.
@@ -19,7 +19,7 @@
 """
 
 from perno_http._compat import PERNO_HTTP_VERSION
-from perno_http.body import Body, BodyEvent, BodyStream, LinearBody
+from perno_http.body import Body, BodyChannel, BodyEvent, BodyStream, LinearBody
 from perno_http.client import (
     ClientConnection,
     ClientConnectionHandle,

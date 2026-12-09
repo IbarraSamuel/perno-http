@@ -27,6 +27,7 @@ from perno_http.slab import ConnReadSlab, ConnWriteBuf
 from perno_http.spi.simd_scan import (
     ascii_eq_ignore_case_simd,
     find_byte,
+    find_cr_or_lf,
     scan_header_name_end,
     validate_header_value_simd,
 )
@@ -259,7 +260,7 @@ def _find_line_end(
     too_large_code: HttpErrorCode,
     is_eof: Bool,
 ) raises HttpError -> Tuple[Int, Int]:
-    """Finds the end of a line in `span`.
+    """Single-pass SIMD line-end finder using `find_cr_or_lf`.
 
     Returns `(line_len, eol_len)` or `(-1, 0)` when more bytes are needed.
     Enforces `strict_crlf` (rejecting bare `\\n` and bare `\\r`) and `max_len`.
@@ -267,51 +268,43 @@ def _find_line_end(
     var n = len(span)
     if n == 0:
         return (-1, 0)
-    var lf_idx = find_byte(span, UInt8(10))
-    if lf_idx >= 0:
-        var line_len: Int
-        var eol_len: Int
+    var idx = find_cr_or_lf(span)
+    if idx >= 0:
+        if span[idx] == UInt8(13):
+            if idx + 1 >= n:
+                if idx > max_len:
+                    raise HttpError.simple(
+                        too_large_code,
+                        "incomplete HTTP line exceeds configured limit",
+                    )
+                if is_eof:
+                    raise HttpError.simple(
+                        HttpErrorCode.PROTOCOL_ERROR,
+                        "bare CR without following LF rejected",
+                    )
+                return (-1, 0)
+            if span[idx + 1] != UInt8(10):
+                raise HttpError.simple(
+                    HttpErrorCode.PROTOCOL_ERROR,
+                    "bare CR without following LF rejected",
+                )
+            if idx > max_len:
+                raise HttpError.simple(
+                    too_large_code, "HTTP line exceeds configured limit"
+                )
+            return (idx, 2)
+        # Landed on '\n' with no preceding '\r'
         if strict_crlf:
-            if lf_idx == 0 or span[lf_idx - 1] != UInt8(13):
-                raise HttpError.simple(
-                    HttpErrorCode.PROTOCOL_ERROR,
-                    "bare LF line ending rejected (strict_crlf)",
-                )
-            line_len = lf_idx - 1
-            eol_len = 2
-        else:
-            if lf_idx > 0 and span[lf_idx - 1] == UInt8(13):
-                line_len = lf_idx - 1
-                eol_len = 2
-            else:
-                line_len = lf_idx
-                eol_len = 1
-        # Check for bare CR inside line content
-        if line_len > 0:
-            var cr_idx = find_byte(
-                span.unsafe_subspan(offset=0, length=line_len), UInt8(13)
+            raise HttpError.simple(
+                HttpErrorCode.PROTOCOL_ERROR,
+                "bare LF line ending rejected (strict_crlf)",
             )
-            if cr_idx >= 0:
-                raise HttpError.simple(
-                    HttpErrorCode.PROTOCOL_ERROR,
-                    "bare CR inside line rejected",
-                )
-        if line_len > max_len:
+        if idx > max_len:
             raise HttpError.simple(
                 too_large_code, "HTTP line exceeds configured limit"
             )
-        return (line_len, eol_len)
+        return (idx, 1)
 
-    # No '\n' yet: check for bare '\r' prior to the last byte
-    if n >= 2:
-        var cr_idx = find_byte(
-            span.unsafe_subspan(offset=0, length=n - 1), UInt8(13)
-        )
-        if cr_idx >= 0:
-            raise HttpError.simple(
-                HttpErrorCode.PROTOCOL_ERROR,
-                "bare CR without following LF rejected",
-            )
     if n > max_len:
         raise HttpError.simple(
             too_large_code, "incomplete HTTP line exceeds configured limit"
@@ -321,6 +314,118 @@ def _find_line_end(
             HttpErrorCode.INCOMPLETE, "unexpected EOF while reading HTTP line"
         )
     return (-1, 0)
+
+
+def _parse_host_port_u16(
+    span: Span[UInt8, _], start: Int, end: Int
+) raises HttpError -> UInt16:
+    if start >= end or end - start > 5:
+        raise HttpError.simple(
+            HttpErrorCode.PROTOCOL_ERROR, "invalid port in Host header"
+        )
+    var val = 0
+    for i in range(start, end):
+        var b = span[i]
+        if not _is_digit(b):
+            raise HttpError.simple(
+                HttpErrorCode.PROTOCOL_ERROR, "non-digit port in Host header"
+            )
+        val = val * 10 + Int(b - UInt8(ord("0")))
+    if val <= 0 or val > 65535:
+        raise HttpError.simple(
+            HttpErrorCode.PROTOCOL_ERROR, "Host header port out of range"
+        )
+    return UInt16(val)
+
+
+def _validate_host_header(
+    val_span: Span[UInt8, _],
+) raises HttpError -> Tuple[Int, Optional[UInt16]]:
+    """Validates RFC 9110 §7.2 `Host = uri-host [ \":\" port ]`.
+
+    Returns `(host_end_idx, optional_port)` so callers can cross-check against
+    absolute-form request URIs without extra scans.
+    """
+    var n = len(val_span)
+    if n == 0:
+        raise HttpError.simple(
+            HttpErrorCode.PROTOCOL_ERROR, "empty Host header"
+        )
+    if val_span[0] == UInt8(ord("[")):
+        var close_idx = -1
+        for i in range(1, n):
+            var b = val_span[i]
+            if b == UInt8(ord("]")):
+                close_idx = i
+                break
+            if (
+                b <= 0x20
+                or b >= 0x7F
+                or b == UInt8(ord("@"))
+                or b == UInt8(ord("/"))
+                or b == UInt8(ord("?"))
+                or b == UInt8(ord("#"))
+                or b == UInt8(ord("["))
+            ):
+                raise HttpError.simple(
+                    HttpErrorCode.PROTOCOL_ERROR,
+                    "illegal character in IPv6 Host header",
+                )
+        if close_idx <= 1:
+            raise HttpError.simple(
+                HttpErrorCode.PROTOCOL_ERROR, "malformed IPv6 Host header"
+            )
+        if close_idx + 1 == n:
+            return (close_idx + 1, None)
+        if val_span[close_idx + 1] != UInt8(ord(":")):
+            raise HttpError.simple(
+                HttpErrorCode.PROTOCOL_ERROR,
+                "unexpected character after IPv6 Host",
+            )
+        var p = _parse_host_port_u16(val_span, close_idx + 2, n)
+        return (close_idx + 1, Optional(p))
+
+    var colon_idx = -1
+    for i in range(n):
+        var b = val_span[i]
+        if b == UInt8(ord(":")):
+            if colon_idx >= 0:
+                raise HttpError.simple(
+                    HttpErrorCode.PROTOCOL_ERROR,
+                    "multiple colons in Host header",
+                )
+            colon_idx = i
+        elif (
+            b <= 0x20
+            or b >= 0x7F
+            or b == UInt8(ord("@"))
+            or b == UInt8(ord("/"))
+            or b == UInt8(ord("?"))
+            or b == UInt8(ord("#"))
+            or b == UInt8(ord("\\"))
+            or b == UInt8(ord("["))
+            or b == UInt8(ord("]"))
+            or b == UInt8(ord(","))
+            or b == UInt8(ord(";"))
+            or b == UInt8(ord("<"))
+            or b == UInt8(ord(">"))
+            or b == UInt8(ord('"'))
+            or (b >= 0x7B and b <= 0x7D)
+            or b == UInt8(ord("^"))
+            or b == UInt8(ord("`"))
+        ):
+            raise HttpError.simple(
+                HttpErrorCode.PROTOCOL_ERROR,
+                "illegal character in Host header",
+            )
+    if colon_idx == 0:
+        raise HttpError.simple(
+            HttpErrorCode.PROTOCOL_ERROR, "empty hostname in Host header"
+        )
+    if colon_idx > 0:
+        var p = _parse_host_port_u16(val_span, colon_idx + 1, n)
+        return (colon_idx, Optional(p))
+    return (n, None)
 
 
 def _is_forbidden_trailer_id(id: HeaderId) -> Bool:
@@ -471,6 +576,13 @@ struct H1Parser(Defaultable, Deinitable, Movable):
         return self._state == _STATE_DONE
 
     @inline(.always)
+    def finish_fixed_body_fast(mut self):
+        """Marks a buffered fixed-length body already split out of the read slab as complete.
+        """
+        self._body_remaining = 0
+        self._state = _STATE_DONE
+
+    @inline(.always)
     def body_remaining(self) -> Optional[Int]:
         if self._state == _STATE_BODY_FIXED:
             return Optional(self._body_remaining)
@@ -521,13 +633,22 @@ struct H1Parser(Defaultable, Deinitable, Movable):
             )
             var version = _parse_http_version(ver_span)
 
-            var method_bytes = buf.split_to(sp1).freeze()
-            buf.advance(1)
+            var m_tag = Method._match_standard_tag(
+                line.unsafe_subspan(offset=0, length=sp1)
+            )
+            var method: Method
+            if m_tag != 0:
+                buf.advance(sp1 + 1)
+                method = Method(_tag=m_tag)
+            else:
+                var method_bytes = buf.split_to(sp1).freeze()
+                buf.advance(1)
+                method = Method.from_bytes(method_bytes^)
             var target_len = sp2 - sp1 - 1
             var target_bytes = buf.split_to(target_len).freeze()
             buf.advance(line_len - sp2 + eol_len)
 
-            self._head.method = Method.from_bytes(method_bytes^)
+            self._head.method = method^
             self._head.uri = Uri.parse(target_bytes^, allow_fragment=False)
             self._head.version = version
         else:
@@ -665,6 +786,51 @@ struct H1Parser(Defaultable, Deinitable, Movable):
 
         if id == HeaderId.HOST:
             self._host_count += 1
+            if self._is_request:
+                var hp = _validate_host_header(val_span)
+                if self._head.uri.is_absolute():
+                    var host_part = val_span.unsafe_subspan(
+                        offset=0, length=hp[0]
+                    )
+                    var uri_host = self._head.uri.host_span()
+                    if not ascii_eq_ignore_case_simd(host_part, uri_host):
+                        raise HttpError.simple(
+                            HttpErrorCode.PROTOCOL_ERROR,
+                            "Host header disagrees with absolute-form URI host",
+                        )
+                    var uri_port = self._head.uri.effective_port()
+                    if case .some(hport) = hp[1]:
+                        if case .some(uport) = uri_port:
+                            if hport != uport:
+                                raise HttpError.simple(
+                                    HttpErrorCode.PROTOCOL_ERROR,
+                                    (
+                                        "Host header port disagrees with"
+                                        " absolute-form URI port"
+                                    ),
+                                )
+                    elif case .some(explicit_uport) = self._head.uri.port():
+                        if case .some(default_uport) = (
+                            Optional(
+                                UInt16(443)
+                            ) if self._head.uri.is_https() else (
+                                Optional(
+                                    UInt16(80)
+                                ) if self._head.uri.is_http() else Optional[
+                                    UInt16
+                                ](
+                                    None
+                                )
+                            )
+                        ):
+                            if explicit_uport != default_uport:
+                                raise HttpError.simple(
+                                    HttpErrorCode.PROTOCOL_ERROR,
+                                    (
+                                        "Host header omits non-default"
+                                        " absolute-form URI port"
+                                    ),
+                                )
             return
 
         if id == HeaderId.CONNECTION:
@@ -721,6 +887,12 @@ struct H1Parser(Defaultable, Deinitable, Movable):
             raise HttpError.simple(
                 HttpErrorCode.SMUGGLING_CL_TE,
                 "both Content-Length and Transfer-Encoding present",
+            )
+        # RFC 9112 §6.1: Transfer-Encoding is forbidden in HTTP/1.0
+        if self._has_te and self._head.version == Version.HTTP_1_0:
+            raise HttpError.simple(
+                HttpErrorCode.PROTOCOL_ERROR,
+                "Transfer-Encoding is not allowed in HTTP/1.0",
             )
         if case .some(ref te_err) = self._te_error:
             raise te_err.copy()
@@ -1389,26 +1561,47 @@ struct H1Encoder:
             scratch.extend(phrase)
         scratch.extend("\r\n")
 
-        Self.encode_headers_into(scratch, resp.headers)
+        # Single-pass header encoding + presence tracking (zero extra HeaderMap scans)
+        var has_date = False
+        var has_conn = False
+        var has_cl = False
+        var has_te = False
+        var n_hdrs = len(resp.headers)
+        for i in range(n_hdrs):
+            ref entry = resp.headers[i]
+            var eid = entry.id
+            if eid == HeaderId.DATE:
+                has_date = True
+            elif eid == HeaderId.CONNECTION:
+                has_conn = True
+            elif eid == HeaderId.CONTENT_LENGTH:
+                has_cl = True
+            elif eid == HeaderId.TRANSFER_ENCODING:
+                has_te = True
+            scratch.extend(entry.name_span())
+            scratch.extend(": ")
+            scratch.extend(entry.value.as_span())
+            scratch.extend("\r\n")
 
-        if len(date_value) > 0:
-            if not resp.headers.contains(HeaderId.DATE):
-                scratch.extend("date: ")
-                scratch.extend(date_value)
-                scratch.extend("\r\n")
+        if len(date_value) > 0 and not has_date:
+            scratch.extend("date: ")
+            scratch.extend(date_value)
+            scratch.extend("\r\n")
 
-        if force_close and not resp.headers.contains(HeaderId.CONNECTION):
+        if force_close and not has_conn:
             scratch.extend("connection: close\r\n")
 
         if auto_framing and not resp.status.must_omit_body():
-            var has_cl = resp.headers.contains(HeaderId.CONTENT_LENGTH)
-            var has_te = resp.headers.contains(HeaderId.TRANSFER_ENCODING)
             if not has_cl and not has_te:
                 if case .some(known) = resp.body.known_len():
                     scratch.extend("content-length: ")
                     _write_uint(scratch, known)
                     scratch.extend("\r\n")
-                elif resp.body.is_stream() and not is_head_request:
+                elif (
+                    resp.body.is_stream()
+                    and not is_head_request
+                    and resp.version != Version.HTTP_1_0
+                ):
                     scratch.extend("transfer-encoding: chunked\r\n")
 
         scratch.extend("\r\n")
@@ -1417,9 +1610,11 @@ struct H1Encoder:
     def encode_request(mut wbuf: ConnWriteBuf, req: Request):
         Self.encode_request_head(wbuf.scratch, req, auto_framing=True)
         wbuf.finish_scratch_into_chain()
-        if case .some(b) = req.body.as_bytes():
+        var b_opt = req.body.as_bytes()
+        if b_opt:
+            var b = b_opt.unsafe_take()
             if len(b) > 0:
-                wbuf.push_bytes(b.copy())
+                wbuf.push_bytes(b^)
 
     @staticmethod
     @inline(.always)
@@ -1438,9 +1633,11 @@ struct H1Encoder:
         )
         wbuf.finish_scratch_into_chain()
         if not is_head_request and not resp.status.must_omit_body():
-            if case .some(b) = resp.body.as_bytes():
+            var b_opt = resp.body.as_bytes()
+            if b_opt:
+                var b = b_opt.unsafe_take()
                 if len(b) > 0:
-                    wbuf.push_bytes(b.copy())
+                    wbuf.push_bytes(b^)
 
     @staticmethod
     def encode_response(
@@ -1461,9 +1658,11 @@ struct H1Encoder:
         )
         wbuf.finish_scratch_into_chain()
         if not is_head_request and not resp.status.must_omit_body():
-            if case .some(b) = resp.body.as_bytes():
+            var b_opt = resp.body.as_bytes()
+            if b_opt:
+                var b = b_opt.unsafe_take()
                 if len(b) > 0:
-                    wbuf.push_bytes(b.copy())
+                    wbuf.push_bytes(b^)
 
     @staticmethod
     def encode_chunk(mut wbuf: ConnWriteBuf, var data: Bytes):

@@ -33,7 +33,8 @@ from perno_tls.connector import TlsConnector
 from perno_http.body import Body, BodyEvent, BodyStream, H2BodySlot
 from perno_http.date_cache import DateCache, format_imf_fixdate
 from perno_http.error import HttpError, HttpErrorCode
-from perno_http.headers import HeaderMap
+from perno_http.experimental import HttpRuntimeStats
+from perno_http.headers import HeaderId, HeaderMap
 from perno_http.method import Method
 from perno_http.request import Request
 from perno_http.response import Response
@@ -787,6 +788,319 @@ def test_h1_tls13_alpn_http11() raises:
         _ = tok^
 
     _ = sim_run(_entry, seed=5, strict_fds=True)
+
+
+@fieldwise_init
+struct _Wave1H1Service(Copyable, Deinitable, Movable, Service):
+    comptime Request = Request
+    comptime Response = Response
+    comptime Error = HttpError
+
+    var stashed_stream: MutPointer[Optional[BodyStream], MutUntrackedOrigin]
+
+    def call[
+        I: Io
+    ](
+        mut self, mut io: I, var req: Request, tok: StopToken
+    ) raises HttpError -> Response:
+        _ = tok
+        var path = String(from_utf8_lossy=req.uri.path_span())
+        if path == "/reject-continue":
+            _ = req^
+            return Response(
+                status=StatusCode.UNAUTHORIZED,
+                body=Body.from_static("nope"),
+            )
+        if path == "/accept-continue":
+            var b = req.take_body().collect(io)
+            _ = req^
+            return Response(status=StatusCode.OK, body=Body.full(b^))
+        if path == "/stream10":
+            _ = req^
+            var chunks = List[Bytes]()
+            chunks.append(Bytes.from_static("raw-"))
+            chunks.append(Bytes.from_static("http10"))
+            var rs = BodyStream.from_chunks(chunks^)
+            return Response(status=StatusCode.OK, body=Body.stream(rs^))
+        if path == "/timeout-body":
+            var bs_opt = req.body.take_stream()
+            _ = req^
+            if bs_opt:
+                var bs = bs_opt.unsafe_take()
+                try:
+                    _ = bs.next_chunk(io, timeout=Optional(Duration.ms(20)))
+                except err:
+                    if err.code == HttpErrorCode.TIMEOUT:
+                        return Response(
+                            status=StatusCode.REQUEST_TIMEOUT,
+                            body=Body.from_static("timed-out"),
+                        )
+                    raise err^
+            return Response(status=StatusCode.OK, body=Body.from_static("ok"))
+        if path == "/fast-full":
+            var was_full = req.body.is_full()
+            var data = req.take_body().collect(io)
+            _ = req^
+            var out = String(
+                "full=",
+                "1" if was_full else "0",
+                ":",
+                String(from_utf8_lossy=data.as_span()),
+            )
+            return Response(
+                status=StatusCode.OK,
+                body=Body.full(Bytes.copy_from(out.as_bytes())),
+            )
+        if path == "/coalesce64k":
+            _ = req^
+            var chunks = List[Bytes]()
+            var seg = List[UInt8](capacity=16384)
+            seg.resize(16384, UInt8(ord("Z")))
+            var b = Bytes.copy_from(Span(seg))
+            for _ in range(4):
+                chunks.append(b.copy())
+            return Response(
+                status=StatusCode.OK,
+                body=Body.stream(BodyStream.from_chunks(chunks^)),
+            )
+        if path == "/stash":
+            var bs_opt = req.body.take_stream()
+            _ = req^
+            if bs_opt:
+                self.stashed_stream[] = Optional(bs_opt.unsafe_take())
+            return Response(status=StatusCode.OK, body=Body.from_static("fast"))
+        _ = req^
+        return _text_resp(path)
+
+
+struct _Wave1H1SrvArg(Deinitable, Movable):
+    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var listener: TcpListener
+    var svc: MutPointer[_Wave1H1Service, MutUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var tok: StopToken
+    var stats: MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        var listener: TcpListener,
+        svc: MutPointer[_Wave1H1Service, MutUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        tok: StopToken,
+        stats: MutPointer[HttpRuntimeStats, MutUntrackedOrigin],
+    ):
+        self.srv = srv
+        self.listener = listener^
+        self.svc = svc
+        self.dc = dc
+        self.tok = tok.copy()
+        self.stats = stats
+
+    def into_listener(deinit self) -> TcpListener:
+        return self.listener^
+
+
+def _wave1_h1_srv_entry(
+    mut sio: FiberIo[SimProactor], var a: _Wave1H1SrvArg
+) raises:
+    var srvp = a.srv
+    var svcp = a.svc
+    var dcp = a.dc
+    var tok = a.tok.copy()
+    var stp = a.stats
+    srvp[].serve_listener(
+        sio,
+        a^.into_listener(),
+        svcp[],
+        dcp[],
+        tok,
+        usable_stack_bytes=256 * 1024,
+        stats=Optional(stp),
+    )
+
+
+def test_h1_deferred_100_continue_http10_nonchunked_timeout_lease_and_stats() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises:
+        var cfg = ServerConfig()
+        cfg.limits.max_unread_body_drain_bytes = 64
+        var srv = HttpServer(cfg^)
+        var stashed: Optional[BodyStream] = None
+        var svc = _Wave1H1Service(
+            Pointer(to=stashed).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        var dc = DateCache()
+        var stats = HttpRuntimeStats()
+        var listener = TcpListener.bind(io, SockAddr.localhost(0))
+        var addr = listener.local_addr()
+        var stop_src = StopSource()
+        var grp = IoGroup.for_io(io)
+        var tok = stop_src.token()
+        grp.spawn(
+            io,
+            _Wave1H1SrvArg(
+                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                listener^,
+                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                tok,
+                Pointer(to=stats).unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            _wave1_h1_srv_entry,
+            usable_stack_bytes=256 * 1024,
+        )
+
+        # 1. Deferred Expect: 100-continue rejected by handler -> NO 100 Continue emitted!
+        var c1 = TcpStream.connect(io, addr)
+        with c1^.closing(io) as client:
+            _send_str(
+                io,
+                client[],
+                (
+                    "POST /reject-continue HTTP/1.1\r\n"
+                    "Host: localhost\r\n"
+                    "Expect: 100-continue\r\n"
+                    "Content-Length: 100\r\n\r\n"
+                ),
+            )
+            var r1 = _recv_eof(io, client[])
+            assert_false(Bool(r1.find("100 Continue")))
+            assert_true(Bool(r1.find("401 Unauthorized")))
+            assert_true(Bool(r1.find("connection: close")))
+
+        # 2. Deferred Expect: 100-continue read by handler -> 100 Continue emitted on read!
+        var c2 = TcpStream.connect(io, addr)
+        with c2^.closing(io) as client:
+            _send_str(
+                io,
+                client[],
+                (
+                    "POST /accept-continue HTTP/1.1\r\n"
+                    "Host: localhost\r\n"
+                    "Expect: 100-continue\r\n"
+                    "Content-Length: 5\r\n"
+                    "Connection: close\r\n\r\n"
+                ),
+            )
+            var pre = _recv_until(io, client[], "100 Continue\r\n\r\n")
+            assert_true(Bool(pre.find("100 Continue")))
+            _send_str(io, client[], "hello")
+            var r2 = _recv_eof(io, client[])
+            assert_true(Bool(r2.find("200 OK")))
+            assert_true(Bool(r2.find("hello")))
+
+        # 3. HTTP/1.0 streaming response -> raw EOF-delimited, NO chunked framing!
+        var c3 = TcpStream.connect(io, addr)
+        with c3^.closing(io) as client:
+            _send_str(
+                io,
+                client[],
+                "GET /stream10 HTTP/1.0\r\nHost: localhost\r\n\r\n",
+            )
+            var r3 = _recv_eof(io, client[])
+            assert_true(Bool(r3.find("200 OK")))
+            assert_false(Bool(r3.find("transfer-encoding")))
+            assert_true(Bool(r3.find("\r\n\r\nraw-http10")))
+
+        # 4. BodyStream.next_chunk(io, timeout=20ms) times out on stalled body
+        # even when Content-Length (32) <= max_unread_body_drain_bytes (64),
+        # and does NOT stall for body_drain_timeout (5s) after returning 408!
+        var t4_start = io.io_now_ns()
+        var c4 = TcpStream.connect(io, addr)
+        with c4^.closing(io) as client:
+            _send_str(
+                io,
+                client[],
+                (
+                    "POST /timeout-body HTTP/1.1\r\n"
+                    "Host: localhost\r\n"
+                    "Content-Length: 32\r\n\r\n"
+                ),
+            )
+            var r4 = _recv_eof(io, client[])
+            assert_true(Bool(r4.find("408 Request Timeout")))
+            assert_true(Bool(r4.find("timed-out")))
+            assert_true(Bool(r4.find("connection: close")))
+        assert_true(
+            io.io_now_ns() - t4_start < Duration.ms(500).as_ns(),
+            "stalled body timeout must not incur 5s unread-body drain stall",
+        )
+
+        # 5. Buffered fixed-length request body delivered as Body.full + 64 KiB coalesced stream
+        var c4b = TcpStream.connect(io, addr)
+        with c4b^.closing(io) as client:
+            _send_str(
+                io,
+                client[],
+                (
+                    "POST /fast-full HTTP/1.1\r\n"
+                    "Host: localhost\r\n"
+                    "Content-Length: 7\r\n\r\n"
+                    "payload"
+                ),
+            )
+            var r4b = _recv_until(io, client[], "full=1:payload")
+            assert_true(Bool(r4b.find("200 OK")))
+
+            _send_str(
+                io,
+                client[],
+                (
+                    "GET /coalesce64k HTTP/1.1\r\n"
+                    "Host: localhost\r\n"
+                    "Connection: close\r\n\r\n"
+                ),
+            )
+            var r4c = _recv_eof(io, client[])
+            assert_true(Bool(r4c.find("200 OK")))
+            assert_true(Bool(r4c.find("transfer-encoding: chunked")))
+            assert_true(Bool(r4c.find("\r\n0\r\n\r\n")))
+            assert_true(r4c.byte_length() >= 65536)
+
+        # 6. Escaped H1 BodyStream lease safety (zero UAF after connection exits!)
+        var c5 = TcpStream.connect(io, addr)
+        with c5^.closing(io) as client:
+            _send_str(
+                io,
+                client[],
+                (
+                    "POST /stash HTTP/1.1\r\n"
+                    "Host: localhost\r\n"
+                    "Content-Length: 500\r\n\r\n"
+                ),
+            )
+            var r5 = _recv_eof(io, client[])
+            assert_true(Bool(r5.find("fast")))
+
+        # Wait for connection fiber to finish teardown completely
+        _ = stop_src.request_stop(io.worker())
+        _ = grp^.wait_all(io)
+
+        # Verify HttpRuntimeStats counters!
+        assert_equal(stats.connections_accepted, UInt64(6))
+        assert_equal(stats.connections_closed, UInt64(6))
+        assert_equal(stats.active_connections, UInt64(0))
+        assert_equal(stats.h1_requests, UInt64(7))
+        assert_true(stats.bytes_read > UInt64(0))
+        assert_true(stats.bytes_written > UInt64(0))
+
+        # Reading from escaped H1 BodyStream AFTER connection teardown MUST cleanly raise CONNECTION_CLOSED!
+        assert_true(Bool(stashed))
+        var escaped = stashed.unsafe_take()
+        var got_closed = False
+        try:
+            _ = escaped.next_chunk(io)
+        except err:
+            got_closed = err.code == HttpErrorCode.CONNECTION_CLOSED
+        assert_true(got_closed)
+        _ = escaped^
+
+        _ = srv^
+        _ = svc^
+        _ = dc^
+        _ = tok^
+
+    _ = sim_run(_entry, seed=6, strict_fds=True)
 
 
 def main() raises:

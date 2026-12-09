@@ -699,6 +699,53 @@ def _pool_h2_goaway_cb(
 # ===-----------------------------------------------------------------------===#
 
 
+@inline(.always)
+def _is_simple_host(host: Span[UInt8, _]) -> Bool:
+    var n = len(host)
+    if n == 0:
+        return False
+    for i in range(n):
+        var ch = host[i]
+        if ch == UInt8(ord(":")) or ch == UInt8(ord("[")):
+            return False
+    return True
+
+
+@inline(.always)
+def _hash_pool_origin(
+    is_https: Bool, port: UInt16, host: Span[UInt8, _]
+) -> UInt64:
+    var h: UInt64 = 14695981039346656037
+    h ^= UInt64(1) if is_https else UInt64(0)
+    h *= 1099511628211
+    h ^= UInt64(port >> 8)
+    h *= 1099511628211
+    h ^= UInt64(port & 0xFF)
+    h *= 1099511628211
+    for i in range(len(host)):
+        var ch = host[i]
+        if ch >= UInt8(ord("A")) and ch <= UInt8(ord("Z")):
+            ch += 32
+        h ^= UInt64(ch)
+        h *= 1099511628211
+    return h
+
+
+@inline(.always)
+def _ascii_host_eq(canon_host: String, raw_host: Span[UInt8, _]) -> Bool:
+    var cb = canon_host.as_bytes()
+    var n = len(cb)
+    if n != len(raw_host):
+        return False
+    for i in range(n):
+        var ch = raw_host[i]
+        if ch >= UInt8(ord("A")) and ch <= UInt8(ord("Z")):
+            ch += 32
+        if cb[i] != ch:
+            return False
+    return True
+
+
 struct _ClientPoolBox(Deinitable, not Movable):
     var pool_config: PoolConfig
     var timeout_config: TimeoutConfig
@@ -709,6 +756,8 @@ struct _ClientPoolBox(Deinitable, not Movable):
 
     var key_map: Dict[PoolKey, Int]
     var buckets: List[_HostBucket]
+    var _slot_buckets: List[Int]
+    var _last_full_reap_ns: UInt64
     var h2_draining: List[MutPointer[_H2ClientCore, MutUntrackedOrigin]]
     var pending_h1_evict: List[MutPointer[_H1ClientBox, MutUntrackedOrigin]]
     var total_conns: Int
@@ -732,6 +781,10 @@ struct _ClientPoolBox(Deinitable, not Movable):
         self.h1_limits = h1_limits
         self.key_map = Dict[PoolKey, Int]()
         self.buckets = List[_HostBucket]()
+        self._slot_buckets = List[Int](capacity=32)
+        for _ in range(32):
+            self._slot_buckets.append(-1)
+        self._last_full_reap_ns = 0
         self.h2_draining = List[MutPointer[_H2ClientCore, MutUntrackedOrigin]]()
         self.pending_h1_evict = List[
             MutPointer[_H1ClientBox, MutUntrackedOrigin]
@@ -796,6 +849,59 @@ struct _ClientPoolBox(Deinitable, not Movable):
         forget_deinit(dns_resolver^)
         return ptr
 
+    def _rebuild_slot_index(mut self, new_cap: Int):
+        var slots = List[Int](capacity=new_cap)
+        for _ in range(new_cap):
+            slots.append(-1)
+        var mask = new_cap - 1
+        for i in range(len(self.buckets)):
+            ref k = self.buckets[i].key
+            var pos = Int(
+                _hash_pool_origin(k.is_https, k.port, k.host.as_bytes())
+                & UInt64(mask)
+            )
+            while slots[pos] >= 0:
+                pos = (pos + 1) & mask
+            slots[pos] = i
+        self._slot_buckets = slots^
+
+    def _insert_slot_index(mut self, bucket_idx: Int):
+        if len(self.buckets) * 2 >= len(self._slot_buckets):
+            self._rebuild_slot_index(len(self._slot_buckets) * 2)
+            return
+        var mask = len(self._slot_buckets) - 1
+        ref k = self.buckets[bucket_idx].key
+        var pos = Int(
+            _hash_pool_origin(k.is_https, k.port, k.host.as_bytes())
+            & UInt64(mask)
+        )
+        while self._slot_buckets[pos] >= 0:
+            if self._slot_buckets[pos] == bucket_idx:
+                return
+            pos = (pos + 1) & mask
+        self._slot_buckets[pos] = bucket_idx
+
+    def _find_simple_bucket(
+        self, is_https: Bool, port: UInt16, host: Span[UInt8, _]
+    ) -> Int:
+        var cap = len(self._slot_buckets)
+        if cap == 0 or len(self.buckets) == 0:
+            return -1
+        var mask = cap - 1
+        var pos = Int(_hash_pool_origin(is_https, port, host) & UInt64(mask))
+        while True:
+            var bidx = self._slot_buckets[pos]
+            if bidx < 0:
+                return -1
+            ref k = self.buckets[bidx].key
+            if (
+                k.is_https == is_https
+                and k.port == port
+                and _ascii_host_eq(k.host, host)
+            ):
+                return bidx
+            pos = (pos + 1) & mask
+
     def get_or_create_bucket(mut self, key: PoolKey) -> Int:
         if key in self.key_map:
             try:
@@ -805,7 +911,50 @@ struct _ClientPoolBox(Deinitable, not Movable):
         var idx = len(self.buckets)
         self.buckets.append(_HostBucket(key.copy()))
         self.key_map[key.copy()] = idx
+        self._insert_slot_index(idx)
         return idx
+
+    def get_or_create_bucket_from_uri(
+        mut self, uri: Uri
+    ) raises HttpError -> Tuple[Int, Bool]:
+        """Zero-alloc hot-path bucket lookup by `(scheme, host_span, port)`.
+
+        Materializes a `PoolKey` only on first sight of an origin or for IPv6
+        bracketed literals that require RFC 5952 canonicalization.
+        """
+        if not uri.is_absolute():
+            raise HttpError.simple(
+                HttpErrorCode.INVALID_URI,
+                (
+                    "pooled HttpClient requires an absolute http:// or"
+                    " https:// URI"
+                ),
+            )
+        var is_https: Bool
+        if uri.is_https():
+            is_https = True
+        elif uri.is_http():
+            is_https = False
+        else:
+            raise HttpError.simple(
+                HttpErrorCode.INVALID_URI,
+                "unsupported URI scheme (expected http or https)",
+            )
+        var host_sp = uri.host_span()
+        if len(host_sp) == 0:
+            raise HttpError.simple(
+                HttpErrorCode.INVALID_URI, "missing host in URI"
+            )
+        var eff_port = uri.effective_port().or_else(
+            UInt16(443) if is_https else UInt16(80)
+        )
+        if _is_simple_host(host_sp):
+            var hit = self._find_simple_bucket(is_https, eff_port, host_sp)
+            if hit >= 0:
+                return (hit, is_https)
+        var key = PoolKey.from_uri(uri)
+        var idx = self.get_or_create_bucket(key)
+        return (idx, is_https)
 
     @inline(.always)
     def can_keep_h1_box(
@@ -904,77 +1053,123 @@ struct _ClientPoolBox(Deinitable, not Movable):
         if self.total_conns > 0:
             self.total_conns -= 1
 
-    def reap_pending_and_expired[I: Io](mut self, mut io: I):
-        var now_ns = io.io_now_ns()
-
+    def _drain_pending_evictions[I: Io](mut self, mut io: I):
         # 1. Drain pending H1 evictions
         while len(self.pending_h1_evict) > 0:
             var box = self.pending_h1_evict.pop()
             self._close_h1_box(io, box)
 
         # 2. Drain finished H2 draining connections
-        var d_write = 0
-        for i in range(len(self.h2_draining)):
-            var core = self.h2_draining[i]
-            if core[].active_stream_count() == 0 or core[].supervisor_exited:
-                self._close_h2_core(io, core)
-            else:
-                if d_write != i:
-                    self.h2_draining[d_write] = core
-                d_write += 1
-        while len(self.h2_draining) > d_write:
-            _ = self.h2_draining.pop()
-
-        # 3. Sweep expired H1 idle and dead/expired H2 connections in-place
-        # (zero allocations per request).
-        for b in range(len(self.buckets)):
-            var h1_write = 0
-            var h1_len = len(self.buckets[b].h1_idle)
-            for i in range(h1_len):
-                var box = self.buckets[b].h1_idle[i]
-                if self._is_idle_expired(
-                    box[].last_used_ns, box[].created_ns, now_ns
+        if len(self.h2_draining) > 0:
+            var d_write = 0
+            for i in range(len(self.h2_draining)):
+                var core = self.h2_draining[i]
+                if (
+                    core[].active_stream_count() == 0
+                    or core[].supervisor_exited
                 ):
-                    self._close_h1_box(io, box)
+                    self._close_h2_core(io, core)
                 else:
-                    if h1_write != i:
-                        self.buckets[b].h1_idle[h1_write] = box
-                    h1_write += 1
-            while len(self.buckets[b].h1_idle) > h1_write:
-                _ = self.buckets[b].h1_idle.pop()
+                    if d_write != i:
+                        self.h2_draining[d_write] = core
+                    d_write += 1
+            while len(self.h2_draining) > d_write:
+                _ = self.h2_draining.pop()
 
-            var h2_write = 0
-            var h2_len = len(self.buckets[b].h2_active)
-            for i in range(h2_len):
-                var core = self.buckets[b].h2_active[i]
-                var core_usable = (
-                    not core[].closed
-                    and not Bool(core[].fatal_err)
-                    and not core[].goaway_received
-                    and not core[].supervisor_exited
-                )
-                var bad = (
-                    not core_usable
-                    or self._is_lifetime_expired(core[].created_ns, now_ns)
-                    or (
-                        core[].active_stream_count() == 0
-                        and self._is_idle_expired(
-                            core[].last_used_ns, core[].created_ns, now_ns
-                        )
+    def _reap_single_bucket[I: Io](mut self, mut io: I, b: Int, now_ns: UInt64):
+        var h1_write = 0
+        var h1_len = len(self.buckets[b].h1_idle)
+        for i in range(h1_len):
+            var box = self.buckets[b].h1_idle[i]
+            if self._is_idle_expired(
+                box[].last_used_ns, box[].created_ns, now_ns
+            ):
+                self._close_h1_box(io, box)
+            else:
+                if h1_write != i:
+                    self.buckets[b].h1_idle[h1_write] = box
+                h1_write += 1
+        while len(self.buckets[b].h1_idle) > h1_write:
+            _ = self.buckets[b].h1_idle.pop()
+
+        var h2_write = 0
+        var h2_len = len(self.buckets[b].h2_active)
+        for i in range(h2_len):
+            var core = self.buckets[b].h2_active[i]
+            var core_usable = (
+                not core[].closed
+                and not Bool(core[].fatal_err)
+                and not core[].goaway_received
+                and not core[].supervisor_exited
+            )
+            var bad = (
+                not core_usable
+                or self._is_lifetime_expired(core[].created_ns, now_ns)
+                or (
+                    core[].active_stream_count() == 0
+                    and self._is_idle_expired(
+                        core[].last_used_ns, core[].created_ns, now_ns
                     )
                 )
-                if bad:
-                    if core[].active_stream_count() == 0:
-                        self._close_h2_core(io, core)
-                    else:
-                        core[].on_goaway_fn = None
-                        self.h2_draining.append(core)
+            )
+            if bad:
+                if core[].active_stream_count() == 0:
+                    self._close_h2_core(io, core)
                 else:
-                    if h2_write != i:
-                        self.buckets[b].h2_active[h2_write] = core
-                    h2_write += 1
-            while len(self.buckets[b].h2_active) > h2_write:
-                _ = self.buckets[b].h2_active.pop()
+                    core[].on_goaway_fn = None
+                    self.h2_draining.append(core)
+            else:
+                if h2_write != i:
+                    self.buckets[b].h2_active[h2_write] = core
+                h2_write += 1
+        while len(self.buckets[b].h2_active) > h2_write:
+            _ = self.buckets[b].h2_active.pop()
+
+    @inline(.always)
+    def _full_reap_interval_ns(self) -> UInt64:
+        var interval: UInt64 = 1_000_000_000
+        var idle_ns = self.pool_config.pool_idle_timeout.as_ns()
+        if idle_ns > 0 and idle_ns < interval:
+            interval = idle_ns
+        if case .some(max_life) = self.pool_config.max_conn_lifetime:
+            var life_ns = max_life.as_ns()
+            if life_ns > 0 and life_ns < interval:
+                interval = life_ns
+        return interval
+
+    def reap_for_send[
+        I: Io
+    ](mut self, mut io: I, bucket_idx: Int, now_ns: UInt64):
+        """Hot-path pool maintenance: reaps only `bucket_idx` per request and
+        amortizes full cross-bucket idle sweeps to at most once per interval.
+        """
+        self._drain_pending_evictions(io)
+        if len(self.buckets) > 1:
+            var interval = self._full_reap_interval_ns()
+            if self._last_full_reap_ns == 0:
+                self._last_full_reap_ns = now_ns
+                self._reap_single_bucket(io, bucket_idx, now_ns)
+            elif (
+                now_ns >= self._last_full_reap_ns
+                and (now_ns - self._last_full_reap_ns) >= interval
+            ):
+                self._last_full_reap_ns = now_ns
+                for b in range(len(self.buckets)):
+                    self._reap_single_bucket(io, b, now_ns)
+            else:
+                self._reap_single_bucket(io, bucket_idx, now_ns)
+        elif bucket_idx < len(self.buckets):
+            self._reap_single_bucket(io, bucket_idx, now_ns)
+
+    def reap_pending_and_expired[I: Io](mut self, mut io: I):
+        var now_ns = io.io_now_ns()
+        self._last_full_reap_ns = now_ns
+        self._drain_pending_evictions(io)
+
+        # Sweep expired H1 idle and dead/expired H2 connections in-place
+        # (zero allocations per request).
+        for b in range(len(self.buckets)):
+            self._reap_single_bucket(io, b, now_ns)
 
     def evict_one_lru_idle[I: Io](mut self, mut io: I) -> Bool:
         """Evicts the single oldest idle connection across all hosts."""
@@ -1099,6 +1294,8 @@ struct _ClientPoolBox(Deinitable, not Movable):
         # deterministically when dropped.
         self.buckets.clear()
         self.key_map.clear()
+        for i in range(len(self._slot_buckets)):
+            self._slot_buckets[i] = -1
 
 
 struct ClientPool(
@@ -1148,58 +1345,6 @@ struct ClientPool(
             except:
                 pass
         return 0
-
-    def _finish_h1_send[
-        I: Io
-    ](
-        mut self,
-        mut io: I,
-        bucket_idx: Int,
-        box: MutPointer[_H1ClientBox, MutUntrackedOrigin],
-        var req: Request,
-        is_reused: Bool,
-        stop_token: StopToken,
-    ) raises HttpError -> Tuple[Response, Bool]:
-        """Executes H1.1 send and returns `(response, safe_to_retry_on_err)`."""
-        var req_idempotent = req.method.is_idempotent()
-        var req_replayable = req.body.is_replayable()
-        var box_ptr = box
-        var conn = H1ClientConn(_box=box_ptr)
-        var pool_opaque = self._box.unsafe_bitcast[NoneType]()
-        conn.set_pool_hooks(
-            pool_opaque,
-            bucket_idx,
-            Optional[H1PoolReturnFn](_pool_h1_return_cb),
-            Optional[H1PoolEvictFn](_pool_h1_evict_cb),
-        )
-        try:
-            var resp = conn.send(
-                io,
-                req^,
-                timeout=self._box[].timeout_config.request_timeout,
-                stop_token=stop_token,
-            )
-            box_ptr = conn^.into_box()
-            if not box_ptr[].in_stream_use:
-                if self._box[].can_keep_h1_box(box_ptr):
-                    self._box[].push_h1_idle(bucket_idx, box_ptr)
-                else:
-                    self._box[]._close_h1_box(io, box_ptr)
-            return (resp^, False)
-        except err:
-            var wrote = conn.wrote_to_wire()
-            box_ptr = conn^.into_box()
-            self._box[]._close_h1_box(io, box_ptr)
-            var can_retry = (
-                is_reused
-                and not wrote
-                and req_idempotent
-                and req_replayable
-                and not stop_token.stop_requested()
-            )
-            if can_retry:
-                return (Response(), True)
-            raise err^
 
     def _send_h1_with_retry[
         I: Io
@@ -1297,10 +1442,11 @@ struct ClientPool(
                 HttpErrorCode.STOPPED, "HttpClient request stopped"
             )
 
-        var key = PoolKey.from_uri(req.uri)
-        var bucket_idx = self._box[].get_or_create_bucket(key)
+        var bucket_idx, is_https = self._box[].get_or_create_bucket_from_uri(
+            req.uri
+        )
         var want_h2 = self._box[].pool_config.enable_h2 and (
-            key.is_https or self._box[].pool_config.h2_prior_knowledge
+            is_https or self._box[].pool_config.h2_prior_knowledge
         )
         var force_h1_after_alpn = False
 
@@ -1309,8 +1455,8 @@ struct ClientPool(
                 raise HttpError.simple(
                     HttpErrorCode.STOPPED, "HttpClient request stopped"
                 )
-            self._box[].reap_pending_and_expired(io)
             var now_ns = io.io_now_ns()
+            self._box[].reap_for_send(io, bucket_idx, now_ns)
 
             # 1. Existing multiplexed H2 connection
             if want_h2 and not force_h1_after_alpn:
@@ -1429,13 +1575,14 @@ struct ClientPool(
                 self._box[].buckets[bucket_idx].dial_flight = Optional(flight)
                 self._box[].total_conns += 1
 
+                var dial_key = self._box[].buckets[bucket_idx].key.copy()
                 var stream: MaybeTlsStream[TcpStream]
                 try:
                     stream = _dial_stream(
                         io,
                         self._box[].dns_resolver,
                         self._box[].tls_connector,
-                        key,
+                        dial_key,
                         self._box[].timeout_config.connect_timeout,
                         stop_token,
                     )
@@ -1458,7 +1605,7 @@ struct ClientPool(
 
                 # Check ALPN negotiation for HTTPS (or h2_prior_knowledge for HTTP)
                 var negotiated_h2 = False
-                if not key.is_https:
+                if not is_https:
                     negotiated_h2 = self._box[].pool_config.h2_prior_knowledge
                 else:
                     try:
@@ -1476,7 +1623,7 @@ struct ClientPool(
                             io,
                             stream^,
                             config=self._box[].h2_settings,
-                            is_https=key.is_https,
+                            is_https=is_https,
                             max_unread_body_drain_bytes=self._box[].pool_config.max_unread_body_drain_bytes,
                         )
                     except err:
@@ -1548,13 +1695,14 @@ struct ClientPool(
                     "both enable_h1 and enable_h2 are unavailable for target",
                 )
             self._box[].total_conns += 1
+            var dial_key = self._box[].buckets[bucket_idx].key.copy()
             var stream: MaybeTlsStream[TcpStream]
             try:
                 stream = _dial_stream(
                     io,
                     self._box[].dns_resolver,
                     self._box[].tls_connector,
-                    key,
+                    dial_key,
                     self._box[].timeout_config.connect_timeout,
                     stop_token,
                 )

@@ -445,18 +445,15 @@ def test_h2_multiplexing_trailers_and_unread_rst() raises:
                         encode_settings_ack(ack)
                         _ = client[].send_all(io, ack.as_span())
                 elif f.hdr.frame_type == H2FrameType.HEADERS.code:
+                    var hdrs = HeaderMap()
+                    var pseudo = HpackPseudoHeaders()
+                    hdec.decode_into(Span(f.payload), pseudo, hdrs)
                     if f.hdr.stream_id == 3:
                         s3_end_headers += 1
                         if (f.hdr.flags & H2Flags.END_STREAM) != 0:
-                            var hdrs = HeaderMap()
-                            var pseudo = HpackPseudoHeaders()
-                            hdec.decode_into(Span(f.payload), pseudo, hdrs)
                             if case .some(v) = hdrs.get_span("x-end-trailer"):
                                 assert_equal(String(from_utf8_lossy=v), "h2ok")
                     elif f.hdr.stream_id == 5:
-                        var hdrs = HeaderMap()
-                        var pseudo = HpackPseudoHeaders()
-                        hdec.decode_into(Span(f.payload), pseudo, hdrs)
                         assert_equal(
                             String(
                                 from_utf8_lossy=pseudo.status.value().as_span()

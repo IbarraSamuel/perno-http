@@ -54,6 +54,7 @@ from perno_http.spi.hpack import (
 from perno_http.spi.simd_scan import (
     H2_CLIENT_PREFACE,
     PrefaceMatch,
+    ascii_eq_ignore_case_simd,
     is_h2_preface_prefix,
 )
 from perno_http.status import StatusCode
@@ -329,6 +330,138 @@ def _is_forbidden_h2_trailer_id(id: HeaderId) -> Bool:
 
 
 # ===-----------------------------------------------------------------------===#
+# O(1) Zero-Alloc Stream Index Map (Backward-Shift Open Addressing)
+# ===-----------------------------------------------------------------------===#
+
+
+@inline(.always)
+def _h2_stream_hash(stream_id: UInt32, mask: Int) -> Int:
+    var k = stream_id >> UInt32(1)
+    var mixed = k ^ ((stream_id >> UInt32(9)) * UInt32(0x9E37_79B1))
+    return Int(mixed) & mask
+
+
+struct H2StreamIndexMap(Deinitable, Movable):
+    """Zero-tombstone O(1) `stream_id -> dense_idx` map with zero steady-state allocs.
+
+    Initializes to 256 buckets (`<= 128` concurrent streams with zero rehashes)
+    and uses Knuth Algorithm R backward-shift deletion so tombstones never
+    accumulate across millions of sequential streams on long-lived connections.
+    """
+
+    var _keys: List[UInt32]
+    var _vals: List[Int32]
+    var _len: Int
+
+    def __init__(out self, initial_buckets: Int = 256):
+        var cap = 16
+        while cap < initial_buckets:
+            cap <<= 1
+        self._keys = List[UInt32](capacity=cap)
+        self._vals = List[Int32](capacity=cap)
+        self._keys.resize(cap, UInt32(0))
+        self._vals.resize(cap, Int32(-1))
+        self._len = 0
+
+    def _grow(mut self):
+        var new_cap = len(self._keys) << 1
+        var new_keys = List[UInt32](capacity=new_cap)
+        var new_vals = List[Int32](capacity=new_cap)
+        new_keys.resize(new_cap, UInt32(0))
+        new_vals.resize(new_cap, Int32(-1))
+        var mask = new_cap - 1
+        for i in range(len(self._keys)):
+            var k = self._keys[i]
+            if k != 0:
+                var slot = _h2_stream_hash(k, mask)
+                while new_keys[slot] != 0:
+                    slot = (slot + 1) & mask
+                new_keys[slot] = k
+                new_vals[slot] = self._vals[i]
+        self._keys = new_keys^
+        self._vals = new_vals^
+
+    @inline(.always)
+    def get(self, stream_id: UInt32) -> Int:
+        if stream_id == 0 or self._len == 0:
+            return -1
+        var mask = len(self._keys) - 1
+        var slot = _h2_stream_hash(stream_id, mask)
+        while True:
+            var k = self._keys[slot]
+            if k == stream_id:
+                return Int(self._vals[slot])
+            if k == 0:
+                return -1
+            slot = (slot + 1) & mask
+
+    @inline(.always)
+    def put(mut self, stream_id: UInt32, idx: Int):
+        if (self._len + 1) * 2 > len(self._keys):
+            self._grow()
+        var mask = len(self._keys) - 1
+        var slot = _h2_stream_hash(stream_id, mask)
+        while True:
+            var k = self._keys[slot]
+            if k == 0:
+                self._keys[slot] = stream_id
+                self._vals[slot] = Int32(idx)
+                self._len += 1
+                return
+            if k == stream_id:
+                self._vals[slot] = Int32(idx)
+                return
+            slot = (slot + 1) & mask
+
+    @inline(.always)
+    def update(mut self, stream_id: UInt32, new_idx: Int):
+        var mask = len(self._keys) - 1
+        var slot = _h2_stream_hash(stream_id, mask)
+        while True:
+            var k = self._keys[slot]
+            if k == stream_id:
+                self._vals[slot] = Int32(new_idx)
+                return
+            if k == 0:
+                return
+            slot = (slot + 1) & mask
+
+    def remove(mut self, stream_id: UInt32):
+        if stream_id == 0 or self._len == 0:
+            return
+        var mask = len(self._keys) - 1
+        var slot = _h2_stream_hash(stream_id, mask)
+        while True:
+            var k = self._keys[slot]
+            if k == stream_id:
+                break
+            if k == 0:
+                return
+            slot = (slot + 1) & mask
+
+        self._len -= 1
+        var hole = slot
+        var cur = (hole + 1) & mask
+        while self._keys[cur] != 0:
+            var ideal = _h2_stream_hash(self._keys[cur], mask)
+            if ((cur - ideal) & mask) >= ((cur - hole) & mask):
+                self._keys[hole] = self._keys[cur]
+                self._vals[hole] = self._vals[cur]
+                hole = cur
+            cur = (cur + 1) & mask
+        self._keys[hole] = 0
+        self._vals[hole] = Int32(-1)
+
+    def clear(mut self):
+        if self._len == 0:
+            return
+        for i in range(len(self._keys)):
+            self._keys[i] = 0
+            self._vals[i] = Int32(-1)
+        self._len = 0
+
+
+# ===-----------------------------------------------------------------------===#
 # H2Codec (Sans-I/O HTTP/2 Connection State Machine)
 # ===-----------------------------------------------------------------------===#
 
@@ -362,8 +495,9 @@ struct H2Codec(Deinitable, Movable):
     var conn_recv_window: Int64
     var conn_recv_consumed_unacked: UInt32
 
-    # Stream tracking
+    # Stream tracking (dense list + O(1) backward-shift index)
     var _streams: List[_H2StreamEntry]
+    var _stream_index: H2StreamIndexMap
     var last_peer_stream_id: UInt32
     var next_local_stream_id: UInt32
     var _recent_resets: Array[UInt32, _RECENT_RESET_CAP]
@@ -373,6 +507,7 @@ struct H2Codec(Deinitable, Movable):
     var _in_header_block: Bool
     var _header_stream_id: UInt32
     var _header_end_stream: Bool
+    var _header_ignore_reset: Bool
     var _continuation_count: Int
     var _header_block_buf: BytesMut
 
@@ -424,6 +559,7 @@ struct H2Codec(Deinitable, Movable):
         self.conn_recv_consumed_unacked = 0
 
         self._streams = List[_H2StreamEntry](capacity=32)
+        self._stream_index = H2StreamIndexMap(initial_buckets=256)
         self.last_peer_stream_id = 0
         self.next_local_stream_id = 1 if role == H2Role.CLIENT else 2
         self._recent_resets = Array[UInt32, _RECENT_RESET_CAP](fill=UInt32(0))
@@ -432,6 +568,7 @@ struct H2Codec(Deinitable, Movable):
         self._in_header_block = False
         self._header_stream_id = 0
         self._header_end_stream = False
+        self._header_ignore_reset = False
         self._continuation_count = 0
         self._header_block_buf = BytesMut(capacity=4096)
 
@@ -473,11 +610,15 @@ struct H2Codec(Deinitable, Movable):
             return stream_id >= self.next_local_stream_id
         return stream_id > self.last_peer_stream_id
 
+    @inline(.always)
     def _find_stream_idx(self, stream_id: UInt32) -> Int:
-        for i in range(len(self._streams)):
-            if self._streams[i].stream_id == stream_id:
-                return i
-        return -1
+        return self._stream_index.get(stream_id)
+
+    @inline(.always)
+    def _append_stream(mut self, entry: _H2StreamEntry):
+        var idx = len(self._streams)
+        self._streams.append(entry)
+        self._stream_index.put(entry.stream_id, idx)
 
     def get_stream_state(self, stream_id: UInt32) -> H2StreamState:
         var idx = self._find_stream_idx(stream_id)
@@ -507,10 +648,14 @@ struct H2Codec(Deinitable, Movable):
         return False
 
     def _remove_stream_at(mut self, idx: Int):
+        var removed_sid = self._streams[idx].stream_id
         var last = len(self._streams) - 1
         if idx != last:
-            self._streams[idx] = self._streams[last]
+            var moved = self._streams[last]
+            self._streams[idx] = moved
+            self._stream_index.update(moved.stream_id, idx)
         _ = self._streams.pop()
+        self._stream_index.remove(removed_sid)
 
     def encode_local_initial_settings(
         self, mut dst: BytesMut, include_client_preface: Bool = False
@@ -567,6 +712,11 @@ struct H2Codec(Deinitable, Movable):
                 HttpErrorCode.REFUSED_STREAM,
                 "cannot open new H2 stream after peer GOAWAY",
             )
+        if self.next_local_stream_id > UInt32(0x7FFF_FFFF):
+            raise HttpError.simple(
+                HttpErrorCode.PROTOCOL_ERROR,
+                "HTTP/2 client stream ID space exhausted (0x7FFFFFFF)",
+            )
         var sid = self.next_local_stream_id
         self.next_local_stream_id += 2
         var entry = _H2StreamEntry()
@@ -578,7 +728,7 @@ struct H2Codec(Deinitable, Movable):
         entry.recv_window = Int64(self.config.initial_window_size)
         entry.is_head = is_head
         entry.is_connect = is_connect
-        self._streams.append(entry)
+        self._append_stream(entry)
         return sid
 
     def mark_local_end_stream(mut self, stream_id: UInt32):
@@ -881,13 +1031,109 @@ struct H2Codec(Deinitable, Movable):
                         out_event,
                         out_ctrl,
                     )
-                if len(path_b) == 0:
+                var p_sp = path_b.as_span()
+                if len(p_sp) == 0:
                     return self._emit_stream_error(
                         stream_id,
                         H2ErrorCode.PROTOCOL_ERROR,
                         out_event,
                         out_ctrl,
                     )
+                # RFC 9113 §8.3.1: For http/https non-CONNECT, :path MUST start
+                # with '/' or be '*' exclusively for OPTIONS.
+                if ascii_eq_ignore_case_simd(
+                    sch_b.as_span(), StringSpan("http").as_bytes()
+                ) or ascii_eq_ignore_case_simd(
+                    sch_b.as_span(), StringSpan("https").as_bytes()
+                ):
+                    if p_sp[0] != UInt8(ord("/")):
+                        var is_options_star = (
+                            len(p_sp) == 1
+                            and p_sp[0] == UInt8(ord("*"))
+                            and len(m_sp) == 7
+                            and m_sp[0] == UInt8(ord("O"))
+                            and m_sp[1] == UInt8(ord("P"))
+                            and m_sp[2] == UInt8(ord("T"))
+                            and m_sp[3] == UInt8(ord("I"))
+                            and m_sp[4] == UInt8(ord("O"))
+                            and m_sp[5] == UInt8(ord("N"))
+                            and m_sp[6] == UInt8(ord("S"))
+                        )
+                        if not is_options_star:
+                            return self._emit_stream_error(
+                                stream_id,
+                                H2ErrorCode.PROTOCOL_ERROR,
+                                out_event,
+                                out_ctrl,
+                            )
+                # RFC 9113 §8.3.1 / RFC 9110 §7.2: reject duplicate Host headers,
+                # reject illegal chars / userinfo ('@') in :authority or Host, and
+                # require :authority == Host (case-insensitive) when both are present.
+                var host_count = 0
+                var host_idx = -1
+                for hi in range(len(headers)):
+                    if headers[hi].id == HeaderId.HOST:
+                        host_count += 1
+                        host_idx = hi
+                        if host_count > 1:
+                            return self._emit_stream_error(
+                                stream_id,
+                                H2ErrorCode.PROTOCOL_ERROR,
+                                out_event,
+                                out_ctrl,
+                            )
+                if host_idx >= 0:
+                    var h_sp = headers[host_idx].value.as_span()
+                    if len(h_sp) == 0:
+                        return self._emit_stream_error(
+                            stream_id,
+                            H2ErrorCode.PROTOCOL_ERROR,
+                            out_event,
+                            out_ctrl,
+                        )
+                    for k in range(len(h_sp)):
+                        var hb = h_sp[k]
+                        if (
+                            hb == UInt8(ord("@"))
+                            or hb <= 0x20
+                            or hb >= 0x7F
+                            or hb == UInt8(ord("/"))
+                            or hb == UInt8(ord("?"))
+                            or hb == UInt8(ord("#"))
+                        ):
+                            return self._emit_stream_error(
+                                stream_id,
+                                H2ErrorCode.PROTOCOL_ERROR,
+                                out_event,
+                                out_ctrl,
+                            )
+                if case .some(ref auth_b) = pseudo.authority:
+                    var a_sp = auth_b.as_span()
+                    for k in range(len(a_sp)):
+                        var ab = a_sp[k]
+                        if (
+                            ab == UInt8(ord("@"))
+                            or ab <= 0x20
+                            or ab >= 0x7F
+                            or ab == UInt8(ord("/"))
+                            or ab == UInt8(ord("?"))
+                            or ab == UInt8(ord("#"))
+                        ):
+                            return self._emit_stream_error(
+                                stream_id,
+                                H2ErrorCode.PROTOCOL_ERROR,
+                                out_event,
+                                out_ctrl,
+                            )
+                    if host_idx >= 0:
+                        var host_sp = headers[host_idx].value.as_span()
+                        if not ascii_eq_ignore_case_simd(a_sp, host_sp):
+                            return self._emit_stream_error(
+                                stream_id,
+                                H2ErrorCode.PROTOCOL_ERROR,
+                                out_event,
+                                out_ctrl,
+                            )
         else:
             # Client expects Response pseudo-headers
             if (
@@ -948,7 +1194,7 @@ struct H2Codec(Deinitable, Movable):
                 if case .some(ecl) = expected_cl:
                     entry.has_expected_cl = True
                     entry.expected_cl = ecl
-                self._streams.append(entry)
+                self._append_stream(entry)
             else:
                 # Stream opened and immediately half-closed(remote)
                 if case .some(ecl) = expected_cl:
@@ -969,7 +1215,7 @@ struct H2Codec(Deinitable, Movable):
                 if case .some(ecl) = expected_cl:
                     entry.has_expected_cl = True
                     entry.expected_cl = ecl
-                self._streams.append(entry)
+                self._append_stream(entry)
         elif idx >= 0:
             if not is_informational:
                 self._streams[idx].headers_received = True
@@ -1346,6 +1592,24 @@ struct H2Codec(Deinitable, Movable):
         out_event.error_code = err_code
         return True
 
+    def _refund_conn_recv_window(
+        mut self, frame_len: Int, mut out_ctrl: BytesMut
+    ):
+        """Refunds connection-level flow control for dropped/reset DATA frames.
+        """
+        if frame_len <= 0:
+            return
+        self.conn_recv_consumed_unacked += UInt32(frame_len)
+        var cthresh = self.config.connection_window_size // UInt32(2)
+        if cthresh == 0:
+            cthresh = 1
+        if self.conn_recv_consumed_unacked >= cthresh:
+            encode_window_update(
+                out_ctrl, UInt32(0), self.conn_recv_consumed_unacked
+            )
+            self.conn_recv_window += Int64(self.conn_recv_consumed_unacked)
+            self.conn_recv_consumed_unacked = 0
+
     def _handle_data(
         mut self,
         hdr: H2FrameHeader,
@@ -1374,21 +1638,7 @@ struct H2Codec(Deinitable, Movable):
         var idx = self._find_stream_idx(hdr.stream_id)
         if idx < 0:
             if self._was_recently_reset(hdr.stream_id):
-                if frame_len > 0:
-                    self.conn_recv_consumed_unacked += UInt32(frame_len)
-                    var cthresh = self.config.connection_window_size // UInt32(
-                        2
-                    )
-                    if cthresh == 0:
-                        cthresh = 1
-                    if self.conn_recv_consumed_unacked >= cthresh:
-                        encode_window_update(
-                            out_ctrl, UInt32(0), self.conn_recv_consumed_unacked
-                        )
-                        self.conn_recv_window += Int64(
-                            self.conn_recv_consumed_unacked
-                        )
-                        self.conn_recv_consumed_unacked = 0
+                self._refund_conn_recv_window(frame_len, out_ctrl)
                 return True
             if self._is_idle_stream(hdr.stream_id):
                 return self._emit_conn_error(
@@ -1402,6 +1652,7 @@ struct H2Codec(Deinitable, Movable):
             self._streams[idx].state == H2StreamState.HALF_CLOSED_REMOTE
             or self._streams[idx].state == H2StreamState.CLOSED
         ):
+            self._refund_conn_recv_window(frame_len, out_ctrl)
             return self._emit_stream_error(
                 hdr.stream_id,
                 H2ErrorCode.STREAM_CLOSED,
@@ -1411,6 +1662,7 @@ struct H2Codec(Deinitable, Movable):
 
         self._streams[idx].recv_window -= Int64(frame_len)
         if self._streams[idx].recv_window < 0:
+            self._refund_conn_recv_window(frame_len, out_ctrl)
             return self._emit_stream_error(
                 hdr.stream_id,
                 H2ErrorCode.FLOW_CONTROL_ERROR,
@@ -1434,6 +1686,7 @@ struct H2Codec(Deinitable, Movable):
                 self._streams[idx].received_data_bytes
                 > self._streams[idx].expected_cl
             ):
+                self._refund_conn_recv_window(frame_len, out_ctrl)
                 return self._emit_stream_error(
                     hdr.stream_id,
                     H2ErrorCode.PROTOCOL_ERROR,
@@ -1445,6 +1698,7 @@ struct H2Codec(Deinitable, Movable):
                 and self._streams[idx].received_data_bytes
                 != self._streams[idx].expected_cl
             ):
+                self._refund_conn_recv_window(frame_len, out_ctrl)
                 return self._emit_stream_error(
                     hdr.stream_id,
                     H2ErrorCode.PROTOCOL_ERROR,
@@ -1505,13 +1759,18 @@ struct H2Codec(Deinitable, Movable):
         var end_headers = (hdr.flags & H2Flags.END_HEADERS) != 0
 
         # Validate stream state before/around HPACK
+        var ignore_reset = False
         var idx = self._find_stream_idx(hdr.stream_id)
         if idx < 0:
-            if self.role == H2Role.CLIENT:
+            if self._was_recently_reset(hdr.stream_id):
+                # RFC 9113 §5.1 / §6.4: Keep HPACK dynamic table synchronized
+                # for in-flight HEADERS on a locally-reset stream, then ignore.
+                ignore_reset = True
+            elif self.role == H2Role.CLIENT:
                 return self._emit_conn_error(
                     H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
                 )
-            if (
+            elif (
                 hdr.stream_id & 1
             ) == 0 or hdr.stream_id <= self.last_peer_stream_id:
                 return self._emit_conn_error(
@@ -1534,6 +1793,7 @@ struct H2Codec(Deinitable, Movable):
             self._in_header_block = True
             self._header_stream_id = hdr.stream_id
             self._header_end_stream = end_stream
+            self._header_ignore_reset = ignore_reset
             self._continuation_count = 0
             self._header_block_buf.clear()
             self._header_block_buf.extend(frag.as_span())
@@ -1547,6 +1807,7 @@ struct H2Codec(Deinitable, Movable):
             out_headers,
             out_event,
             out_ctrl,
+            ignore_reset=ignore_reset,
         )
 
     def _handle_continuation(
@@ -1586,6 +1847,8 @@ struct H2Codec(Deinitable, Movable):
         self._in_header_block = False
         var sid = self._header_stream_id
         var end_stream = self._header_end_stream
+        var ignore_reset = self._header_ignore_reset
+        self._header_ignore_reset = False
         var block_bytes = self._header_block_buf.split().freeze()
         var ok = self._finish_header_block(
             sid,
@@ -1595,6 +1858,7 @@ struct H2Codec(Deinitable, Movable):
             out_headers,
             out_event,
             out_ctrl,
+            ignore_reset=ignore_reset,
         )
         self._header_block_buf.clear()
         return ok
@@ -1608,7 +1872,26 @@ struct H2Codec(Deinitable, Movable):
         mut out_headers: HeaderMap,
         mut out_event: H2StepEvent,
         mut out_ctrl: BytesMut,
+        ignore_reset: Bool = False,
     ) -> Bool:
+        if ignore_reset:
+            try:
+                self.hpack_decoder.decode_into(
+                    block, out_pseudo, out_headers, validate_h2_rules=False
+                )
+            except err:
+                var h2e = err.to_h2_error()
+                out_pseudo.clear()
+                out_headers.clear()
+                if h2e == H2ErrorCode.COMPRESSION_ERROR:
+                    return self._emit_conn_error(
+                        H2ErrorCode.COMPRESSION_ERROR, out_event, out_ctrl
+                    )
+            out_pseudo.clear()
+            out_headers.clear()
+            out_event.kind = H2StepEventKind.NONE
+            return True
+
         var idx = self._find_stream_idx(stream_id)
         var is_new_stream = idx < 0
 

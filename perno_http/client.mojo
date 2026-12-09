@@ -56,10 +56,17 @@ def _strip_body_headers(mut headers: HeaderMap):
     _ = headers.remove(HeaderId.TRANSFER_ENCODING)
 
 
-def _drain_redirect_response[I: Io](mut io: I, var resp: Response):
+def _drain_redirect_response[
+    I: Io
+](
+    mut io: I,
+    var resp: Response,
+    max_bytes: Int = 65536,
+    stop_token: StopToken = StopToken(),
+):
     try:
         var body = resp.take_body()
-        _ = body^.collect(io)
+        _ = body^.drain(io, max_bytes=max_bytes, stop_token=stop_token)
     except:
         pass
 
@@ -148,7 +155,12 @@ struct HttpClient(
             var location = loc_opt.value().copy()
 
             var status_code = resp.status.as_u16()
-            _drain_redirect_response(io, resp^)
+            _drain_redirect_response(
+                io,
+                resp^,
+                max_bytes=self._pool._box[].pool_config.max_unread_body_drain_bytes,
+                stop_token=stop_token,
+            )
 
             if redirects_followed >= self.redirect_policy.max_redirects:
                 raise HttpError.simple(
