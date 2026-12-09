@@ -1,6 +1,6 @@
 # Getting Started with Perno-HTTP
 
-**Perno-HTTP** (`perno_http`) provides zero-allocation HTTP/1.1 and HTTP/2 protocol engines (Sans-I/O SIMD codecs, `HttpServer`, and pooled `HttpClient`) on top of [`perno`](https://github.com/IbarraSamuel/perno) (`29bcc7cbb6429df5a88731b82ffdefc156686547`) and [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`5deeb5867bd5d6e9327953bafa0087db831b99c2`).
+**Perno-HTTP** (`perno_http`) provides zero-allocation HTTP/1.1 and HTTP/2 protocol engines (Sans-I/O SIMD codecs, `HttpServer`, and pooled `HttpClient`) on top of [`perno`](https://github.com/IbarraSamuel/perno) (`ac7cc50178a51e2e0470addec370e7dcdba6c921`) and [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`c1c1f154381430b67554dbcd243e71c448c65790`).
 
 > **Related Guides:** [README](../README.md) · [Architecture](architecture.md) · [Server](server.md) · [Client](client.md) · [Security](security-and-smuggling.md) · [Testing & DST](testing-dst-and-sanitizers.md) · [Compatibility](compatibility.md)
 
@@ -8,7 +8,7 @@
 
 ## 1. Installation (`pixi-build-mojo`)
 
-Pin Mojo to the exact tested nightly **`==1.3.0.dev2026120718`** (no version ranges):
+Pin Mojo to the exact tested nightly **`==1.3.0.dev2026120805`** (no version ranges):
 
 ```toml
 [workspace]
@@ -19,7 +19,7 @@ platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120718"
+mojo = "==1.3.0.dev2026120805"
 perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "<commit-sha>" }
 ```
 

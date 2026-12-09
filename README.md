@@ -1,6 +1,6 @@
 # Perno-HTTP
 
-**Perno-HTTP** (`perno_http`) is a production-ready, high-performance **HTTP/1.1 and HTTP/2 protocol engine** for Mojo built on [**Perno**](https://github.com/IbarraSamuel/perno) (`29bcc7cbb6429df5a88731b82ffdefc156686547`) and [**Perno-TLS**](https://github.com/IbarraSamuel/perno-tls) (`5deeb5867bd5d6e9327953bafa0087db831b99c2`), targeting exact Mojo nightly **`==1.3.0.dev2026120718`**.
+**Perno-HTTP** (`perno_http`) is a production-ready, high-performance **HTTP/1.1 and HTTP/2 protocol engine** for Mojo built on [**Perno**](https://github.com/IbarraSamuel/perno) (`ac7cc50178a51e2e0470addec370e7dcdba6c921`) and [**Perno-TLS**](https://github.com/IbarraSamuel/perno-tls) (`c1c1f154381430b67554dbcd243e71c448c65790`), targeting exact Mojo nightly **`==1.3.0.dev2026120805`**.
 
 - **Zero steady-state heap allocations (`alloc_spy == 0`):** Recycles per-connection `ConnReadSlab` (`BytesMut` when refcount returns to `1`), `ConnWriteBuf` (`BufChain.clear()`), `HeaderMap` (`16` inline slots before heap spill), `Extensions` (`8` bytes when empty), and HPACK decode scratch buffers.
 - **SIMD Sans-I/O Codecs (`perno_http.spi`):** Vectorized `find_crlf`, `find_crlf_crlf`, `scan_header_name_end`, `validate_header_value_simd`, and ASCII case-folding with explicit handling for arbitrary chunk splits and `1..SIMD_WIDTH` unaligned tails, plus full RFC 7541 HPACK (static + dynamic table + Huffman) and RFC 9113 HTTP/2 state machines.
@@ -23,7 +23,7 @@
 
 ## Installation (`pixi-build-mojo`)
 
-Add `perno-http` to your `pixi.toml` directly from GitHub (`mojo ==1.3.0.dev2026120718` exact pin):
+Add `perno-http` to your `pixi.toml` directly from GitHub (`mojo ==1.3.0.dev2026120805` exact pin):
 
 ```toml
 [workspace]
@@ -34,7 +34,7 @@ platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120718"
+mojo = "==1.3.0.dev2026120805"
 perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "<commit-sha>" }
 ```
 
@@ -96,7 +96,7 @@ def main():
 | **[Security & Smuggling Defenses](docs/security-and-smuggling.md)** | RFC 9112 smuggling rules, CVE-2023-44487 & CVE-2024-27316 guards, and compile-time linear/Tier-1 safety recipes. |
 | **[Testing, DST & Sanitizers](docs/testing-dst-and-sanitizers.md)** | `SimProactor` DST, `alloc_spy == 0`, ASan/LSan, TSan, live `curl` & `h2spec` interop, `LD-3` seccomp `epoll`, and `.mojoc` gates. |
 | **[Benchmarks](docs/benchmarks.md)** | Comparative methodology & reproduction commands (`bench/BENCHMARK_REPORT.md`). |
-| **[Compatibility & Packaging](docs/compatibility.md)** | Platform matrix, exact `==1.3.0.dev2026120718` pin policy, stability contract, and 3-step `rattler-build`. |
+| **[Compatibility & Packaging](docs/compatibility.md)** | Platform matrix, exact `==1.3.0.dev2026120805` pin policy, stability contract, and 3-step `rattler-build`. |
 
 ---
 
