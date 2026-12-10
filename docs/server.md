@@ -8,20 +8,22 @@
 
 ## 1. Multi-Shard Shared-Nothing Architecture (`serve_all_shards`)
 
-`HttpServer.serve_all_shards` uses `Runtime.run_on_all_shards` so every P-core shard runs independently:
+`HttpServer.serve_all_shards` delegates listener management and cross-shard distribution to `Runtime.serve_service_all_shards` (`perno.spi.ShardedTcpListener`) and re-exports canonical `perno.service.{MakeService, SharedMakeService, LayeredMakeService}`:
 
-1. Invokes `MakeService.make_service(shard_idx)` **on the shard's own OS thread** — `MakeService.Svc` may be `!Send` (e.g., shard-local non-atomic refcounts, per-core caches, or shard-local `HttpClient` pools).
-2. Allocates one shard-local `DateCache` on the shard fiber stack.
-3. On Linux, binds per-shard listeners via `SO_REUSEPORT`. On macOS (`num_p > 1`), Shard 0 accepts connections and distributes file descriptors across shards via lock-free `RigtorpSpsc` handoff rings.
-4. On `StopToken`, stops accepting, drains active connections (`Connection: close` for H1.1; two-phase `GOAWAY` for H2), calls `IoGroup.wait_all(io)`, and **only then** destroys `svc` and `date_cache` on that same shard thread.
+1. Invokes `MakeService.make_service(shard_idx)` **on the shard's own OS thread** — `MakeService.Svc` may be `!Send` (e.g., shard-local non-atomic refcounts, per-core caches, or shard-local `HttpClient` pools). `LayeredMakeService` (`make^.with_layer(layer^)`) propagates `shard_idx` through `Layer.layer_for_shard` and composes with `layer_a | layer_b` (`StackLayer`).
+2. Stores one `@align(128)` per-shard `_ShardHttpSlot` (`DateCache` + `UpgradeHandler`) on each shard, eliminating false sharing across cores.
+3. On Linux, `ShardedTcpListener` binds per-shard listeners via `SO_REUSEPORT` (with port-0 coordination). On macOS (`num_p > 1`), Shard 0 accepts connections and distributes file descriptors across shards via lock-free SPSC handoff rings.
+4. On `StopToken`, stops accepting, drains active connections (`Connection: close` for H1.1; two-phase `GOAWAY` for H2), calls `IoGroup.wait_all(io)`, invokes **`on_shard_shutdown[I: Io]`** (both in multi-shard `serve_all_shards` and single-shard `serve_listener`/`serve_tls_listener`), and **only then** destroys `svc` and `date_cache` on that same shard thread.
+5. Negotiates TLS ALPN via zero-alloc `stream.selected_alpn()` (calling `connection_info()` at most once per connection) and handles transient accept errors cleanly in `serve_tls_listener`.
 
 ```mojo
 from perno import StopToken
-from perno.io.traits import Io
 from perno.service import Service
+from perno.spi import Io
 from perno_http import (
     HttpError,
     HttpServer,
+    LayeredMakeService,
     LimitsConfig,
     MakeService,
     Request,
@@ -52,24 +54,27 @@ def main():
 
 ## 2. HTTP/1.1 Server Driver Highlights
 
-- **Pipelined batch-flush:** Parses all complete pipelined requests buffered in `ConnReadSlab` (up to `max_pipelined_requests` and `max_outbound_batch_bytes`), coalesces responses into `ConnWriteBuf`, and flushes once via `write_chain`. Stops pipelining immediately on `Connection: close`, HTTP/1.0 without `keep-alive`, `Upgrade`/`CONNECT`, `Body.Stream`, or parse errors.
-- **`HEAD` & `Expect: 100-continue`:** `HEAD` runs the handler normally and omits wire body bytes while preserving `Content-Length`. `Expect: 100-continue` writes `100 Continue` when valid (and within `max_body_bytes`) or rejects unknown expectations with `417 Expectation Failed`.
-- **Bounded unread-body auto-drain:** If a handler returns without consuming `req.body`, the driver drains up to `max_unread_body_drain_bytes` (default `64 KiB`) within `body_drain_timeout` to preserve keep-alive; otherwise it sets `Connection: close` and closes cleanly.
+- **Batched-refcount head parse & buffered `Body.full` fast-path:** Strict-CRLF heads parse via `BytesMut.split_to_batch` (1 atomic RMW/request), and fixed-length bodies already buffered in `ConnReadSlab` bypass `BodyStream` via zero-copy `Body.full(...)`.
+- **Pipelined batch-flush & 64 KiB streaming coalescing:** Parses complete pipelined requests buffered in `ConnReadSlab` (up to `max_pipelined_requests` and `max_outbound_batch_bytes`), coalesces responses into `ConnWriteBuf`, and flushes once via `write_chain_with`. Streaming responses coalesce chunks up to `64 KiB` before flushing. Stops pipelining immediately on `Connection: close`, HTTP/1.0 without `keep-alive`, `Upgrade`/`CONNECT`, `Body.Stream`, or parse errors.
+- **`HEAD`, HTTP/1.0 & deferred `Expect: 100-continue`:** `HEAD` runs the handler normally and omits wire body bytes while preserving `Content-Length`. HTTP/1.0 `Transfer-Encoding: chunked` requests are rejected and chunked responses are suppressed on HTTP/1.0. `Expect: 100-continue` is **deferred** until the handler first reads `req.body` (avoiding premature `100 Continue` before auth/routing rejections), while unknown expectations return `417 Expectation Failed`.
+- **Bounded unread-body auto-drain & clean close:** If a handler returns without consuming `req.body`, the driver drains up to `max_unread_body_drain_bytes` (default `64 KiB`) within `body_drain_timeout` to preserve keep-alive; otherwise it sends `Connection: close` and coordinates `shutdown_write` + TLS `close_notify` with a bounded close timeout. `H1ServerBodyLease` guarantees streaming request bodies cannot dangle if dropped late.
 
 ---
 
 ## 3. HTTP/2 Server Driver Highlights
 
-- **Duplex split (`into_split(io)`):** Splits `MaybeTlsStream[TcpStream]` into `(MaybeTlsReadHalf, MaybeTlsWriteHalf)`.
-- **Dual-ring control-priority writer:** A dedicated writer fiber drains a control ring (`SETTINGS` ACK, `PING` ACK, `WINDOW_UPDATE`, `RST_STREAM`, `GOAWAY`) strictly ahead of the bounded `HEADERS`/`DATA` ring, preventing flow-control or reader/writer deadlocks.
-- **Two-phase `GOAWAY` drain:** On `StopToken`, emits `GOAWAY(last_stream_id=0x7FFFFFFF, NO_ERROR)` + `PING(shutdown)`, waits for `PING` ACK or `goaway_grace_ns`, then sends `GOAWAY(last_stream_id=max_accepted)` and drains in-flight streams.
+- **Duplex split (`into_split(io)`):** Splits `MaybeTlsStream[TcpStream]` into `(MaybeTlsReadHalf, MaybeTlsWriteHalf)` using slab-backed `SplittableStream` (`alloc_spy == 0`).
+- **Dual-ring control-priority writer & `HEADERS`+`DATA` coalescing:** A dedicated writer fiber drains a control ring (`SETTINGS` ACK, `PING` ACK, `WINDOW_UPDATE`, `RST_STREAM`, `GOAWAY`) strictly ahead of the bounded `HEADERS`/`DATA` ring, coalescing `HEADERS` + `DATA` frames and threading `StopToken`/timeout into `_send_h2_response`.
+- **O(1) stream dispatch & RFC 9113 correctness:** Uses `H2StreamIndexMap` for O(1) active stream lookups, tracks `_was_recently_reset`, refunds `conn_recv_window` on unconsumed frames, enforces the `0x7FFF_FFFF` stream-ID cap, and validates `:path` and `:authority == host`.
+- **Two-phase `GOAWAY` drain & RFC 9113 §6.8 half-close linger:** On `StopToken`, emits `GOAWAY(last_stream_id=0x7FFFFFFF, NO_ERROR)` + `PING(shutdown)`, waits for `PING` ACK or `goaway_grace_ns`, sends `GOAWAY(last_stream_id=max_accepted)`, drains in-flight streams, performs `shutdown_write` + `close_notify`, and executes a bounded half-close linger (`50 ms` / `16 KiB`) on `r_half` so in-flight client `WINDOW_UPDATE`s do not trigger TCP `RST`.
 
 ---
 
 ## 4. Raw `Upgrade` & `CONNECT` (`UpgradedIo`)
 
-When an HTTP/1.1 handler returns `101 Switching Protocols` or `2xx` to `CONNECT`, `HttpServer` flushes the response headers, stops pipelining, and passes `UpgradedIo` to `UpgradeHandler.on_upgrade`:
+When an HTTP/1.1 handler returns `101 Switching Protocols` or `2xx` to `CONNECT`, `HttpServer` flushes the response headers, stops pipelining, and invokes `UpgradeHandler.on_upgrade` with **`req.headers` and `req.extensions` preserved** from the handshake request (`NoopUpgradeHandler` is in `perno_http.spi`):
 
-- `UpgradedIo.read(io, buf)` drains any parser-buffered trailing bytes (`prebuf`) first before reading from `MaybeTlsStream[TcpStream]`.
-- Supports `into_split(io) -> (UpgradedReadHalf, UpgradedWriteHalf)`, `read_with`/`write_with`, `reunite()`, and linear `ClosingUpgradedIo` / `ClosingUpgradedReadHalf` / `ClosingUpgradedWriteHalf` guards.
+- `UpgradedIo` conforms to `SplittableStream`, `AsyncClose`, `AsyncRead`, `AsyncWrite`, and `AsyncWriteVectored`.
+- `UpgradedIo.read(io, buf)` and `UpgradedIo.read_with(io, buf, timeout, stop_token)` drain any parser-buffered trailing bytes (`prebuf`) first before reading from `MaybeTlsStream[TcpStream]`.
+- `upgraded^.into_split(io) -> (UpgradedReadHalf, UpgradedWriteHalf)` (`alloc_spy == 0`) splits into independent halves supporting `read_with`, `write_with`, `write_chain_with`, `write_vectored`, `reunite()`, and linear `ClosingUpgradedIo` / `ClosingUpgradedReadHalf` / `ClosingUpgradedWriteHalf` guards.
 - See [`examples/upgrade_tunnel.mojo`](../examples/upgrade_tunnel.mojo).

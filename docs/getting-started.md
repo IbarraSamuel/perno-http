@@ -1,6 +1,6 @@
 # Getting Started with Perno-HTTP
 
-**Perno-HTTP** (`perno_http`) provides zero-allocation HTTP/1.1 and HTTP/2 protocol engines (Sans-I/O SIMD codecs, `HttpServer`, and pooled `HttpClient`) on top of [`perno`](https://github.com/IbarraSamuel/perno) (`6a7602876f91839944de0cf213e66b7d03b66d2f`) and [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`120513f343a4ad521a07f4e10907510b23179f83`).
+**Perno-HTTP** (`perno_http`) provides zero-allocation HTTP/1.1 and HTTP/2 protocol engines (Sans-I/O SIMD codecs, RFC 9110/6265 wire helpers, `HttpServer`, and pooled `HttpClient`) on top of [`perno`](https://github.com/IbarraSamuel/perno) (`6a7602876f91839944de0cf213e66b7d03b66d2f`) and [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`120513f343a4ad521a07f4e10907510b23179f83`).
 
 > **Related Guides:** [README](../README.md) · [Architecture](architecture.md) · [Server](server.md) · [Client](client.md) · [Security](security-and-smuggling.md) · [Testing & DST](testing-dst-and-sanitizers.md) · [Compatibility](compatibility.md)
 
@@ -27,12 +27,14 @@ perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "<commi
 
 ---
 
-## 2. Core Primitives: `Request`, `Response`, `HeaderMap`, `Body`, `Extensions`
+## 2. Core Primitives: `Request`, `Response`, `HeaderMap`, `Body`, `Uri` Spans & `Extensions`
+
+Use `req.uri.path_span()` and `req.uri.query_span()` on hot routing paths to borrow zero-copy spans with zero atomic refcount operations, and prefer interned `HeaderId` tags (`72` common headers, including web security/CORS/WebSocket/SSE tags):
 
 ```mojo
 from std.testing import assert_equal, assert_true
 
-from perno.core.traits import Send
+from perno.spi import Send
 from perno_http import (
     Body,
     HeaderId,
@@ -42,6 +44,7 @@ from perno_http import (
     StatusCode,
     Version,
 )
+from perno_http.spi import Cookie, parse_byte_range, parse_http_date
 
 
 @fieldwise_init
@@ -63,8 +66,10 @@ def main() raises:
 
     assert_equal(req.method, Method.POST)
     assert_equal(req.version, Version.HTTP_1_1)
+    # Zero-RMW borrowed spans for hot-path routing & query parsing
+    assert_equal(String(from_utf8_lossy=req.uri.path_span()), "/v1/items")
     assert_equal(
-        String(from_utf8_lossy=req.uri.path().as_span()), "/v1/items"
+        String(from_utf8_lossy=req.uri.query_span().value()), "limit=10"
     )
     assert_equal(req.uri.normalized_host(), "api.example.com")
     assert_true(Bool(req.header(HeaderId.CONTENT_TYPE)))
@@ -73,6 +78,7 @@ def main() raises:
     var resp = (
         Response.builder()
         .status(StatusCode.CREATED)
+        .header(HeaderId.X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(HeaderId.SET_COOKIE, "a=1; Path=/")
         .header(HeaderId.SET_COOKIE, "b=2; HttpOnly")
         .body("created")
@@ -80,7 +86,16 @@ def main() raises:
     )
     assert_equal(resp.status, StatusCode.CREATED)
     # Set-Cookie entries are preserved without comma-folding
-    assert_equal(len(resp.headers), 2)
+    assert_equal(len(resp.headers), 3)
+
+    # Shared RFC 9110 & RFC 6265 wire helpers (perno_http.spi)
+    assert_equal(
+        parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT".as_bytes()).value(),
+        UInt64(784111777),
+    )
+    assert_true(parse_byte_range("bytes=0-9".as_bytes(), Int64(100)).is_partial())
+    var ck = Cookie(name=String("sid"), value=String("ok"))
+    assert_true(len(ck.to_set_cookie_bytes()) > 0)
 ```
 
 ---
@@ -91,7 +106,7 @@ def main() raises:
 
 ```mojo
 from perno import FiberIo, IoGroup, SockAddr, StopSource, TcpListener, TcpStream, run
-from perno.proactor import DefaultProactor
+from perno.spi import DefaultProactor
 from perno_http import (
     ClientConnection,
     DateCache,
@@ -140,4 +155,4 @@ def main() raises:
     _ = run(_entry)
 ```
 
-See [`examples/h1_server.mojo`](../examples/h1_server.mojo) and [`examples/h2_tls_server.mojo`](../examples/h2_tls_server.mojo) for full async multi-fiber server + client programs.
+See [`examples/h1_server.mojo`](../examples/h1_server.mojo), [`examples/h2_tls_server.mojo`](../examples/h2_tls_server.mojo), [`examples/pooled_client.mojo`](../examples/pooled_client.mojo), [`examples/upgrade_tunnel.mojo`](../examples/upgrade_tunnel.mojo), and [`examples/streaming.mojo`](../examples/streaming.mojo) for complete runnable programs.

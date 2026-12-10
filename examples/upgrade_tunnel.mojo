@@ -1,9 +1,10 @@
-"""Example 4: HTTP/1.1 `101 Switching Protocols` & `UpgradedIo` split-duplex tunnel."""
+"""Example 4: HTTP/1.1 `101 Switching Protocols` preserving `req.headers`/`req.extensions` & `UpgradedIo` `into_split(io)` + `read_with`."""
 
 from std.collections import Array
 from std.testing import assert_equal, assert_true
 
 from perno import (
+    Duration,
     FiberIo,
     IoGroup,
     SockAddr,
@@ -13,11 +14,9 @@ from perno import (
     TcpStream,
     run,
 )
-from perno.io.traits import Io
-from perno.proactor import DefaultProactor
 from perno.service import Service
+from perno.spi import DefaultProactor, Io, Send
 from perno_http import (
-    Body,
     DateCache,
     HeaderId,
     HttpError,
@@ -29,6 +28,11 @@ from perno_http import (
     UpgradeHandler,
     UpgradedIo,
 )
+
+
+@fieldwise_init
+struct _UpgradeContext(Deinitable, Movable, Send):
+    var subprotocol: String
 
 
 @fieldwise_init
@@ -44,11 +48,16 @@ struct _WsHandshakeService(Copyable, Deinitable, Movable, Service):
     ) raises HttpError -> Response:
         _ = io
         _ = tok
-        if req.uri.path().as_span() == "/ws".as_bytes():
+        if req.uri.path_span() == "/ws".as_bytes():
+            var subproto = String("raw")
+            if case .some(p) = req.header(HeaderId.SEC_WEBSOCKET_PROTOCOL):
+                subproto = String(from_utf8_lossy=p.as_span())
+            _ = req.extensions.insert(_UpgradeContext(subproto))
             _ = req^
             var resp = Response(StatusCode.SWITCHING_PROTOCOLS)
             resp.headers.append(HeaderId.UPGRADE, "websocket")
             resp.headers.append(HeaderId.CONNECTION, "Upgrade")
+            resp.headers.append(HeaderId.SEC_WEBSOCKET_PROTOCOL, subproto)
             return resp^
         _ = req^
         return Response.text("http-only")
@@ -66,14 +75,31 @@ struct _EchoTunnelHandler(Copyable, Deinitable, Movable, UpgradeHandler):
         var resp: Response,
         stop_token: StopToken,
     ) raises:
+        # Both req.headers and req.extensions are preserved from Service.call!
+        assert_equal(
+            String(
+                from_utf8_lossy=req.header(HeaderId.SEC_WEBSOCKET_PROTOCOL)
+                .value()
+                .as_span()
+            ),
+            "chat.v1",
+        )
+        assert_equal(
+            req.extensions.get[_UpgradeContext]().value()[].subprotocol,
+            "chat.v1",
+        )
         _ = req^
         _ = resp^
-        _ = stop_token
+
         var rh, wh = upgraded^.into_split(io)
         var buf = Array[UInt8, 128](fill=UInt8(0))
-        var n = rh.read(io, Span(buf))
+        var n = rh.read_with(
+            io, Span(buf), Optional(Duration.secs(2)), stop_token
+        )
         if n > 0:
-            wh.write_all(io, Span(buf)[0:n])
+            _ = wh.write_with(
+                io, Span(buf)[0:n], Optional(Duration.secs(2)), stop_token
+            )
         var reunited = rh^.reunite(wh^)
         reunited^.closing(io).close()
 
@@ -125,7 +151,8 @@ def main() raises:
                 "GET /ws HTTP/1.1\r\n"
                 "Host: localhost\r\n"
                 "Connection: Upgrade\r\n"
-                "Upgrade: websocket\r\n\r\n"
+                "Upgrade: websocket\r\n"
+                "Sec-WebSocket-Protocol: chat.v1\r\n\r\n"
                 "PIPELINED_TUNNEL_FRAME"
             )
             _ = cli[].send_all(io, raw.as_bytes())

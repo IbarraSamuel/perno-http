@@ -8,13 +8,13 @@
 
 ## 1. Deterministic Simulation Testing (`SimProactor`)
 
-Every server and client API is generic over `I: Io` and reads wall clocks exclusively from the injected `Io` (`SimProactor.wall_now_ns()` in simulation, `WallClock` in production):
+Every server and client API is generic over `I: Io` and reads wall clocks exclusively from the injected `Io` (`io.io_wall_now_ns()`, virtual under `SimProactor`):
 
 ```mojo
 from std.testing import assert_equal, assert_true
 
-from perno import Duration, FiberIo, SockAddr, sim_run
-from perno.proactor import SimProactor
+from perno import Duration, FiberIo, sim_run
+from perno.spi import SimProactor
 from perno_http import DateCache
 
 
@@ -34,7 +34,7 @@ def main() raises:
     assert_equal(res.open_fds, 0)
 ```
 
-Run the full HTTP DST suite (covering H1.1, H2, Upgrade/CONNECT, smuggling, CVE-2023-44487, CVE-2024-27316, unread-body drain, single-flight coalescing, leader cancel, ALPN fallback, `DateCache`, and pool TTL eviction):
+Run the full HTTP DST suite (covering H1.1, H2, Upgrade/CONNECT, `UpgradedIo.read_with`/`into_split(io)`, `probe_idle_healthy` incl. TLS 1.3 `NewSessionTicket` absorption, smuggling, CVE-2023-44487, CVE-2024-27316, unread-body drain, single-flight coalescing, leader cancel, ALPN fallback, `DateCache`, `on_shard_shutdown`, and pool TTL eviction):
 
 ```bash
 pixi run test-dst
@@ -48,18 +48,20 @@ pixi run test-dst
 pixi run test-alloc-spy
 ```
 
-`tests/test_alloc_spy_http.mojo` warms up H1.1 keep-alive/pipelined and H2 multiplexed loops over both plain TCP and `MaybeTlsStream`, resets `AllocSpy`, and asserts `alloc_spy.count() == 0` for plaintext and `alloc_spy.non_wpacket_count() == 0` for TLS under `PERNO_REQUIRE_ALLOC_SPY=1`.
+`tests/test_alloc_spy_http.mojo` verifies `7` zero-allocation steady-state gates under `PERNO_REQUIRE_ALLOC_SPY=1`:
+- `alloc_spy.count() == 0` and `alloc_spy.thread_count() == 0` for plaintext H1.1 keep-alive, H1.1 pipelined (incl. buffered `Body.full` POST), plaintext `h2c` multiplexed, `UpgradedIo.into_split(io)` + `read_with`/`write_with` + `reunite()`, and `H1Parser.parse_head` batched-refcount slab loops (`BytesMut.split_to_batch`).
+- `alloc_spy.non_wpacket_count() == 0` (with bounded OpenSSL 3.x `WPACKET` count) for TLS 1.3 ALPN `http/1.1` and TLS 1.3 ALPN `h2`.
 
 ---
 
 ## 3. Sanitizers, Interop & Consumer Gates
 
 ```bash
-pixi run test-asan          # ASan + UBSan (+ LSan leak detection on Linux)
-pixi run test-tsan          # TSan multi-shard serve_all_shards & H2 split fibers
+pixi run test-asan          # ASan + UBSan (+ LSan leak detection on Linux) across 11 suites
+pixi run test-tsan          # TSan multi-shard serve_all_shards, client pools & H2 split fibers
 pixi run test-interop       # Live curl (--http1.1, --http2, --http2-prior-knowledge) & h2spec
-pixi run test-compile-fail  # Linear Closing* / LinearBody / Tier-1 isolation guards
-pixi run test-docs          # Compiles README.md, docs/*.md snippets & examples/*.mojo
+pixi run test-compile-fail  # 12 Linear Closing* / LinearBody / BodySender / Send / Tier-1 guards
+pixi run test-docs          # Compiles README.md, docs/*.md snippets & examples/*.mojo (--Werror)
 pixi run test-cross         # Cross-target LLVM/ASM IR (x86_64 & aarch64)
 pixi run test-mojoc         # Isolated precompiled .mojoc consumer + alloc_spy == 0
 pixi run test-pixi-build    # Fresh temp pixi-build-mojo consumer workspace
@@ -67,4 +69,4 @@ pixi run test-pixi-build    # Fresh temp pixi-build-mojo consumer workspace
 
 Under Linux Docker seccomp environments where `io_uring_setup` returns `EPERM` (`LD-3`), setting `PERNO_ALLOW_EPOLL_FALLBACK=1` runs the full suite over `EpollProactor`.
 
-> **TSan & `perno-tls` (`5deeb586`) Session Tickets Note:** Pinned `perno-tls` (`5deeb5867bd5d6e9327953bafa0087db831b99c2`) has an upstream TSan data race in `perno_tls::context::_ticket_key_evp_cb` when `enable_tickets=True` across multi-shard `TlsAcceptor` threads. To isolate `perno-http` concurrency verification from that upstream callback, `tests/test_sanitizers_lifecycle.mojo` runs multi-shard TLS with `enable_tickets=False` under `PERNO_SANITIZE_THREAD=1` while testing `enable_tickets=True` in normal and ASan/LSan runs.
+> **TSan & Multi-Shard TLS Session Tickets Note:** `tests/test_sanitizers_lifecycle.mojo` exercises single-shard TLS 1.3 H2 with `enable_tickets=True` under TSan (covering `NewSessionTicket`, `SessionCache`, and split H2 reader/writer fibers) and runs multi-shard TLS 1.3 H2 (`num_shards=2`) with `enable_tickets=True` in normal and ASan/LSan runs (`enable_tickets=False` under `-D PERNO_SANITIZE_THREAD=1` for multi-shard `TlsAcceptor` ticket-callback isolation).

@@ -2,16 +2,23 @@
 
 from std.testing import assert_equal, assert_true
 
-from perno import FiberIo, IoGroup, SockAddr, StopSource, StopToken, run
+from perno import (
+    FiberIo,
+    IoGroup,
+    SockAddr,
+    StopSource,
+    StopToken,
+    TcpStream,
+    run,
+)
 from perno.bytes import Bytes
-from perno.io.tcp import TcpStream
-from perno.io.traits import Io
-from perno.proactor import DefaultProactor
 from perno.service import Service
+from perno.spi import DefaultProactor, Io
 from perno_http import (
     Body,
     ClientConnection,
     DateCache,
+    HeaderId,
     HttpError,
     HttpServer,
     Request,
@@ -55,13 +62,19 @@ struct _H2InfoService(Copyable, Deinitable, Movable, Service):
         if case .some(ref ci) = req.connection_info:
             if case .some(proto) = ci.alpn():
                 alpn_str = proto
-        var path_str = String(from_utf8_lossy=req.uri.path().as_span())
+        var path_str = String(from_utf8_lossy=req.uri.path_span())
         _ = req^
         var msg = String("h2:", path_str, ":alpn=", alpn_str)
-        return Response(
+        var resp = Response(
             status=StatusCode.OK,
             body=Body.full(Bytes.copy_from(msg.as_bytes())),
         )
+        resp.headers.append_validated(
+            HeaderId.X_CONTENT_TYPE_OPTIONS,
+            Bytes(),
+            Bytes.from_static("nosniff"),
+        )
+        return resp^
 
 
 struct _TlsServerArgs(Deinitable, Movable):
@@ -152,6 +165,14 @@ def main() raises:
             var req = Request.builder().uri("/hello").build()
             var resp = cli.send(io, req^)
             assert_equal(resp.status, StatusCode.OK)
+            assert_equal(
+                String(
+                    from_utf8_lossy=resp.header(HeaderId.X_CONTENT_TYPE_OPTIONS)
+                    .value()
+                    .as_span()
+                ),
+                "nosniff",
+            )
             var body = resp.take_body().collect(io)
             assert_equal(
                 String(from_utf8_lossy=body.as_span()), "h2:/hello:alpn=h2"

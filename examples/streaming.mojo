@@ -1,6 +1,6 @@
-"""Example 5: Streaming `Body.stream` with trailers and `LinearBody` guard."""
+"""Example 5: Streaming via Tier-1 `BodyChannel` (`BodySender` + trailers + `peer_stop_token()`) and `LinearBody` guard."""
 
-from std.testing import assert_equal, assert_true
+from std.testing import assert_equal
 
 from perno import (
     FiberIo,
@@ -13,17 +13,16 @@ from perno import (
     run,
 )
 from perno.bytes import Bytes
-from perno.io.traits import Io
-from perno.proactor import DefaultProactor
 from perno.service import Service
+from perno.spi import DefaultProactor, Io
 from perno_http import (
-    Body,
-    BodyStream,
+    BodyChannel,
     ClientConnection,
     DateCache,
     HeaderId,
     HeaderMap,
     HttpError,
+    HttpErrorCode,
     HttpServer,
     Request,
     Response,
@@ -44,19 +43,20 @@ struct _StreamService(Copyable, Deinitable, Movable, Service):
     ](
         mut self, mut io: I, var req: Request, tok: StopToken
     ) raises HttpError -> Response:
-        _ = io
-        _ = tok
         _ = req^
-        var chunks: List[Bytes] = [
-            Bytes.from_static("chunk-one;"),
-            Bytes.from_static("chunk-two"),
-        ]
+        var tx, body = BodyChannel.open(io, capacity=4, stop_token=tok)
+        var peer_tok = tx.peer_stop_token()
+        if peer_tok.stop_requested():
+            raise HttpError.simple(HttpErrorCode.STOPPED, "peer disconnected")
+        tx.send_data(io, Bytes.from_static("chunk-one;"), stop_token=peer_tok)
+        tx.send_data(io, Bytes.from_static("chunk-two"), stop_token=peer_tok)
         var trailers = HeaderMap()
         trailers.append("x-checksum", "crc32-ok")
-        var stream = BodyStream.from_chunks(chunks^, Optional(trailers^))
+        tx.send_trailers(io, trailers^, stop_token=peer_tok)
+        tx.close()
         return Response(
             status=StatusCode.OK,
-            body=Body.stream(stream^),
+            body=body^,
         )
 
 

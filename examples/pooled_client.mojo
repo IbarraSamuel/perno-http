@@ -1,4 +1,4 @@
-"""Example 3: Shard-local pooled `HttpClient` (`ClientBuilder`, HTTP/1.1 + HTTP/2 + Redirects)."""
+"""Example 3: Shard-local pooled `HttpClient` (`ClientBuilder`, TLS ALPN, `no_tls()`, Tier-1 configs, & Redirects)."""
 
 from std.testing import assert_equal, assert_true
 
@@ -12,14 +12,14 @@ from perno import (
     TcpListener,
     run,
 )
-from perno.bytes import Bytes
-from perno.proactor import DefaultProactor
+from perno.spi import DefaultProactor
 from perno_http import (
-    Body,
     ClientBuilder,
     DateCache,
+    H2SettingsConfig,
     HeaderId,
     HttpServer,
+    LimitsConfig,
     Request,
     Response,
     ServerConfig,
@@ -45,8 +45,8 @@ from tests.support.test_certs import (
 
 
 def _router(var req: Request) -> Response:
-    var path = req.uri.path()
-    if path.as_span() == "/old".as_bytes():
+    var path = req.uri.path_span()
+    if path == "/old".as_bytes():
         _ = req^
         var resp = Response(StatusCode.FOUND)
         try:
@@ -54,7 +54,7 @@ def _router(var req: Request) -> Response:
         except:
             pass
         return resp^
-    if path.as_span() == "/new".as_bytes():
+    if path == "/new".as_bytes():
         _ = req^
         return Response.text("arrived-at-new")
     _ = req^
@@ -95,6 +95,35 @@ def _serve_tls(mut io: FiberIo[DefaultProactor], var args: _PoolSrvArgs) raises:
     )
 
 
+struct _PlainSrvArgs(Deinitable, Movable):
+    var listener: TcpListener
+    var tok: StopToken
+
+    def __init__(out self, var listener: TcpListener, tok: StopToken):
+        self.listener = listener^
+        self.tok = tok.copy()
+
+    def into_parts(deinit self) -> Tuple[TcpListener, StopToken]:
+        return (self.listener^, self.tok^)
+
+
+def _serve_plain(
+    mut io: FiberIo[DefaultProactor], var args: _PlainSrvArgs
+) raises:
+    var listener, tok = args^.into_parts()
+    var srv = HttpServer(ServerConfig())
+    var svc = http_service_fn(_router)
+    var dc = DateCache()
+    srv.serve_listener(
+        io,
+        listener^,
+        svc,
+        dc,
+        stop_token=tok,
+        usable_stack_bytes=256 * 1024,
+    )
+
+
 def main() raises:
     def _entry(mut io: FiberIo[DefaultProactor]) raises -> Bool:
         var chain = server_chain_pem()
@@ -121,42 +150,68 @@ def main() raises:
             )
         )
 
-        var listener = TlsListener.bind(
+        var tls_listener = TlsListener.bind(
             io, SockAddr.loopback(0), acceptor.copy()
         )
-        var port = listener.local_addr().port()
+        var tls_port = tls_listener.local_addr().port()
+        var plain_listener = TcpListener.bind(io, SockAddr.loopback(0))
+        var plain_port = plain_listener.local_addr().port()
+
         var stop_src = StopSource()
         var grp = IoGroup.for_io(io)
         grp.spawn(
             io,
             _PoolSrvArgs(
-                listener^,
+                tls_listener^,
                 ServerConfig(tls_acceptor=Optional(acceptor^)),
                 stop_src.token(),
             ),
             _serve_tls,
             usable_stack_bytes=256 * 1024,
         )
+        grp.spawn(
+            io,
+            _PlainSrvArgs(plain_listener^, stop_src.token()),
+            _serve_plain,
+            usable_stack_bytes=256 * 1024,
+        )
 
-        var cfg = (
+        # 1. TLS ALPN pooled client with Tier-1 LimitsConfig/H2SettingsConfig & redirects
+        var tls_cfg = (
             ClientBuilder()
             .tls_connector(connector^)
+            .h1_limits(LimitsConfig())
+            .h2_settings(H2SettingsConfig())
             .connect_timeout(Duration.secs(5))
             .request_timeout(Optional(Duration.secs(5)))
             .follow_redirects(max_redirects=5)
             .build()
         )
-        var client = cfg.build_local(io)
-        with client^.closing(io) as cli:
-            var r1 = cli.get(io, String("https://localhost:", port, "/old"))
+        var tls_client = tls_cfg.build_local(io)
+        with tls_client^.closing(io) as cli:
+            var r1 = cli.get(io, String("https://localhost:", tls_port, "/old"))
             assert_equal(r1.status, StatusCode.OK)
             var b1 = r1.take_body().collect(io)
             assert_equal(String(from_utf8_lossy=b1.as_span()), "arrived-at-new")
 
-            var r2 = cli.get(io, String("https://localhost:", port, "/data"))
+            var r2 = cli.get(
+                io, String("https://localhost:", tls_port, "/data")
+            )
             assert_equal(r2.status, StatusCode.OK)
             assert_true(cli.total_conns() >= 1)
             _ = r2.take_body().collect(io)
+
+        # 2. Plaintext client via ClientBuilder.no_tls() (zero TlsConnector built)
+        var plain_cfg = ClientBuilder().no_tls().http1_only().build()
+        assert_true(plain_cfg.tls_disabled)
+        var plain_client = plain_cfg.build_local(io)
+        with plain_client^.closing(io) as pcli:
+            var rp = pcli.get(
+                io, String("http://127.0.0.1:", plain_port, "/data")
+            )
+            assert_equal(rp.status, StatusCode.OK)
+            var bp = rp.take_body().collect(io)
+            assert_equal(String(from_utf8_lossy=bp.as_span()), "pool-ok")
 
         _ = stop_src.request_stop(io.worker())
         _ = grp^.wait_all(io)

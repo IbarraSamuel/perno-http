@@ -18,7 +18,7 @@
 ## 2. Reproduction Commands
 
 ```bash
-# Install isolated benchmark environment
+# Install isolated benchmark environment (Mojo ==1.3.0.dev2026120805)
 pixi install --frozen -e bench
 
 # 1. SIMD HTTP/1.1 parser microbenchmark (GB/s vs httparse & picohttpparser)
@@ -36,9 +36,9 @@ pixi run -e bench bench-all
 
 ---
 
-## 3. Summary Highlights (Apple M1, macOS, `-O3` / `--release`)
+## 3. Baseline Highlights (Apple M1, macOS, `-O3` / `--release`)
 
-Measured with `Mojo 1.3.0.dev2026120718`, `rustc 1.100.1`, `go 1.27.4`, `clang 21.0.0`, and `OpenSSL 3.6.5` (full tables and exact commands in [`bench/BENCHMARK_REPORT.md`](../bench/BENCHMARK_REPORT.md)):
+Baseline reference snapshot measured on `Mojo 1.3.0.dev2026120718`, `rustc 1.100.1`, `go 1.27.4`, `clang 21.0.0`, and `OpenSSL 3.6.5` (full tables and exact commands in [`bench/BENCHMARK_REPORT.md`](../bench/BENCHMARK_REPORT.md); run `pixi run -e bench bench-all` on current `Mojo 1.3.0.dev2026120805` to measure post-optimization gains):
 
 | Workload | `perno-http` (`-O3`) | Rust (`hyper` / `actix`) | Go (`fasthttp` / `net/http`) | C (`nghttp2` / `picohttpparser`) |
 | :--- | :---: | :---: | :---: | :---: |
@@ -48,3 +48,5 @@ Measured with `Mojo 1.3.0.dev2026120718`, `rustc 1.100.1`, `go 1.27.4`, `clang 2
 | **Pooled Client H1.1 Plain (`16` conns)** | **`149,077 RPS`** | `132,291` (`hyper`) | `162,831` / `91,263` | — |
 | **Pooled Client H2 TLS 1.3 (`p99` / `p99.9`)** | **`163.8 / 172.0 µs`** (`123.9K RPS`) | `181.8 / 213.8 µs` (`147.5K`) | `376.9 / 451.5 µs` (`123.2K`) | — |
 | **SIMD Scanner (`find_crlf_crlf`) / `H1Parser`** | **`20.44 GB/s`** / `0.68 GB/s` | `3.48 GB/s` (`httparse`, span-only) | — | `2.79 GB/s` (`pico`, ptr-only) |
+
+> **Hot-Path Optimizations Landed Since Baseline:** Compact message layouts (`Request <= 1152 B`, `Response <= 1024 B`, `HeaderMap` with `12` `MaybeUninit` inline slots), `BytesMut.split_to_batch` single-RMW H1 head parsing, buffered H1 `Body.full` fast-path, `64 KiB` streaming coalescing, single-pass `H1Encoder`, `perno.bytes` portable SIMD delegation, `pack_bits`+`ctz` scanners, `Method._match_standard_tag`, single-pass origin `Uri.parse`, H2 `HEADERS`+`DATA` coalescing, O(1) `H2StreamIndexMap`, dynamic `Date` HPACK caching, zero-alloc `selected_alpn()`, and true plaintext `writev` via `perno-tls@120513f`.

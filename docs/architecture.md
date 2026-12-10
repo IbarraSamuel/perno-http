@@ -1,34 +1,46 @@
 # Architecture & Zero-Allocation Memory Lifecycle
 
-`perno-http` achieves **`alloc_spy == 0`** in steady-state HTTP/1.1 and HTTP/2 request/response processing by combining `perno.bytes` refcounted slab recycling, inline small-vector headers, SIMD Sans-I/O codecs, and stack-resident per-shard caches.
+`perno-http` achieves **`alloc_spy == 0`** in steady-state HTTP/1.1 and HTTP/2 request/response processing by combining `perno.bytes` batched-refcount slab recycling, compact stack-resident message types, `MaybeUninit` small-vector headers, SIMD Sans-I/O codecs, and per-shard caches. All library modules in `perno_http/` import strictly from public upstream facades (`perno`, `perno.spi`, `perno.bytes`, `perno.service`, `perno_tls`) with zero private field surgery and zero proactor bitcast ladders.
 
 > **Related Guides:** [Getting Started](getting-started.md) · [Server](server.md) · [Client](client.md) · [Testing & DST](testing-dst-and-sanitizers.md)
 
 ---
 
-## 1. `ConnReadSlab` & `ConnWriteBuf` Recycling
+## 1. Compact Value Layout & `ConnReadSlab` / `ConnWriteBuf` Recycling
 
-1. **`ConnReadSlab` (`perno_http.slab`):** Preallocates a `64 KiB` `BytesMut` slab per connection. `Uri`, `Method`, `HeaderEntry.value`, and `Body.Full` hold zero-copy `Bytes` slices into this block. When a handler completes and drops `Request` (and `HeaderMap.clear()` zeroes inline slots), the slab refcount returns to `1`, allowing `BytesMut.reserve()` to reclaim the exact same `64 KiB` allocation in-place with zero `malloc`/`free` calls.
-2. **`ConnWriteBuf` (`perno_http.slab`):** Holds a single reusable `BufChain` (`chain.clear()` retains `List[Bytes]` vector capacity) and `16 KiB` `BytesMut` scratch buffer. Responses serialize into `scratch`, push frozen slices into `chain`, flush via `MaybeTlsStream.write_chain(io, chain)`, and reset via `reset_after_write()`.
-
----
-
-## 2. `HeaderMap` (16 Inline Slots) & `HeaderId`
-
-- `HeaderMap` stores up to `HeaderMap.INLINE_CAP` (`16`) `HeaderEntry` structs inline inside an `Array[HeaderEntry, 16]` before spilling to `_overflow: List[HeaderEntry]`.
-- `HeaderId` maps `64` common HTTP/1.1 & HTTP/2 lowercase header names to a `1`-byte tag (`UInt8`). When `id != HeaderId.CUSTOM`, `HeaderEntry.name` remains empty `Bytes()` and resolves from static bytes (`id.as_static_bytes()`).
+1. **Compact Message Structs:** `BodyStream` boxes optional trailers lazily (`Optional[MutPointer[HeaderMap, ...]]`), and `HeaderMap` stores `12` `MaybeUninit[HeaderEntry]` inline slots (constructed only on write, moved on remove, SIMD-validated), keeping core structs small on fiber stacks (`size_of[Body]() <= 256`, `size_of[HeaderMap]() <= 800`, `size_of[Request]() <= 1152`, `size_of[Response]() <= 1024`, `size_of[Extensions]() == 8`).
+2. **`ConnReadSlab` (`perno_http.slab`) & Batched Refcounts:** Preallocates a `64 KiB` `BytesMut` slab per connection and uses safe `BytesMut.{writable_spare_span, commit_written, reclaim_if_unique}` APIs. When `H1Parser.parse_head` sees a complete strict-CRLF head (`find_crlf_crlf`), `_parse_head_batch` calls `BytesMut.split_to_batch(head_len, 32)` to reserve slice references in **one atomic `fetch_add`** per request instead of per-header refcount increments. Once the handler drops `Request` and `HeaderMap.clear()` runs, the slab block refcount returns to `1` and `reclaim_if_unique()` recycles the exact same `64 KiB` allocation in place (`alloc_spy == 0`).
+3. **`ConnWriteBuf` (`perno_http.slab`):** Holds a single reusable `BufChain` (`chain.clear()` retains `List[Bytes]` capacity) and `16 KiB` `BytesMut` scratch buffer. Single-pass `H1Encoder` serializes responses into `scratch`, pushes frozen slices into `chain`, flushes via `MaybeTlsStream.write_chain_with`, and reclaims `scratch` in place via `reset_after_write()`.
+4. **Hot-Path Parse & Body Fast-Paths:**
+   - Buffered fixed-length H1 bodies already resident in `ConnReadSlab` are handed to handlers as zero-copy `Body.full(slab.split_to(cl))` without constructing a `BodyStream`.
+   - Streaming H1 responses coalesce chunks up to `64 KiB` before flushing; H2 responses coalesce `HEADERS` + `DATA` frames into a single writer enqueue; client H2 `DATA` writes avoid intermediate copies; `BodyEvent.take_data()` moves chunks out cleanly.
+   - `Method._match_standard_tag` uses length-switched word matching; origin-form `Uri.parse` runs in a single pass; `Uri.path_span()` and `Uri.query_span()` expose borrowed spans with zero atomic RMWs.
 
 ---
 
-## 3. `Extensions` (8-Byte Type-Indexed Map)
+## 2. `HeaderMap` (`12` Inline Slots) & `HeaderId` (`72` Interned Tags)
+
+- `HeaderMap` stores up to `HeaderMap.INLINE_CAP` (`12`) `HeaderEntry` structs inline inside `Array[MaybeUninit[HeaderEntry], 12]` (zero construction cost for unused slots) before spilling to `_overflow: List[HeaderEntry]`.
+- `HeaderId` maps **`72`** common HTTP/1.1 & HTTP/2 lowercase header names to a `1`-byte tag (`UInt8`), including web security, CORS, WebSocket, and SSE headers (`X_CONTENT_TYPE_OPTIONS`, `X_FRAME_OPTIONS`, `REFERRER_POLICY`, `STRICT_TRANSPORT_SECURITY`, `SEC_WEBSOCKET_PROTOCOL`, `ACCESS_CONTROL_REQUEST_METHOD`, `ACCESS_CONTROL_REQUEST_HEADERS`, `X_ACCEL_BUFFERING`). When `id != HeaderId.CUSTOM`, `HeaderEntry.name` remains empty `Bytes()` and resolves from static bytes (`id.as_static_bytes()`).
+
+---
+
+## 3. `Extensions` (`8`-Byte Type-Indexed Map)
 
 - `size_of[Extensions]() == 8` (`Optional[MutPointer[_ExtensionsBox, MutUntrackedOrigin]]` null-pointer niche): **zero heap allocations when empty**.
 - Keys use `reflect[T].name()` + compile-time 64-bit FNV-1a hash with exact `StaticString` byte-slice verification on lookup (zero collision risk, immune to LLVM ICF).
-- Enforces `T: Send & Deinitable` on `insert()` and stores a monomorphized destructor function pointer (`_typed_drop[T]`) per entry.
+- Enforces `T: Send & Deinitable` on `insert()` (keeping `Extensions` itself `Send`, while `Request`/`Response` remain `!Send` due to shard-local `BodyStream`s) and stores a monomorphized destructor function pointer (`_typed_drop[T]`) per entry.
 
 ---
 
-## 4. Tier-2 Sans-I/O SIMD Codecs (`perno_http.spi`)
+## 4. `BodyChannel` & `H1ServerBodyLease`
+
+- **`BodyChannel` (Tier 1, `BodySender` in `perno_http.spi`):** `var tx, body = BodyChannel.open(io, capacity=16, stop_token=tok)` creates a bounded streaming `(BodySender, Body)` pair with backpressure (`send_data`, `try_send_data`, `send_trailers`, `close`, `fail`) and automatic peer-disconnect cancellation (`tx.peer_stop_token()`), replacing internal `H2BodySlot` plumbing.
+- **`H1ServerBodyLease`:** H1 streaming request bodies (`BodyStream.from_h1_server`) track active connection-buffer leases so returning early or dropping a `BodyStream` after the connection exits cannot dangle into freed stack/slab memory; `BodyStream.next_chunk` also threads `timeout` and `StopToken` cleanly.
+
+---
+
+## 5. Tier-2 Sans-I/O SIMD Codecs & RFC Wire Helpers (`perno_http.spi`)
 
 All routines in `perno_http.spi` perform zero I/O and zero blocking:
 
@@ -38,17 +50,21 @@ from std.testing import assert_equal, assert_true
 from perno.bytes import BytesMut
 from perno_http import HeaderMap
 from perno_http.spi import (
+    Cookie,
     H1Parser,
     PrefaceMatch,
     find_crlf_crlf,
     is_h2_preface_prefix,
+    parse_byte_range,
+    parse_http_date,
+    parse_media_type,
     scan_header_name_end,
     validate_header_value_simd,
 )
 
 
 def main() raises:
-    var raw = "GET /hello HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    var raw = "GET /hello?x=1 HTTP/1.1\r\nHost: example.com\r\n\r\n"
     assert_true(find_crlf_crlf(raw.as_bytes()) >= 0)
 
     var name_scan = scan_header_name_end("Content-Type: text/plain".as_bytes())
@@ -67,14 +83,28 @@ def main() raises:
     var hdrs = HeaderMap()
     var head = parser.parse_head(buf, hdrs)
     assert_true(Bool(head))
-    assert_equal(String(from_utf8_lossy=head.value().uri.path().as_span()), "/hello")
+    var h = head.unsafe_take()
+    assert_equal(String(from_utf8_lossy=h.uri.path_span()), "/hello")
+    assert_equal(String(from_utf8_lossy=h.uri.query_span().value()), "x=1")
+
+    assert_equal(
+        parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT".as_bytes()).value(),
+        UInt64(784111777),
+    )
+    assert_true(parse_byte_range("bytes=0-49".as_bytes(), Int64(100)).is_partial())
+    var mt = parse_media_type("application/json; charset=utf-8".as_bytes())
+    assert_equal(String(from_utf8_lossy=mt.essence.as_span()), "application/json")
+    var ck = Cookie(name=String("sid"), value=String("abc"))
+    assert_true(len(ck.to_set_cookie_bytes()) > 0)
 ```
 
-- **HPACK (`HpackDecoder`, `HpackEncoder`):** Implements RFC 7541 static table (`61` entries), dynamic table ring buffer with configurable cap, and RFC 7541 Appendix B Huffman coding (validating EOS padding per §5.2). `HpackDecoder` recycles an internal `BytesMut` scratch buffer for zero-alloc steady-state decoding.
-- **HTTP/2 (`H2Codec`, `H2FrameHeader`):** Implements strict RFC 9113 frame encoding/decoding, stream/connection flow control, pseudo-header validation, `Content-Length` sum verification, and CVE-2023-44487 / CVE-2024-27316 flood caps.
+- **SIMD Scanners (`perno_http.spi.simd_scan`):** Delegates `find_byte`, `find_crlf`, `find_crlf_crlf`, `ascii_tolower_simd`, and `ascii_tolower_inplace_simd` to `perno.bytes` portable SIMD, while `find_cr_or_lf` and `scan_header_name_end` use `pack_bits` + `count_trailing_zeros` with nibble/range masks.
+- **RFC 9110 & RFC 6265 Wire Helpers (`perno_http.spi`):** `parse_http_date` (all 3 RFC 9110 date formats), `format_imf_fixdate` / `IMF_FIXDATE_LEN`, `ByteRangeSpec` / `parse_byte_range` / `format_content_range`, `etag_strong_eq` / `etag_weak_eq` / `if_match_matches` / `if_none_match_matches` / `if_range_matches`, `parse_accept_encoding` / `select_accept_encoding` / `parse_content_encoding_tokens`, `parse_media_type`, `Cookie` / `SameSite` / `parse_cookie_header`, `percent_decode_span` / `QueryPairIter`, `trim_ows`, `ascii_eq_ignore_case`, and `validate_header_name` / `validate_header_value`.
+- **HPACK (`HpackDecoder`, `HpackEncoder`):** Implements RFC 7541 static table (`61` entries), dynamic table ring buffer with dynamic `Date` caching, RFC 7541 §4.2 min+final dynamic table size updates, RFC 7541 Appendix B Huffman coding (validating EOS padding per §5.2), and RFC 9113 leading/trailing SP/HTAB rejection. `HpackDecoder` recycles an internal `BytesMut` scratch buffer for zero-alloc steady-state decoding.
+- **HTTP/2 (`H2Codec`, `H2FrameHeader`):** Implements strict RFC 9113 frame encoding/decoding, O(1) `H2StreamIndexMap` stream lookup, `_was_recently_reset` post-reset tracking, `conn_recv_window` refunding, `0x7FFF_FFFF` stream-ID exhaustion cap, `:path`/`:authority == host` validation, `Content-Length` sum verification, and CVE-2023-44487 / CVE-2024-27316 flood caps.
 
 ---
 
-## 5. `DateCache` (Zero Global / Zero `libc` IMF-Fixdate)
+## 6. `DateCache` (Zero Global / Zero `libc` IMF-Fixdate)
 
-`DateCache` is shard/server-owned (`!Sync`) and uses Howard Hinnant's pure-integer `civil_from_days` algorithm to format exact 29-byte RFC 9110 §5.6.7 IMF-fixdate timestamps (`"Day, DD Mon YYYY HH:MM:SS GMT"`), recomputing at most once per Unix second from the injected `Io` clock (`SimProactor.wall_now_ns()` or `WallClock.now_unix_secs()`).
+`DateCache` is shard/server-owned (`!Sync`) and uses Howard Hinnant's pure-integer `civil_from_days` algorithm (`format_imf_fixdate`) to format exact 29-byte RFC 9110 §5.6.7 IMF-fixdate timestamps (`"Day, DD Mon YYYY HH:MM:SS GMT"`), recomputing at most once per Unix second directly from `io.io_wall_now_ns() // 1_000_000_000` (virtual under `SimProactor`, zero proactor bitcasts).
