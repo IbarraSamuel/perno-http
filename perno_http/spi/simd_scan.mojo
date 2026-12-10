@@ -152,7 +152,7 @@ def find_cr_or_lf(data: Span[UInt8, _]) -> Int:
     var lf_v = SIMD[DType.uint8, w](UInt8(10))
     var i = 0
     while i + w <= n:
-        var chunk = ptr.unsafe_load[width=w, invariant=True](i)
+        var chunk = ptr.unsafe_load[width=w](i)
         var bits = pack_bits(chunk.eq(cr_v) | chunk.eq(lf_v))
         if bits != 0:
             keep(data)
@@ -203,7 +203,7 @@ def scan_header_name_end(data: Span[UInt8, _]) -> Tuple[Int, Bool]:
     var colon_v = SIMD[DType.uint8, w](UInt8(ord(":")))
     var i = 0
     while i + w <= n:
-        var v = ptr.unsafe_load[width=w, invariant=True](i)
+        var v = ptr.unsafe_load[width=w](i)
         var is_colon = v.eq(colon_v)
         var is_tchar = _is_tchar_simd[w](v)
         var stop_bits = pack_bits(is_colon | (~is_tchar))
@@ -256,7 +256,7 @@ def validate_header_name_simd(data: Span[UInt8, _]) -> Bool:
     comptime w = SIMD_WIDTH
     var i = 0
     while i + w <= n:
-        var v = ptr.unsafe_load[width=w, invariant=True](i)
+        var v = ptr.unsafe_load[width=w](i)
         if not _is_tchar_simd[w](v).reduce_and():
             keep(data)
             return False
@@ -287,7 +287,7 @@ def validate_header_value_simd(data: Span[UInt8, _]) -> Bool:
     comptime w = SIMD_WIDTH
     var i = 0
     while i + w <= n:
-        var v = ptr.unsafe_load[width=w, invariant=True](i)
+        var v = ptr.unsafe_load[width=w](i)
         var ok = _is_header_vchar_simd[w](v)
         if not ok.reduce_and():
             keep(data)
@@ -337,8 +337,8 @@ def ascii_eq_ignore_case_simd(a: Span[UInt8, _], b: Span[UInt8, _]) -> Bool:
     var bit32 = SIMD[DType.uint8, w](UInt8(32))
     var i = 0
     while i + w <= n:
-        var va = pa.unsafe_load[width=w, invariant=True](i)
-        var vb = pb.unsafe_load[width=w, invariant=True](i)
+        var va = pa.unsafe_load[width=w](i)
+        var vb = pb.unsafe_load[width=w](i)
         var la = (va.ge(a_upper) & va.le(z_upper)).select(va | bit32, va)
         var lb = (vb.ge(a_upper) & vb.le(z_upper)).select(vb | bit32, vb)
         if not la.eq(lb).reduce_and():
@@ -382,8 +382,8 @@ def is_h2_preface_prefix(data: Span[UInt8, _]) -> PrefaceMatch:
             .unsafe_mut_cast[False]()
             .unsafe_origin_cast[ImmUntrackedOrigin]()
         )
-        var va = pa.unsafe_load[width=16, invariant=True](0)
-        var vb = pb.unsafe_load[width=16, invariant=True](0)
+        var va = pa.unsafe_load[width=16](0)
+        var vb = pb.unsafe_load[width=16](0)
         if not va.eq(vb).reduce_and():
             keep(data)
             return PrefaceMatch.MISMATCH
