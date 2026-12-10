@@ -1,6 +1,6 @@
 # Perno-HTTP
 
-**Perno-HTTP** (`perno_http`) is a production-ready, high-performance **HTTP/1.1 and HTTP/2 protocol engine** for Mojo built on [**Perno**](https://github.com/IbarraSamuel/perno) (`7b0374142c1a7d0bf10e8ba499be10255121609c`) and [**Perno-TLS**](https://github.com/IbarraSamuel/perno-tls) (`13a161b5caffe2fdbd5b0392b475b45c5890d1da`), targeting exact Mojo nightly **`==1.3.0.dev2026120805`**.
+**Perno-HTTP** (`perno_http`) is a production-ready, high-performance **HTTP/1.1 and HTTP/2 protocol engine** for Mojo built on [**Perno**](https://github.com/IbarraSamuel/perno) (`aca6966def4e3e5d5613662d4c16ad4d9c158033`) and [**Perno-TLS**](https://github.com/IbarraSamuel/perno-tls) (`3739cfa18f4d1de59d28c045768825e846f0aeb6`), targeting exact Mojo nightly **`==1.3.0.dev2026120805`**.
 
 - **Zero steady-state heap allocations (`alloc_spy == 0`):** Recycles per-connection `ConnReadSlab` (`BytesMut` when refcount returns to `1`), `ConnWriteBuf` (`BufChain.clear()`), `HeaderMap` (`16` inline slots before heap spill), `Extensions` (`8` bytes when empty), and HPACK decode scratch buffers.
 - **SIMD Sans-I/O Codecs (`perno_http.spi`):** Vectorized `find_crlf`, `find_crlf_crlf`, `scan_header_name_end`, `validate_header_value_simd`, and ASCII case-folding with explicit handling for arbitrary chunk splits and `1..SIMD_WIDTH` unaligned tails, plus full RFC 7541 HPACK (static + dynamic table + Huffman) and RFC 9113 HTTP/2 state machines.

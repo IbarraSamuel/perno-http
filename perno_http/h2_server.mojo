@@ -1,4 +1,4 @@
-"""Layer-1 HTTP/2 server connection driver over `MaybeTlsStream[TcpStream].into_split()`.
+"""Layer-1 HTTP/2 server connection driver over `MaybeTlsStream[TcpStream].into_split(io)`.
 
 Architecture:
   - Splits `MaybeTlsStream[TcpStream]` into `(MaybeTlsReadHalf, MaybeTlsWriteHalf)`
@@ -26,32 +26,20 @@ from std.memory import (
     alloc,
     dealloc,
 )
-from std.reflection import reflect
 from std.sys import size_of
 
+from perno import Duration, IoError, IoGroup, StopSource, StopToken, TcpStream
 from perno.bytes import Bytes, BytesMut
-from perno.core.combinators import with_stop_token
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.stop import StopSource, StopToken
-from perno.fiber.executor import FiberIo
-from perno.io.tcp import (
+from perno.service import Service
+from perno.spi import (
+    Deadline,
+    Io,
+    LocalNotify,
     OwnedReadHalf,
     OwnedWriteHalf,
-    RecvTimeoutSender,
-    TcpStream,
+    with_stop_token,
 )
-from perno.io.traits import Deadline, Io, IoGroup, ProactorIo
-from perno.proactor import (
-    EpollProactor,
-    IoUringProactor,
-    KqueueProactor,
-    NoopProactor,
-    SimProactor,
-)
-from perno.service import Service
-from perno.sync.primitives import LocalNotify
-from perno_tls.maybe_tls import (
+from perno_tls import (
     MaybeTlsReadHalf,
     MaybeTlsStream,
     MaybeTlsWriteHalf,
@@ -91,113 +79,6 @@ from perno_http.spi.hpack import HpackPseudoHeaders
 from perno_http.status import StatusCode
 from perno_http.uri import Uri
 from perno_http.version import Version
-
-
-# ===-----------------------------------------------------------------------===#
-# Read Half Timeout + StopToken Helper (Zero Alloc)
-# ===-----------------------------------------------------------------------===#
-
-
-def _plain_half_recv_timeout_stoppable[
-    I: Io
-](
-    mut io: I,
-    fd: Int32,
-    buf: Span[mut=True, UInt8, _],
-    timeout_ns: UInt64,
-    stop_token: StopToken,
-) raises IoError -> Int:
-    var bptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-    var blen = len(buf)
-    comptime if I == FiberIo[SimProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[SimProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[SimProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, timeout_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[KqueueProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[KqueueProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[KqueueProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, timeout_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[IoUringProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[IoUringProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[IoUringProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, timeout_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[EpollProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[EpollProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[EpollProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, timeout_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[NoopProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[NoopProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[NoopProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, timeout_ns
-            ),
-            stop_token,
-        )
-    elif reflect[I].base_name() == "ProactorIo":
-        if io.io_is_simulated():
-            var pio = Pointer(to=io).unsafe_bitcast[
-                ProactorIo[origin=MutUntrackedOrigin, P=SimProactor]
-            ]()
-            return pio[].async_op(
-                RecvTimeoutSender[SimProactor](
-                    pio[].proactor_ptr(), fd, bptr, blen, timeout_ns
-                )
-                | with_stop_token(stop_token)
-            )
-        if stop_token.stop_requested():
-            raise IoError.STOPPED
-        return io.io_recv_timeout(fd, bptr, blen, timeout_ns)
-    else:
-        if stop_token.stop_requested():
-            raise IoError.STOPPED
-        return io.io_recv_timeout(fd, bptr, blen, timeout_ns)
-
-
-def _h2_read_half_with[
-    I: Io
-](
-    mut r_half: MaybeTlsReadHalf[OwnedReadHalf, OwnedWriteHalf],
-    mut io: I,
-    buf: Span[mut=True, UInt8, _],
-    timeout: Optional[Duration],
-    stop_token: StopToken,
-) raises IoError -> Int:
-    if stop_token.stop_requested():
-        raise IoError.STOPPED
-    if r_half.is_tls():
-        return r_half._tls.unsafe_ptr()[].read_with(
-            io, buf, timeout, stop_token
-        )
-    if case .some(t) = timeout:
-        var ns = t.as_ns()
-        if ns == 0:
-            ns = 1
-        if stop_token.stop_possible():
-            return _plain_half_recv_timeout_stoppable(
-                io, r_half._plain.unsafe_ptr()[].fd, buf, ns, stop_token
-            )
-        return r_half._plain.unsafe_ptr()[].recv_timeout(io, buf, ns)
-    if stop_token.stop_possible():
-        return r_half._plain.unsafe_ptr()[].recv_stoppable(
-            io, buf.unsafe_ptr(), len(buf), stop_token
-        )
-    return r_half._plain.unsafe_ptr()[].read(io, buf)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1192,6 +1073,11 @@ def _h2_writer_fiber[I: Io](mut io: I, var arg: _H2WriterArg) raises:
     if force_abort or w_half.is_poisoned():
         w_half^.abort(io)
     else:
+        w_half.set_io_timeout(Optional(core[].config.graceful_shutdown_timeout))
+        try:
+            w_half.shutdown_write(io)
+        except:
+            pass
         try:
             w_half^.close(io)
         except:
@@ -1247,7 +1133,7 @@ def serve_h2_connection_with_slab[
     stop_token: StopToken = StopToken(),
     stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
 ) raises:
-    """Drives an HTTP/2 server connection over `MaybeTlsStream[TcpStream].into_split()`.
+    """Drives an HTTP/2 server connection over `MaybeTlsStream[TcpStream].into_split(io)`.
     """
     comptime assert S.Request == Request, "Service.Request must be Request"
     comptime assert S.Response == Response, "Service.Response must be Response"
@@ -1255,7 +1141,7 @@ def serve_h2_connection_with_slab[
     var r_half: MaybeTlsReadHalf[OwnedReadHalf, OwnedWriteHalf]
     var w_half: MaybeTlsWriteHalf[OwnedReadHalf, OwnedWriteHalf]
     try:
-        r_half, w_half = stream^.into_split()
+        r_half, w_half = stream^.into_split(io)
     except err:
         raise err.to_error()
 
@@ -1578,8 +1464,8 @@ def serve_h2_connection_with_slab[
         slab.prepare_read()
         var n: Int
         try:
-            n = _h2_read_half_with(
-                r_half, io, slab.writable_span(), read_timeout, active_stop
+            n = r_half.read_with(
+                io, slab.writable_span(), read_timeout, active_stop
             )
         except io_err:
             if io_err == IoError.STOPPED and not shutdown_initiated:
@@ -1651,6 +1537,39 @@ def serve_h2_connection_with_slab[
 
     core.queue.mark_closed()
     _ = grp^.wait_all(io)
+
+    # RFC 9113 §6.8 / RFC 9112 §9.6 graceful half-close linger:
+    # After the writer fiber flushes final DATA/GOAWAY and calls shutdown_write
+    # (FIN + TLS close_notify), absorb any in-flight client WINDOW_UPDATE /
+    # close_notify frames until peer EOF (bounded by 50ms / 16 KiB) so closing
+    # r_half does not trigger TCP RST / EPIPE while the peer drains the tail.
+    if (
+        not read_abort
+        and not hit_eof
+        and not core.queue.write_failed
+        and not r_half.is_poisoned()
+        and not r_half.is_read_eof()
+    ):
+        var linger_dl = Deadline.after(io, Duration.ms(50))
+        var linger_rem_bytes = 16384
+        while linger_rem_bytes > 0:
+            var rem_ns = linger_dl.remaining_ns(io)
+            if rem_ns == 0:
+                break
+            slab.clear()
+            slab.prepare_read()
+            try:
+                var ln = r_half.read_with(
+                    io,
+                    slab.writable_span(),
+                    Optional(Duration.ns(rem_ns)),
+                    StopToken(),
+                )
+                if ln <= 0:
+                    break
+                linger_rem_bytes -= ln
+            except:
+                break
 
     if read_abort or r_half.is_poisoned():
         r_half^.abort(io)

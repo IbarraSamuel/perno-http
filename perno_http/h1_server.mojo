@@ -17,16 +17,12 @@ Features:
 from std.collections import Span
 from std.memory import MutOpaquePointer, MutPointer, Pointer
 
+from perno import Duration, IoError, StopToken, TcpStream
 from perno.bytes import Bytes
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.stop import StopToken
-from perno.io.tcp import TcpStream
-from perno.io.traits import Deadline, Io
 from perno.service import Service
-from perno_tls.maybe_tls import MaybeTlsStream
+from perno.spi import Deadline, Io
+from perno_tls import MaybeTlsStream
 from perno_http._compat import rebind_var
-from perno_http._io_util import _stream_read_with
 from perno_http.body import (
     H1_STEP_EOF,
     H1_STEP_EVENT,
@@ -62,21 +58,8 @@ from perno_http.version import Version
 
 
 # ===-----------------------------------------------------------------------===#
-# Transport Read Helper & Connection-Scoped Body Lease Guard
+# Connection-Scoped Body Lease Guard
 # ===-----------------------------------------------------------------------===#
-
-
-@inline(.always)
-def _h1_stream_read_with[
-    I: Io
-](
-    mut stream: MaybeTlsStream[TcpStream],
-    mut io: I,
-    buf: Span[mut=True, UInt8, _],
-    timeout: Optional[Duration],
-    stop_token: StopToken,
-) raises IoError -> Int:
-    return _stream_read_with(stream, io, buf, timeout, stop_token)
 
 
 struct _H1LeaseGuard(Deinitable, Movable):
@@ -211,12 +194,22 @@ def _response_is_chunked(resp: Response) -> Bool:
 
 def _close_or_abort_stream[
     I: Io
-](mut io: I, var stream: MaybeTlsStream[TcpStream], force_abort: Bool):
+](
+    mut io: I,
+    var stream: MaybeTlsStream[TcpStream],
+    force_abort: Bool,
+    close_timeout: Optional[Duration] = Optional(Duration.secs(2)),
+):
     if force_abort or stream.is_poisoned():
         stream^.abort(io)
     else:
+        stream.set_io_timeout(close_timeout)
         try:
-            stream^.close(io)
+            stream.shutdown_write(io)
+        except:
+            pass
+        try:
+            stream^.close(io, close_timeout)
         except:
             pass
 
@@ -348,8 +341,8 @@ def _drain_unread_h1_body[
         slab.prepare_read()
         var n: Int
         try:
-            n = _h1_stream_read_with(
-                stream, io, slab.writable_span(), rem_timeout, stop_token
+            n = stream.read_with(
+                io, slab.writable_span(), rem_timeout, stop_token
             )
         except:
             return False
@@ -568,8 +561,7 @@ def serve_h1_connection_with_slab[
                 slab.prepare_read()
                 var n: Int
                 try:
-                    n = _h1_stream_read_with(
-                        stream,
+                    n = stream.read_with(
                         io,
                         slab.writable_span(),
                         read_timeout,

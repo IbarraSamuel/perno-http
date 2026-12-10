@@ -1,6 +1,6 @@
 # Getting Started with Perno-HTTP
 
-**Perno-HTTP** (`perno_http`) provides zero-allocation HTTP/1.1 and HTTP/2 protocol engines (Sans-I/O SIMD codecs, `HttpServer`, and pooled `HttpClient`) on top of [`perno`](https://github.com/IbarraSamuel/perno) (`7b0374142c1a7d0bf10e8ba499be10255121609c`) and [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`13a161b5caffe2fdbd5b0392b475b45c5890d1da`).
+**Perno-HTTP** (`perno_http`) provides zero-allocation HTTP/1.1 and HTTP/2 protocol engines (Sans-I/O SIMD codecs, `HttpServer`, and pooled `HttpClient`) on top of [`perno`](https://github.com/IbarraSamuel/perno) (`aca6966def4e3e5d5613662d4c16ad4d9c158033`) and [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`3739cfa18f4d1de59d28c045768825e846f0aeb6`).
 
 > **Related Guides:** [README](../README.md) · [Architecture](architecture.md) · [Server](server.md) · [Client](client.md) · [Security](security-and-smuggling.md) · [Testing & DST](testing-dst-and-sanitizers.md) · [Compatibility](compatibility.md)
 

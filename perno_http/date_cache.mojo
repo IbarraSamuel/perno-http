@@ -5,14 +5,9 @@ Zero ambient TLS (`LD-5`), zero global/thread-local statics, zero `libc`
 """
 
 from std.collections import Array, Span
-from std.memory import Pointer
-from std.reflection import reflect
 
 from perno.bytes import Bytes
-from perno.fiber.executor import FiberIo
-from perno.io.traits import Io, ProactorIo
-from perno.mem.clock import WallClock
-from perno.proactor.sim import SimProactor
+from perno.spi import Io
 
 
 comptime IMF_FIXDATE_LEN: Int = 29
@@ -23,30 +18,9 @@ comptime _MONTHS: StaticString = "JanFebMarAprMayJunJulAugSepOctNovDec"
 
 @inline(.always)
 def _http_wall_now_secs[I: Io](mut io: I) -> UInt64:
-    """Reads Unix wall-clock seconds from injected `SimProactor` or OS `WallClock`.
+    """Reads Unix wall-clock seconds from `io.io_wall_now_ns()` (virtual under `SimProactor`).
     """
-    comptime if I == FiberIo[SimProactor]:
-        var ns = (
-            Pointer(to=io)
-            .unsafe_bitcast[FiberIo[SimProactor]]()[]
-            .proactor_ptr()[]
-            .wall_now_ns()
-        )
-        return UInt64(ns // 1_000_000_000) if ns > 0 else UInt64(0)
-    elif reflect[I].base_name() == "ProactorIo":
-        if io.io_is_simulated():
-            var ns = (
-                Pointer(to=io)
-                .unsafe_bitcast[
-                    ProactorIo[origin=MutUntrackedOrigin, P=SimProactor]
-                ]()[]
-                .proactor_ptr()[]
-                .wall_now_ns()
-            )
-            return UInt64(ns // 1_000_000_000) if ns > 0 else UInt64(0)
-        return WallClock.now_unix_secs()
-    else:
-        return WallClock.now_unix_secs()
+    return io.io_wall_now_ns() // UInt64(1_000_000_000)
 
 
 @inline(.always)

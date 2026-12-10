@@ -69,7 +69,7 @@ struct _EchoTunnelHandler(Copyable, Deinitable, Movable, UpgradeHandler):
         _ = req^
         _ = resp^
         _ = stop_token
-        var rh, wh = upgraded^.into_split()
+        var rh, wh = upgraded^.into_split(io)
         var buf = Array[UInt8, 128](fill=UInt8(0))
         var n = rh.read(io, Span(buf))
         if n > 0:

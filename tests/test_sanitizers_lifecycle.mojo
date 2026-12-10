@@ -840,6 +840,8 @@ def _run_multishard_tsan_pass[
             ),
         )
         assert_equal(th.join(), Int32(0))
+        assert_equal(ready.load[ordering=Ordering.acquire](), UInt8(1))
+        assert_true(bound_addr.port() > 0)
         if case .some(ref cc) = coord.connector:
             cc.clear_cache()
         var expected = 16 if use_tls else 20

@@ -2,7 +2,7 @@
 
 from std.collections import Span
 
-from perno.bytes import BufChain, Bytes, BytesMut
+from perno.bytes import BufChain, Bytes, BytesBatch, BytesMut
 
 
 struct ConnReadSlab(Defaultable, Deinitable, Movable):
@@ -45,29 +45,27 @@ struct ConnReadSlab(Defaultable, Deinitable, Movable):
         """Ensures at least `min_read_chunk` spare bytes (reclaiming slab in-place if refcount == 1).
         """
         if self.buf.spare_capacity() < self.min_read_chunk:
-            self.buf.reserve(self.min_read_chunk)
+            _ = self.buf.reclaim_if_unique()
+            if self.buf.spare_capacity() < self.min_read_chunk:
+                self.buf.reserve(self.min_read_chunk)
 
     @inline(.always)
     def prepare_read(mut self, min_bytes: Int):
         var need = min_bytes if min_bytes > 0 else 1
         if self.buf.spare_capacity() < need:
-            self.buf.reserve(need)
+            _ = self.buf.reclaim_if_unique()
+            if self.buf.spare_capacity() < need:
+                self.buf.reserve(need)
 
     @inline(.always)
     def writable_span(mut self) -> Span[mut=True, UInt8, origin_of(self)]:
-        var cur_len = len(self.buf)
-        var spare = self.buf.spare_capacity()
-        return Span[mut=True, UInt8, origin_of(self)](
-            unsafe_ptr=self.buf.unsafe_ptr()
-            .unsafe_offset(cur_len)
-            .unsafe_origin_cast[origin_of(self)](),
-            length=spare,
-        )
+        return self.buf.writable_spare_span().unsafe_origin_cast[
+            origin_of(self)
+        ]()
 
     @inline(.always)
     def commit_read(mut self, n: Int):
-        if n > 0:
-            self.buf.set_len(len(self.buf) + n)
+        self.buf.commit_written(n)
 
     @inline(.always)
     def readable_len(self) -> Int:
@@ -83,6 +81,12 @@ struct ConnReadSlab(Defaultable, Deinitable, Movable):
     def split_to(mut self, n: Int) -> Bytes:
         """Splits off `n` bytes from the front as an O(1) refcounted `Bytes`."""
         return self.buf.split_to(n).freeze()
+
+    @inline(.always)
+    def split_to_batch(mut self, head_len: Int, slice_count: Int) -> BytesBatch:
+        """Splits off `head_len` bytes as a batched-refcount `BytesBatch` (1 atomic RMW).
+        """
+        return self.buf.split_to_batch(head_len, slice_count)
 
     @inline(.always)
     def consume(mut self, n: Int):
@@ -162,5 +166,6 @@ struct ConnWriteBuf(Defaultable, Deinitable, Movable):
         """
         self.chain.clear()
         self.scratch.clear()
+        _ = self.scratch.reclaim_if_unique()
         if self.scratch.spare_capacity() < self.scratch_size:
             self.scratch.reserve(self.scratch_size)

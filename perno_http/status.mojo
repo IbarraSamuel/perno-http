@@ -1,6 +1,6 @@
 """Validated HTTP `StatusCode` (`100..=599`, `TrivialRegisterPassable`) & IANA reason phrases."""
 
-from perno.core.traits import Send
+from perno.spi import Send
 from perno_http.error import HttpError, HttpErrorCode
 
 

@@ -31,7 +31,7 @@ from perno.sched.runtime import (
     RuntimeConfig,
     SimProactor,
 )
-from perno.service import Service
+from perno.service import Layer, Service
 from perno.sync.primitives import LocalNotify
 from perno.sys.thread import Thread, pthread_self
 from perno_tls.acceptor import TlsAcceptor
@@ -50,11 +50,17 @@ from perno_http.connection_info import ArcConnectionInfo
 from perno_http.date_cache import DateCache
 from perno_http.error import HttpError
 from perno_http.extensions import Extensions
+from perno_http.headers import HeaderId
 from perno_http.request import Request
 from perno_http.response import Response
 from perno_http.server import ClosingHttpConnection, HttpServer
 from perno_http.server_config import ServerConfig
-from perno_http.service import MakeService, SharedMakeService, http_service_fn
+from perno_http.service import (
+    LayeredMakeService,
+    MakeService,
+    SharedMakeService,
+    http_service_fn,
+)
 from perno_http.status import StatusCode
 from tests.support.test_certs import (
     CA_CERT_PEM,
@@ -75,6 +81,13 @@ struct _LifecycleTracker(Defaultable, not Movable, Sync):
     var same_thread_ok: Atomic[Int]
     var zero_inflight_ok: Atomic[Int]
     var total_requests: Atomic[Int]
+    var shard_idx_mask: Atomic[Int]
+    var shutdown_called: Atomic[Int]
+    var shutdown_before_deinit_ok: Atomic[Int]
+    var shutdown_same_thread_ok: Atomic[Int]
+    var shutdown_zero_inflight_ok: Atomic[Int]
+    var layer_shutdown_called: Atomic[Int]
+    var layer_shard_mask: Atomic[Int]
 
     def __init__(out self):
         self.shards_created = Atomic[Int](0)
@@ -82,6 +95,13 @@ struct _LifecycleTracker(Defaultable, not Movable, Sync):
         self.same_thread_ok = Atomic[Int](0)
         self.zero_inflight_ok = Atomic[Int](0)
         self.total_requests = Atomic[Int](0)
+        self.shard_idx_mask = Atomic[Int](0)
+        self.shutdown_called = Atomic[Int](0)
+        self.shutdown_before_deinit_ok = Atomic[Int](0)
+        self.shutdown_same_thread_ok = Atomic[Int](0)
+        self.shutdown_zero_inflight_ok = Atomic[Int](0)
+        self.layer_shutdown_called = Atomic[Int](0)
+        self.layer_shard_mask = Atomic[Int](0)
 
 
 struct _ShardLocalBox(Deinitable, Movable):
@@ -89,6 +109,7 @@ struct _ShardLocalBox(Deinitable, Movable):
     var in_flight: Int
     var shard_id: Int
     var owner_tid: Int
+    var shutdown_called: Bool
     var tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin]
 
     def __init__(
@@ -101,6 +122,7 @@ struct _ShardLocalBox(Deinitable, Movable):
         self.in_flight = 0
         self.shard_id = shard_id
         self.owner_tid = owner_tid
+        self.shutdown_called = False
         self.tracker = tracker
 
 
@@ -124,6 +146,33 @@ struct _ShardLocalService(Copyable, Deinitable, Movable, Service):
     def __init__(out self, *, deinit move: Self):
         self._box = move._box
 
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        _ = io
+        if case .some(bp) = self._box:
+            bp[].shutdown_called = True
+            var cur_tid = Int(pthread_self())
+            if cur_tid == bp[].owner_tid:
+                _ = (
+                    bp[]
+                    .tracker[]
+                    .shutdown_same_thread_ok.fetch_add[
+                        ordering=Ordering.relaxed
+                    ](1)
+                )
+            if bp[].in_flight == 0:
+                _ = (
+                    bp[]
+                    .tracker[]
+                    .shutdown_zero_inflight_ok.fetch_add[
+                        ordering=Ordering.relaxed
+                    ](1)
+                )
+            _ = (
+                bp[]
+                .tracker[]
+                .shutdown_called.fetch_add[ordering=Ordering.release](1)
+            )
+
     def __deinit__(deinit self):
         if case .some(bp) = self._box:
             bp[].refcount -= 1
@@ -142,6 +191,14 @@ struct _ShardLocalService(Copyable, Deinitable, Movable, Service):
                         .zero_inflight_ok.fetch_add[ordering=Ordering.relaxed](
                             1
                         )
+                    )
+                if bp[].shutdown_called:
+                    _ = (
+                        bp[]
+                        .tracker[]
+                        .shutdown_before_deinit_ok.fetch_add[
+                            ordering=Ordering.relaxed
+                        ](1)
                     )
                 _ = (
                     bp[]
@@ -201,6 +258,9 @@ struct _ShardLocalMakeService(MakeService, Movable, Sync):
         var bp = a^.unsafe_leak()
         var tid = Int(pthread_self())
         bp.unsafe_write(_ShardLocalBox(shard_idx, tid, self.tracker))
+        _ = self.tracker[].shard_idx_mask.fetch_add[ordering=Ordering.relaxed](
+            1 << shard_idx
+        )
         _ = self.tracker[].shards_created.fetch_add[ordering=Ordering.release](
             1
         )
@@ -345,6 +405,8 @@ def test_multishard_serve_all_shards_and_nonsend_make_service_teardown() raises:
         )
         _ = th.join()
         _ = th^
+        assert_equal(ready.load[ordering=Ordering.acquire](), UInt8(1))
+        assert_true(bound_addr.port() > 0)
 
         assert_equal(cli_arg.ok_count.load[ordering=Ordering.acquire](), 6)
         assert_equal(
@@ -361,6 +423,23 @@ def test_multishard_serve_all_shards_and_nonsend_make_service_teardown() raises:
         )
         assert_equal(
             tracker.zero_inflight_ok.load[ordering=Ordering.acquire](), 2
+        )
+        assert_equal(
+            tracker.shard_idx_mask.load[ordering=Ordering.acquire](), 0b11
+        )
+        assert_equal(
+            tracker.shutdown_called.load[ordering=Ordering.acquire](), 2
+        )
+        assert_equal(
+            tracker.shutdown_before_deinit_ok.load[ordering=Ordering.acquire](),
+            2,
+        )
+        assert_equal(
+            tracker.shutdown_same_thread_ok.load[ordering=Ordering.acquire](), 2
+        )
+        assert_equal(
+            tracker.shutdown_zero_inflight_ok.load[ordering=Ordering.acquire](),
+            2,
         )
 
 
@@ -910,6 +989,345 @@ def test_h1_inflight_response_finishes_on_stop_drain() raises:
         _ = entered^
 
     _ = sim_run(_entry, seed=44, strict_fds=True)
+
+
+# ===-----------------------------------------------------------------------===#
+# Wave 3: LayeredMakeService `shard_idx` Propagation & Single-Shard Shutdown
+# ===-----------------------------------------------------------------------===#
+
+
+struct _ShardTagService[S: Service](
+    Copyable where conforms_to(S, Copyable),
+    Deinitable where conforms_to(S, Deinitable),
+    Movable,
+    Service,
+):
+    comptime Request = Self.S.Request
+    comptime Response = Self.S.Response
+    comptime Error = Self.S.Error
+
+    var _inner: Self.S
+    var _shard_idx: Int
+    var _tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        var inner: Self.S,
+        shard_idx: Int,
+        tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin],
+    ):
+        self._inner = inner^
+        self._shard_idx = shard_idx
+        self._tracker = tracker
+
+    def call[
+        I: Io
+    ](
+        mut self, mut io: I, var req: Self.S.Request, tok: StopToken
+    ) raises Self.S.Error -> Self.S.Response:
+        var resp = self._inner.call(io, req^, tok)
+        comptime if Self.S.Response == Response:
+            var http_resp = rebind_var[Response](resp^)
+            var sid_str = String(self._shard_idx)
+            http_resp.headers.append_validated(
+                HeaderId.CUSTOM,
+                Bytes.from_static("x-layer-shard"),
+                Bytes.copy_from(sid_str.as_bytes()),
+            )
+            return rebind_var[Self.S.Response](http_resp^)
+        return resp^
+
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        _ = self._tracker[].layer_shutdown_called.fetch_add[
+            ordering=Ordering.release
+        ](1)
+        self._inner.on_shard_shutdown(io)
+
+
+struct _ShardTagLayer(Copyable, Deinitable, Layer, Movable, Send, Sync):
+    comptime Wrapped[S: Service] = _ShardTagService[S]
+
+    var tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin]
+
+    def __init__(
+        out self, tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin]
+    ):
+        self.tracker = tracker
+
+    def layer[S: Service](deinit self, var inner: S) -> Self.Wrapped[S]:
+        return _ShardTagService[S](inner^, -1, self.tracker)
+
+    def layer_for_shard[
+        S: Service
+    ](deinit self, var inner: S, shard_idx: Int) -> Self.Wrapped[S]:
+        _ = self.tracker[].layer_shard_mask.fetch_add[
+            ordering=Ordering.relaxed
+        ](1 << shard_idx)
+        return _ShardTagService[S](inner^, shard_idx, self.tracker)
+
+
+def _layered_cli_task_entry[
+    P: Proactor
+](mut cio: FiberIo[P], var a: _CliTaskArg[P]) raises:
+    var tcp = TcpStream.connect(cio, a.addr)
+    with tcp^.closing(cio) as c:
+        var req_s = String(
+            "GET /layered-",
+            a.cid,
+            " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        _ = c[].send_all(cio, req_s.as_bytes())
+        var out = List[UInt8]()
+        var buf = List[UInt8](capacity=2048)
+        buf.resize(2048, UInt8(0))
+        while True:
+            var n = c[].read(cio, Span(buf))
+            if n <= 0:
+                break
+            for i in range(n):
+                out.append(buf[i])
+        var wire = String(from_utf8_lossy=Span(out))
+        var matched_0 = Bool(wire.find("x-layer-shard: 0")) and Bool(
+            wire.find("shard=0,")
+        )
+        var matched_1 = Bool(wire.find("x-layer-shard: 1")) and Bool(
+            wire.find("shard=1,")
+        )
+        if matched_0 or matched_1:
+            _ = a.ok_count[].fetch_add[ordering=Ordering.relaxed](1)
+
+
+def _layered_client_driver_entry[
+    P: Proactor
+](arg_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> MutOpaquePointer[
+    MutUntrackedOrigin
+]:
+    var arg = arg_opaque.unsafe_bitcast[_ClientThreadArg[P]]()
+    while arg[].ready_ptr[].load[ordering=Ordering.acquire]() == 0:
+        sleep(0.0005)
+    var addr = arg[].bound_addr_ptr[].copy()
+    var ok_ptr = Pointer(to=arg[].ok_count).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    try:
+        var cli_shard = CoreShard[P]()
+        var cli_exec = FiberExecutor(cli_shard)
+
+        def _run_clients(mut io: FiberIo[P]) raises {imm addr, imm ok_ptr}:
+            var grp = IoGroup.for_io(io)
+            for idx in range(6):
+                grp.spawn(
+                    io,
+                    _CliTaskArg[P](idx, addr, ok_ptr),
+                    _layered_cli_task_entry[P],
+                    usable_stack_bytes=128 * 1024,
+                )
+            grp^.wait_all_raising(io)
+
+        cli_exec.run_fiber(_run_clients)
+    except:
+        pass
+
+    arg[].rt_ptr[].request_stop()
+    return MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+
+
+struct _SingleShardSrvArg(Deinitable, Movable):
+    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var listener: TcpListener
+    var svc: MutPointer[_ShardLocalService, MutUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var tok: StopToken
+
+    def __init__(
+        out self,
+        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        var listener: TcpListener,
+        svc: MutPointer[_ShardLocalService, MutUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        tok: StopToken,
+    ):
+        self.srv = srv
+        self.listener = listener^
+        self.svc = svc
+        self.dc = dc
+        self.tok = tok.copy()
+
+    def into_listener(deinit self) -> TcpListener:
+        return self.listener^
+
+
+def _single_shard_srv_entry(
+    mut sio: FiberIo[SimProactor], var a: _SingleShardSrvArg
+) raises:
+    var srvp = a.srv
+    var svcp = a.svc
+    var dcp = a.dc
+    var tok = a.tok.copy()
+    srvp[].serve_listener(
+        sio,
+        a^.into_listener(),
+        svcp[],
+        dcp[],
+        tok,
+        usable_stack_bytes=256 * 1024,
+    )
+
+
+def test_wave3_layered_make_service_shard_idx_and_single_shard_shutdown() raises:
+    # A. Multi-shard LayeredMakeService propagates shard_idx + on_shard_shutdown
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else EpollProactor
+    with Runtime[P](
+        RuntimeConfig(num_p_shards=2, enable_heartbeat=False)
+    ) as rt:
+        var tracker = _LifecycleTracker()
+        var tracker_ptr = Pointer(to=tracker).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var layered: LayeredMakeService[
+            _ShardLocalMakeService, _ShardTagLayer
+        ] = _ShardLocalMakeService(tracker_ptr).with_layer(
+            _ShardTagLayer(tracker_ptr)
+        )
+        var srv = HttpServer(ServerConfig())
+        var bound_addr = SockAddr()
+        var ready = Atomic[UInt8](0)
+
+        var cli_arg = _ClientThreadArg[P](
+            Pointer(to=rt[]).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        var th = Thread.spawn(
+            _layered_client_driver_entry[P],
+            Pointer(to=cli_arg)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+
+        srv.serve_all_shards(
+            rt[],
+            SockAddr.localhost(0),
+            layered,
+            on_bound=Optional(
+                Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin]()
+            ),
+            ready_flag=Optional(
+                Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin]()
+            ),
+        )
+        _ = th.join()
+        _ = th^
+        assert_equal(ready.load[ordering=Ordering.acquire](), UInt8(1))
+        assert_true(bound_addr.port() > 0)
+
+        assert_equal(cli_arg.ok_count.load[ordering=Ordering.acquire](), 6)
+        assert_equal(
+            tracker.total_requests.load[ordering=Ordering.acquire](), 6
+        )
+        assert_equal(
+            tracker.shard_idx_mask.load[ordering=Ordering.acquire](), 0b11
+        )
+        assert_equal(
+            tracker.layer_shard_mask.load[ordering=Ordering.acquire](), 0b11
+        )
+        assert_equal(
+            tracker.layer_shutdown_called.load[ordering=Ordering.acquire](), 2
+        )
+        assert_equal(
+            tracker.shutdown_called.load[ordering=Ordering.acquire](), 2
+        )
+        assert_equal(
+            tracker.shutdown_before_deinit_ok.load[ordering=Ordering.acquire](),
+            2,
+        )
+        assert_equal(
+            tracker.shutdown_same_thread_ok.load[ordering=Ordering.acquire](), 2
+        )
+        assert_equal(
+            tracker.shutdown_zero_inflight_ok.load[ordering=Ordering.acquire](),
+            2,
+        )
+        assert_equal(
+            tracker.shards_destroyed.load[ordering=Ordering.acquire](), 2
+        )
+
+    # B. Single-shard HttpServer.serve_listener invokes svc.on_shard_shutdown(io)
+    def _single_entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        var tracker = _LifecycleTracker()
+        var make = _ShardLocalMakeService(
+            Pointer(to=tracker).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        var svc = make.make_service(0)
+        var srv = HttpServer(ServerConfig())
+        var dc = DateCache()
+        var listener = TcpListener.bind(io, SockAddr.localhost(0))
+        var addr = listener.local_addr()
+        var stop_src = StopSource()
+        var tok = stop_src.token()
+        var grp = IoGroup.for_io(io)
+        grp.spawn(
+            io,
+            _SingleShardSrvArg(
+                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                listener^,
+                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                tok,
+            ),
+            _single_shard_srv_entry,
+            usable_stack_bytes=256 * 1024,
+        )
+
+        var c = TcpStream.connect(io, addr)
+        with c^.closing(io) as client:
+            _ = client[].send_all(
+                io,
+                "GET /single HTTP/1.1\r\nHost: localhost\r\nConnection:"
+                " close\r\n\r\n".as_bytes(),
+            )
+            var out = List[UInt8]()
+            var buf = List[UInt8](capacity=512)
+            buf.resize(512, UInt8(0))
+            while True:
+                var n = client[].read(io, Span(buf))
+                if n <= 0:
+                    break
+                for i in range(n):
+                    out.append(buf[i])
+            var wire = String(from_utf8_lossy=Span(out))
+            assert_true(Bool(wire.find("shard=0,")))
+
+        _ = stop_src.request_stop(io.worker())
+        _ = grp^.wait_all(io)
+
+        # on_shard_shutdown fired before svc is dropped, with 0 in-flight requests!
+        assert_equal(
+            tracker.shutdown_called.load[ordering=Ordering.acquire](), 1
+        )
+        assert_equal(
+            tracker.shutdown_zero_inflight_ok.load[ordering=Ordering.acquire](),
+            1,
+        )
+        assert_equal(
+            tracker.shards_destroyed.load[ordering=Ordering.acquire](), 0
+        )
+        _ = svc^
+        assert_equal(
+            tracker.shards_destroyed.load[ordering=Ordering.acquire](), 1
+        )
+        assert_equal(
+            tracker.shutdown_before_deinit_ok.load[ordering=Ordering.acquire](),
+            1,
+        )
+        _ = srv^
+        _ = dc^
+        _ = tok^
+        _ = make^
+        return True
+
+    assert_true(sim_run(_single_entry, seed=45, strict_fds=True).into_value())
 
 
 def main() raises:

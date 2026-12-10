@@ -1,16 +1,37 @@
 """Tests for HTTP/1.1 `101 Switching Protocols`, `CONNECT` tunnel, `UpgradedIo`, prebuf draining, `into_split`/`reunite`, and linear `Closing*` guards."""
 
+from std.collections import Array
 from std.memory import MutPointer, Pointer
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
-from perno import sim_run
+from perno import (
+    Duration,
+    FiberIo,
+    IoError,
+    IoGroup,
+    RuntimeConfig,
+    SockAddr,
+    StopSource,
+    StopToken,
+    TcpListener,
+    TcpStream,
+    sim_run,
+)
 from perno.bytes import Bytes
-from perno.core.stop import StopSource, StopToken
-from perno.core.traits import Send
-from perno.io.tcp import SockAddr, TcpListener, TcpStream
-from perno.io.traits import Io, IoGroup
-from perno.sched.runtime import FiberIo, SimProactor
 from perno.service import Service
+from perno.spi import (
+    AsyncClose,
+    AsyncWriteVectored,
+    Io,
+    Proactor,
+    Runtime,
+    Send,
+    SimProactor,
+    SplittableStream,
+    with_default_runtime,
+)
+from perno.sched import RuntimeApp
+from perno_tls import MaybeTlsStream
 
 from perno_http.body import Body
 from perno_http.date_cache import DateCache
@@ -82,7 +103,7 @@ struct _EchoUpgradeHandler(Copyable, Deinitable, Movable, UpgradeHandler):
         _ = resp^
         _ = stop_token
         if self.split_mode:
-            var rh, wh = upgraded^.into_split()
+            var rh, wh = upgraded^.into_split(io)
             var buf = List[UInt8](capacity=256)
             buf.resize(256, UInt8(0))
             var n = rh.read(io, Span(buf))
@@ -273,6 +294,213 @@ def test_h1_connect_tunnel_split_and_reunite() raises:
         _ = tok^
 
     _ = sim_run(_entry, seed=21, strict_fds=True)
+
+
+struct _HoldOpenArg(Deinitable, Movable):
+    var listener: TcpListener
+    var stop_tok: StopToken
+
+    def __init__(out self, var listener: TcpListener, stop_tok: StopToken):
+        self.listener = listener^
+        self.stop_tok = stop_tok.copy()
+
+    def into_listener(deinit self) -> TcpListener:
+        return self.listener^
+
+
+def _hold_open_peer[I: Io](mut sio: I, var a: _HoldOpenArg) raises:
+    var tok = a.stop_tok.copy()
+    var l = a^.into_listener()
+    with l^.closing(sio) as lh:
+        while not tok.stop_requested():
+            var conn: TcpStream
+            try:
+                conn = lh[].accept_resilient(sio, tok)
+            except:
+                break
+            with conn^.closing(sio) as ch:
+                var tmp = Array[UInt8, 16](fill=UInt8(0))
+                try:
+                    _ = ch[].read_with(sio, Span(tmp), None, tok)
+                except:
+                    pass
+
+
+struct _DelayedStopArg(Deinitable, Movable):
+    var ss: MutPointer[StopSource, MutUntrackedOrigin]
+    var delay_ms: Int
+
+    def __init__(
+        out self, ss: MutPointer[StopSource, MutUntrackedOrigin], delay_ms: Int
+    ):
+        self.ss = ss
+        self.delay_ms = delay_ms
+
+
+def _delayed_stop_fiber[I: Io](mut io: I, var a: _DelayedStopArg) raises:
+    try:
+        io.sleep(Duration.ms(a.delay_ms))
+    except:
+        pass
+    _ = a.ss[].request_stop(io.worker())
+
+
+def _run_upgraded_read_with_suite[I: Io](mut io: I) raises:
+    comptime assert conforms_to(UpgradedIo, SplittableStream)
+    comptime assert conforms_to(UpgradedIo, AsyncClose)
+    comptime assert conforms_to(UpgradedIo, AsyncWriteVectored)
+
+    var listener = TcpListener.bind(io, SockAddr.loopback(0))
+    var addr = listener.local_addr()
+    var srv_stop = StopSource()
+    var srv_tok = srv_stop.token()
+    var grp = IoGroup.for_io(io)
+    grp.spawn(
+        io,
+        _HoldOpenArg(listener^, srv_tok),
+        _hold_open_peer[I],
+        usable_stack_bytes=128 * 1024,
+    )
+
+    # 1. UpgradedIo.read_with: prebuf -> TIMED_OUT -> mid-flight STOPPED -> pre-requested STOPPED
+    var tcp1 = TcpStream.connect(io, addr)
+    var u1 = UpgradedIo(
+        MaybeTlsStream[TcpStream].plain(tcp1^),
+        Bytes.from_static("PREBUF"),
+    )
+    var buf = Array[UInt8, 32](fill=UInt8(0))
+    var n_pre = u1.read_with(io, Span(buf), Optional(Duration.ms(1)))
+    assert_equal(n_pre, 6)
+    assert_equal(String(from_utf8_lossy=Span(buf)[0:6]), "PREBUF")
+
+    var timed_out = False
+    try:
+        _ = u1.read_with(io, Span(buf), Optional(Duration.ms(15)))
+    except err:
+        timed_out = err == IoError.TIMED_OUT
+    assert_true(timed_out, "UpgradedIo.read_with must raise IoError.TIMED_OUT")
+
+    var read_stop1 = StopSource()
+    var rtok1 = read_stop1.token()
+    var stop_grp1 = IoGroup.for_io(io)
+    stop_grp1.spawn(
+        io,
+        _DelayedStopArg(
+            Pointer(to=read_stop1).unsafe_origin_cast[MutUntrackedOrigin](), 10
+        ),
+        _delayed_stop_fiber[I],
+        usable_stack_bytes=64 * 1024,
+    )
+    var got_stopped1 = False
+    try:
+        _ = u1.read_with(io, Span(buf), Optional(Duration.secs(5)), rtok1)
+    except err:
+        got_stopped1 = err == IoError.STOPPED
+    assert_true(
+        got_stopped1,
+        "UpgradedIo.read_with must raise IoError.STOPPED mid-flight",
+    )
+    _ = stop_grp1^.wait_all(io)
+
+    # Pre-requested stop raises STOPPED immediately
+    var got_pre_stop1 = False
+    try:
+        _ = u1.read_with(io, Span(buf), Optional(Duration.secs(5)), rtok1)
+    except err:
+        got_pre_stop1 = err == IoError.STOPPED
+    assert_true(got_pre_stop1)
+    _ = rtok1^
+    _ = read_stop1^
+    u1^.close(io)
+
+    # 2. UpgradedReadHalf.read_with via UpgradedIo.into_split(io): prebuf -> TIMED_OUT -> STOPPED
+    var tcp2 = TcpStream.connect(io, addr)
+    var u2 = UpgradedIo(
+        MaybeTlsStream[TcpStream].plain(tcp2^),
+        Bytes.from_static("HALF"),
+    )
+    var rh, wh = u2^.into_split(io)
+    var n_hpre = rh.read_with(io, Span(buf), Optional(Duration.ms(1)))
+    assert_equal(n_hpre, 4)
+    assert_equal(String(from_utf8_lossy=Span(buf)[0:4]), "HALF")
+
+    var half_timed_out = False
+    try:
+        _ = rh.read_with(io, Span(buf), Optional(Duration.ms(15)))
+    except err:
+        half_timed_out = err == IoError.TIMED_OUT
+    assert_true(
+        half_timed_out,
+        "UpgradedReadHalf.read_with must raise IoError.TIMED_OUT",
+    )
+
+    var read_stop2 = StopSource()
+    var rtok2 = read_stop2.token()
+    var stop_grp2 = IoGroup.for_io(io)
+    stop_grp2.spawn(
+        io,
+        _DelayedStopArg(
+            Pointer(to=read_stop2).unsafe_origin_cast[MutUntrackedOrigin](), 10
+        ),
+        _delayed_stop_fiber[I],
+        usable_stack_bytes=64 * 1024,
+    )
+    var half_stopped = False
+    try:
+        _ = rh.read_with(io, Span(buf), Optional(Duration.secs(5)), rtok2)
+    except err:
+        half_stopped = err == IoError.STOPPED
+    assert_true(
+        half_stopped,
+        "UpgradedReadHalf.read_with must raise IoError.STOPPED mid-flight",
+    )
+    _ = stop_grp2^.wait_all(io)
+    _ = rtok2^
+    _ = read_stop2^
+    rh^.close(io)
+    wh^.close(io)
+
+    # 3. Error path on into_split(io) when stream has an invalid FD (zero FD leak)
+    var u3 = UpgradedIo(MaybeTlsStream[TcpStream].plain(TcpStream(Int32(-1))))
+    var got_badf = False
+    try:
+        var r3, w3 = u3^.into_split(io)
+        r3^.abort(io)
+        w3^.abort(io)
+    except err:
+        got_badf = err == IoError.BADF
+    assert_true(got_badf)
+
+    _ = srv_stop.request_stop(io.worker())
+    _ = grp^.wait_all(io)
+    _ = srv_tok^
+    _ = srv_stop^
+
+
+def test_upgraded_io_read_with_prebuf_timeout_stop_and_split_dst() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises:
+        _run_upgraded_read_with_suite(io)
+
+    _ = sim_run(_entry, seed=22, strict_fds=True)
+
+
+struct _LiveUpgradeApp(RuntimeApp):
+    comptime Result = Bool
+
+    def __init__(out self):
+        pass
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
+        def _entry(mut io: FiberIo[P]) raises -> Bool:
+            _run_upgraded_read_with_suite(io)
+            return True
+
+        return rt.run_fiber(_entry)
+
+
+def test_upgraded_io_read_with_live_tcp_timeout_and_stop() raises:
+    var app = _LiveUpgradeApp()
+    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
 
 
 def main() raises:

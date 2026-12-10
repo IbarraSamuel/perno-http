@@ -2,9 +2,9 @@
 
 from std.memory import ArcPointer
 
-from perno.core.traits import Send
-from perno.io.tcp import SockAddr
-from perno_tls.session import TlsConnectionInfo
+from perno import SockAddr
+from perno.spi import Send
+from perno_tls import TlsConnectionInfo
 
 
 struct ConnectionInfo(

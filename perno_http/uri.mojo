@@ -3,7 +3,7 @@
 from std.collections import Span
 
 from perno.bytes import Bytes, BytesMut
-from perno.core.traits import Send
+from perno.spi import Send
 from perno_http.error import HttpError, HttpErrorCode
 
 

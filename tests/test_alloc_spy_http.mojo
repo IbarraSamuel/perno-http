@@ -30,6 +30,7 @@ from perno.sched import RuntimeApp
 from perno.spi import Proactor, Runtime, with_default_runtime
 from perno_tls import (
     CertKeyPair,
+    MaybeTlsStream,
     RootCertStore,
     SessionCacheConfig,
     SessionCacheMode,
@@ -55,9 +56,12 @@ from perno_http import (
     Response,
     ServerConfig,
     StatusCode,
+    UpgradedIo,
     Uri,
     http_service_fn,
 )
+from perno_http.slab import ConnReadSlab
+from perno_http.spi import H1Parser
 from tests.support.alloc_spy_guard import AllocSpy
 from tests.support.test_certs import (
     CA_CERT_PEM,
@@ -648,6 +652,143 @@ def _run_tls_h2[
     return rt.run_fiber(_entry)
 
 
+def _run_upgraded_io_split_and_h1_batch_parse[
+    P: Proactor
+](
+    mut rt: Runtime[P],
+    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+) raises -> Bool:
+    def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
+        # 1. UpgradedIo.into_split(io) + read_with/write_with + reunite() == 0 allocs
+        var listener = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr = listener.local_addr()
+        var cli = TcpStream.connect(io, addr)
+        var srv = listener.accept(io)
+        listener^.close(io)
+
+        var upg = UpgradedIo(MaybeTlsStream[TcpStream].plain(srv^), Bytes())
+        var ping = Bytes.from_static("ping")
+        var pong = Bytes.from_static("pong")
+        var rx_srv = Array[UInt8, 16](fill=UInt8(0))
+        var rx_cli = Array[UInt8, 16](fill=UInt8(0))
+        var tmo = Optional(Duration.secs(2))
+
+        for _ in range(16):
+            var r_half, w_half = upg^.into_split(io)
+            _ = cli.send_all(io, ping.as_span())
+            var n1 = r_half.read_with(io, Span(rx_srv), tmo, StopToken())
+            assert_equal(n1, 4)
+            var n2 = w_half.write_with(io, pong.as_span(), tmo, StopToken())
+            assert_equal(n2, 4)
+            var n3 = cli.read(io, Span(rx_cli))
+            assert_equal(n3, 4)
+            upg = r_half^.reunite(w_half^)
+
+        if spy_ptr[].active:
+            spy_ptr[].reset()
+
+        for _ in range(200):
+            var r_half, w_half = upg^.into_split(io)
+            _ = cli.send_all(io, ping.as_span())
+            var n1 = r_half.read_with(io, Span(rx_srv), tmo, StopToken())
+            assert_equal(n1, 4)
+            var n2 = w_half.write_with(io, pong.as_span(), tmo, StopToken())
+            assert_equal(n2, 4)
+            var n3 = cli.read(io, Span(rx_cli))
+            assert_equal(n3, 4)
+            upg = r_half^.reunite(w_half^)
+
+        if spy_ptr[].active:
+            var cnt = spy_ptr[].count()
+            var tcnt = spy_ptr[].thread_count()
+            if cnt != UInt64(0) or tcnt != UInt64(0):
+                spy_ptr[].dump_recent()
+            assert_equal(
+                cnt,
+                UInt64(0),
+                (
+                    "UpgradedIo.into_split/reunite + read_with/write_with must"
+                    " hit 0 allocs"
+                ),
+            )
+            assert_equal(tcnt, UInt64(0))
+
+        upg^.close(io)
+        cli^.close(io)
+
+        # 2. H1Parser.parse_head batched-refcount slab path == 0 allocs
+        var slab = ConnReadSlab(slab_size=16384, min_read_chunk=4096)
+        var parser = H1Parser()
+        var hdrs = HeaderMap()
+        var raw_req = Bytes.from_static(
+            "GET /api/v1/items?limit=25 HTTP/1.1\r\n"
+            "Host: example.com\r\n"
+            "User-Agent: perno-bench/1.0\r\n"
+            "Accept: application/json\r\n"
+            "Accept-Encoding: gzip, br\r\n"
+            "Connection: keep-alive\r\n"
+            "X-Request-Id: req-123456\r\n"
+            "X-Trace-Id: trace-987654\r\n"
+            "Cache-Control: no-cache\r\n\r\n"
+        )
+        var raw_len = len(raw_req)
+
+        for _ in range(16):
+            slab.prepare_read(raw_len)
+            slab.writable_span().unsafe_subspan(
+                offset=0, length=raw_len
+            ).copy_from(raw_req.as_span())
+            slab.commit_read(raw_len)
+            var parsed = parser.parse_head(slab, hdrs, is_eof=False)
+            assert_true(Bool(parsed))
+            var head = parsed.unsafe_take()
+            assert_equal(len(hdrs), 8)
+            _ = head^
+            hdrs.clear()
+            parser.reset_for_request()
+            assert_equal(slab.readable_len(), 0)
+
+        if spy_ptr[].active:
+            spy_ptr[].reset()
+
+        for _ in range(_MEASURED_ROUNDS):
+            slab.prepare_read(raw_len)
+            slab.writable_span().unsafe_subspan(
+                offset=0, length=raw_len
+            ).copy_from(raw_req.as_span())
+            slab.commit_read(raw_len)
+            var parsed = parser.parse_head(slab, hdrs, is_eof=False)
+            assert_true(Bool(parsed))
+            var head = parsed.unsafe_take()
+            assert_equal(len(hdrs), 8)
+            _ = head^
+            hdrs.clear()
+            parser.reset_for_request()
+            assert_equal(slab.readable_len(), 0)
+
+        if spy_ptr[].active:
+            var cnt2 = spy_ptr[].count()
+            var tcnt2 = spy_ptr[].thread_count()
+            if cnt2 != UInt64(0) or tcnt2 != UInt64(0):
+                spy_ptr[].dump_recent()
+            assert_equal(
+                cnt2,
+                UInt64(0),
+                (
+                    "H1Parser.parse_head batched-refcount slab loop must hit 0"
+                    " allocs"
+                ),
+            )
+            assert_equal(tcnt2, UInt64(0))
+
+        _ = hdrs^
+        _ = slab^
+        _ = parser^
+        return True
+
+    return rt.run_fiber(_entry)
+
+
 struct _HttpAllocSpyApp(RuntimeApp):
     comptime Result = Bool
     var mode: Int
@@ -670,7 +811,9 @@ struct _HttpAllocSpyApp(RuntimeApp):
             return _run_plain_h2c_multiplexed[P](rt, self.spy_ptr)
         elif self.mode == 3:
             return _run_tls_h1[P](rt, self.spy_ptr)
-        return _run_tls_h2[P](rt, self.spy_ptr)
+        elif self.mode == 4:
+            return _run_tls_h2[P](rt, self.spy_ptr)
+        return _run_upgraded_io_split_and_h1_batch_parse[P](rt, self.spy_ptr)
 
 
 def test_alloc_spy_plain_h1_keepalive() raises:
@@ -709,6 +852,14 @@ def test_alloc_spy_tls13_h2() raises:
     var spy = AllocSpy()
     var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
     var app = _HttpAllocSpyApp(4, spy_ptr)
+    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
+    _ = spy
+
+
+def test_alloc_spy_upgraded_io_into_split_and_h1_batch_parse() raises:
+    var spy = AllocSpy()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var app = _HttpAllocSpyApp(5, spy_ptr)
     assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = spy
 

@@ -550,7 +550,7 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno" dist-conda
           git clone https://github.com/IbarraSamuel/perno.git "$RUNNER_TEMP/_perno"
-          git -C "$RUNNER_TEMP/_perno" checkout 7b0374142c1a7d0bf10e8ba499be10255121609c
+          git -C "$RUNNER_TEMP/_perno" checkout aca6966def4e3e5d5613662d4c16ad4d9c158033
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno/conda.recipe/recipe.yaml" \
@@ -562,7 +562,7 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno_tls"
           git clone https://github.com/IbarraSamuel/perno-tls.git "$RUNNER_TEMP/_perno_tls"
-          git -C "$RUNNER_TEMP/_perno_tls" checkout 13a161b5caffe2fdbd5b0392b475b45c5890d1da
+          git -C "$RUNNER_TEMP/_perno_tls" checkout 3739cfa18f4d1de59d28c045768825e846f0aeb6
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-tls" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno_tls/conda.recipe/recipe.yaml" \

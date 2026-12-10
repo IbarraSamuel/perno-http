@@ -5,7 +5,7 @@ from std.memory import MaybeUninit, MutPointer, Pointer
 from std.sys import size_of
 
 from perno.bytes import Bytes
-from perno.core.traits import Send
+from perno.spi import Send
 from perno_http._compat import forget_deinit
 from perno_http.error import HttpError, HttpErrorCode
 from perno_http.spi.simd_scan import (

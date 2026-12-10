@@ -3,20 +3,27 @@
 from std.collections import Span
 from std.memory import MutPointer, Pointer
 
+from perno import Duration, IoError, SockAddr, StopToken, TcpStream
 from perno.bytes import BufChain, Bytes
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.stop import StopToken
-from perno.io.stream import AsyncRead, AsyncWrite
-from perno.io.tcp import OwnedReadHalf, OwnedWriteHalf, TcpStream
-from perno.io.traits import Io
-from perno_tls.error import TlsError, TlsErrorContext
-from perno_tls.maybe_tls import (
+from perno.spi import (
+    AsyncClose,
+    AsyncRead,
+    AsyncWrite,
+    AsyncWriteVectored,
+    Io,
+    OwnedReadHalf,
+    OwnedWriteHalf,
+    SplittableStream,
+    iovec,
+)
+from perno_tls import (
     MaybeTlsReadHalf,
     MaybeTlsStream,
     MaybeTlsWriteHalf,
+    TlsConnectionInfo,
+    TlsError,
+    TlsErrorContext,
 )
-from perno_tls.session import TlsConnectionInfo
 
 
 # ===-----------------------------------------------------------------------===#
@@ -24,13 +31,25 @@ from perno_tls.session import TlsConnectionInfo
 # ===-----------------------------------------------------------------------===#
 
 
-struct UpgradedIo(AsyncRead, AsyncWrite, Deinitable, Movable):
+struct UpgradedIo(
+    AsyncClose,
+    AsyncRead,
+    AsyncWrite,
+    AsyncWriteVectored,
+    Deinitable,
+    Movable,
+    SplittableStream,
+):
     """Raw bidirectional stream returned after HTTP/1.1 `101 Switching Protocols` or `CONNECT`.
 
     Drains any already-buffered bytes (`prebuf` from `ConnReadSlab`) before
     reading from the underlying `MaybeTlsStream[TcpStream]`, and supports
-    `into_split()` / `reunite()` plus linear `ClosingUpgradedIo`.
+    `into_split(io)` / `reunite()`, `read_with`/`write_with`, plus linear
+    `ClosingUpgradedIo`.
     """
+
+    comptime ReadHalf = UpgradedReadHalf
+    comptime WriteHalf = UpgradedWriteHalf
 
     var stream: MaybeTlsStream[TcpStream]
     var prebuf: Bytes
@@ -77,6 +96,26 @@ struct UpgradedIo(AsyncRead, AsyncWrite, Deinitable, Movable):
     def connection_info(self) raises TlsError -> Optional[TlsConnectionInfo]:
         return self.stream.connection_info()
 
+    @inline(.always)
+    def fd(self) -> Int32:
+        return self.stream.fd()
+
+    @inline(.always)
+    def peer_addr[I: Io](self, mut io: I) raises IoError -> SockAddr:
+        return self.stream.peer_addr(io)
+
+    @inline(.always)
+    def local_addr[I: Io](self, mut io: I) raises IoError -> SockAddr:
+        return self.stream.local_addr(io)
+
+    @inline(.always)
+    def is_read_eof(self) -> Bool:
+        return len(self.prebuf) == 0 and self.stream.is_read_eof()
+
+    @inline(.always)
+    def set_io_timeout(mut self, timeout: Optional[Duration]):
+        self.stream.set_io_timeout(timeout)
+
     def read[
         I: Io
     ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
@@ -93,11 +132,49 @@ struct UpgradedIo(AsyncRead, AsyncWrite, Deinitable, Movable):
             return take
         return self.stream.read(io, buf)
 
+    def read_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        """Reads prebuffered bytes first, then reads from the underlying transport with `timeout` and `stop_token`.
+        """
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        var dst_len = len(buf)
+        if dst_len == 0:
+            return 0
+        var pre_len = len(self.prebuf)
+        if pre_len > 0:
+            var take = pre_len if pre_len <= dst_len else dst_len
+            buf.unsafe_subspan(offset=0, length=take).copy_from(
+                self.prebuf.as_span().unsafe_subspan(offset=0, length=take)
+            )
+            self.prebuf.advance(take)
+            return take
+        return self.stream.read_with(io, buf, timeout, stop_token)
+
     @inline(.always)
     def write[
         I: Io
     ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
         return self.stream.write(io, data)
+
+    @inline(.always)
+    def write_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self.stream.write_with(io, data, timeout, stop_token)
 
     @inline(.always)
     def write_all[
@@ -112,7 +189,31 @@ struct UpgradedIo(AsyncRead, AsyncWrite, Deinitable, Movable):
         self.stream.write_all(io, data, timeout, stop_token)
 
     @inline(.always)
+    def write_vectored[
+        I: Io
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        return self.stream.write_vectored(io, iovs)
+
+    @inline(.always)
     def write_chain[
+        I: Io
+    ](mut self, mut io: I, mut chain: BufChain) raises IoError -> Int:
+        return self.stream.write_chain(io, chain)
+
+    @inline(.always)
+    def write_chain[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration],
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self.stream.write_chain_with(io, chain, timeout, stop_token)
+
+    @inline(.always)
+    def write_chain_with[
         I: Io
     ](
         mut self,
@@ -121,7 +222,7 @@ struct UpgradedIo(AsyncRead, AsyncWrite, Deinitable, Movable):
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
     ) raises IoError -> Int:
-        return self.stream.write_chain(io, chain, timeout, stop_token)
+        return self.stream.write_chain_with(io, chain, timeout, stop_token)
 
     @inline(.always)
     def flush[I: Io](mut self, mut io: I) raises IoError:
@@ -131,21 +232,27 @@ struct UpgradedIo(AsyncRead, AsyncWrite, Deinitable, Movable):
     def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
         self.stream.shutdown_write(io)
 
-    def into_split(
-        deinit self,
-    ) raises TlsError -> Tuple[UpgradedReadHalf, UpgradedWriteHalf]:
-        var r_half, w_half = self.stream^.into_split()
+    def into_split[
+        I: Io
+    ](deinit self, mut io: I) raises IoError -> Tuple[
+        UpgradedReadHalf, UpgradedWriteHalf
+    ]:
+        """Splits into independent owned read/write halves via `SplittableStream` (`alloc_spy == 0`).
+        """
+        var r_half, w_half = self.stream^.into_split(io)
         return (
             UpgradedReadHalf(r_half^, self.prebuf^),
             UpgradedWriteHalf(w_half^),
         )
 
     @inline(.always)
+    def close[I: Io](deinit self, mut io: I) raises IoError:
+        self.stream^.close(io)
+
+    @inline(.always)
     def close[
         I: Io
-    ](
-        deinit self, mut io: I, close_timeout: Optional[Duration] = None
-    ) raises IoError:
+    ](deinit self, mut io: I, close_timeout: Optional[Duration]) raises IoError:
         self.stream^.close(io, close_timeout)
 
     @inline(.always)
@@ -166,7 +273,7 @@ struct UpgradedIo(AsyncRead, AsyncWrite, Deinitable, Movable):
 # ===-----------------------------------------------------------------------===#
 
 
-struct UpgradedReadHalf(AsyncRead, Deinitable, Movable):
+struct UpgradedReadHalf(AsyncClose, AsyncRead, Deinitable, Movable):
     """Read half of a split `UpgradedIo`, draining `prebuf` before `MaybeTlsReadHalf`.
     """
 
@@ -201,6 +308,14 @@ struct UpgradedReadHalf(AsyncRead, Deinitable, Movable):
     def last_tls_error(self) -> TlsError:
         return self._half.last_tls_error()
 
+    @inline(.always)
+    def is_read_eof(self) -> Bool:
+        return len(self.prebuf) == 0 and self._half.is_read_eof()
+
+    @inline(.always)
+    def set_io_timeout(mut self, timeout: Optional[Duration]):
+        self._half.set_io_timeout(timeout)
+
     def read[
         I: Io
     ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
@@ -216,6 +331,32 @@ struct UpgradedReadHalf(AsyncRead, Deinitable, Movable):
             self.prebuf.advance(take)
             return take
         return self._half.read(io, buf)
+
+    def read_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        """Reads prebuffered bytes first, then reads from the split read half with `timeout` and `stop_token`.
+        """
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        var dst_len = len(buf)
+        if dst_len == 0:
+            return 0
+        var pre_len = len(self.prebuf)
+        if pre_len > 0:
+            var take = pre_len if pre_len <= dst_len else dst_len
+            buf.unsafe_subspan(offset=0, length=take).copy_from(
+                self.prebuf.as_span().unsafe_subspan(offset=0, length=take)
+            )
+            self.prebuf.advance(take)
+            return take
+        return self._half.read_with(io, buf, timeout, stop_token)
 
     @inline(.always)
     def into_parts(
@@ -248,7 +389,9 @@ struct UpgradedReadHalf(AsyncRead, Deinitable, Movable):
         return ClosingUpgradedReadHalf[io_origin=io_origin, I=I](self^, io)
 
 
-struct UpgradedWriteHalf(AsyncWrite, Deinitable, Movable):
+struct UpgradedWriteHalf(
+    AsyncClose, AsyncWrite, AsyncWriteVectored, Deinitable, Movable
+):
     """Write half of a split `UpgradedIo`."""
 
     var _half: MaybeTlsWriteHalf[OwnedReadHalf, OwnedWriteHalf]
@@ -274,10 +417,26 @@ struct UpgradedWriteHalf(AsyncWrite, Deinitable, Movable):
         return self._half.last_tls_error()
 
     @inline(.always)
+    def set_io_timeout(mut self, timeout: Optional[Duration]):
+        self._half.set_io_timeout(timeout)
+
+    @inline(.always)
     def write[
         I: Io
     ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
         return self._half.write(io, data)
+
+    @inline(.always)
+    def write_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._half.write_with(io, data, timeout, stop_token)
 
     @inline(.always)
     def write_all[
@@ -292,7 +451,31 @@ struct UpgradedWriteHalf(AsyncWrite, Deinitable, Movable):
         self._half.write_all(io, data, timeout, stop_token)
 
     @inline(.always)
+    def write_vectored[
+        I: Io
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        return self._half.write_vectored(io, iovs)
+
+    @inline(.always)
     def write_chain[
+        I: Io
+    ](mut self, mut io: I, mut chain: BufChain) raises IoError -> Int:
+        return self._half.write_chain(io, chain)
+
+    @inline(.always)
+    def write_chain[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration],
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._half.write_chain_with(io, chain, timeout, stop_token)
+
+    @inline(.always)
+    def write_chain_with[
         I: Io
     ](
         mut self,
@@ -301,7 +484,7 @@ struct UpgradedWriteHalf(AsyncWrite, Deinitable, Movable):
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
     ) raises IoError -> Int:
-        return self._half.write_chain(io, chain, timeout, stop_token)
+        return self._half.write_chain_with(io, chain, timeout, stop_token)
 
     @inline(.always)
     def flush[I: Io](mut self, mut io: I) raises IoError:
@@ -379,10 +562,34 @@ struct UpgradedIoHandle[origin: MutOrigin](TrivialRegisterPassable):
         return self._ptr[].read(io, buf)
 
     @inline(.always)
+    def read_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].read_with(io, buf, timeout, stop_token)
+
+    @inline(.always)
     def write[
         I: Io
     ](self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
         return self._ptr[].write(io, data)
+
+    @inline(.always)
+    def write_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_with(io, data, timeout, stop_token)
 
     @inline(.always)
     def write_all[
@@ -397,6 +604,12 @@ struct UpgradedIoHandle[origin: MutOrigin](TrivialRegisterPassable):
         self._ptr[].write_all(io, data, timeout, stop_token)
 
     @inline(.always)
+    def write_vectored[
+        I: Io
+    ](self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        return self._ptr[].write_vectored(io, iovs)
+
+    @inline(.always)
     def write_chain[
         I: Io
     ](
@@ -406,7 +619,19 @@ struct UpgradedIoHandle[origin: MutOrigin](TrivialRegisterPassable):
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
     ) raises IoError -> Int:
-        return self._ptr[].write_chain(io, chain, timeout, stop_token)
+        return self._ptr[].write_chain_with(io, chain, timeout, stop_token)
+
+    @inline(.always)
+    def write_chain_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_chain_with(io, chain, timeout, stop_token)
 
     @inline(.always)
     def flush[I: Io](self, mut io: I) raises IoError:
@@ -496,6 +721,18 @@ struct UpgradedReadHalfHandle[origin: MutOrigin](TrivialRegisterPassable):
     ](self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
         return self._ptr[].read(io, buf)
 
+    @inline(.always)
+    def read_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].read_with(io, buf, timeout, stop_token)
+
 
 struct UpgradedWriteHalfHandle[origin: MutOrigin](TrivialRegisterPassable):
     var _ptr: MutPointer[UpgradedWriteHalf, Self.origin]
@@ -523,6 +760,18 @@ struct UpgradedWriteHalfHandle[origin: MutOrigin](TrivialRegisterPassable):
         return self._ptr[].write(io, data)
 
     @inline(.always)
+    def write_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_with(io, data, timeout, stop_token)
+
+    @inline(.always)
     def write_all[
         I: Io
     ](
@@ -535,6 +784,12 @@ struct UpgradedWriteHalfHandle[origin: MutOrigin](TrivialRegisterPassable):
         self._ptr[].write_all(io, data, timeout, stop_token)
 
     @inline(.always)
+    def write_vectored[
+        I: Io
+    ](self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        return self._ptr[].write_vectored(io, iovs)
+
+    @inline(.always)
     def write_chain[
         I: Io
     ](
@@ -544,7 +799,19 @@ struct UpgradedWriteHalfHandle[origin: MutOrigin](TrivialRegisterPassable):
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
     ) raises IoError -> Int:
-        return self._ptr[].write_chain(io, chain, timeout, stop_token)
+        return self._ptr[].write_chain_with(io, chain, timeout, stop_token)
+
+    @inline(.always)
+    def write_chain_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_chain_with(io, chain, timeout, stop_token)
 
     @inline(.always)
     def flush[I: Io](self, mut io: I) raises IoError:

@@ -12,6 +12,7 @@ from perno_http.date_cache import (
 )
 from perno_http.headers import validate_header_name, validate_header_value
 from perno_http.server import HTTP_DEFAULT_FIBER_STACK_BYTES
+from perno_http.server_config import NoopUpgradeHandler
 from perno_http.spi.h1_codec import H1Encoder, H1Head, H1Limits, H1Parser
 from perno_http.spi.h2_codec import (
     H2Codec,

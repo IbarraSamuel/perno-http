@@ -60,7 +60,7 @@ def main():
 
 ## 3. HTTP/2 Server Driver Highlights
 
-- **Duplex split (`into_split()`):** Splits `MaybeTlsStream[TcpStream]` into `(MaybeTlsReadHalf, MaybeTlsWriteHalf)`.
+- **Duplex split (`into_split(io)`):** Splits `MaybeTlsStream[TcpStream]` into `(MaybeTlsReadHalf, MaybeTlsWriteHalf)`.
 - **Dual-ring control-priority writer:** A dedicated writer fiber drains a control ring (`SETTINGS` ACK, `PING` ACK, `WINDOW_UPDATE`, `RST_STREAM`, `GOAWAY`) strictly ahead of the bounded `HEADERS`/`DATA` ring, preventing flow-control or reader/writer deadlocks.
 - **Two-phase `GOAWAY` drain:** On `StopToken`, emits `GOAWAY(last_stream_id=0x7FFFFFFF, NO_ERROR)` + `PING(shutdown)`, waits for `PING` ACK or `goaway_grace_ns`, then sends `GOAWAY(last_stream_id=max_accepted)` and drains in-flight streams.
 
@@ -71,5 +71,5 @@ def main():
 When an HTTP/1.1 handler returns `101 Switching Protocols` or `2xx` to `CONNECT`, `HttpServer` flushes the response headers, stops pipelining, and passes `UpgradedIo` to `UpgradeHandler.on_upgrade`:
 
 - `UpgradedIo.read(io, buf)` drains any parser-buffered trailing bytes (`prebuf`) first before reading from `MaybeTlsStream[TcpStream]`.
-- Supports `into_split() -> (UpgradedReadHalf, UpgradedWriteHalf)`, `reunite()`, and linear `ClosingUpgradedIo` / `ClosingUpgradedReadHalf` / `ClosingUpgradedWriteHalf` guards.
+- Supports `into_split(io) -> (UpgradedReadHalf, UpgradedWriteHalf)`, `read_with`/`write_with`, `reunite()`, and linear `ClosingUpgradedIo` / `ClosingUpgradedReadHalf` / `ClosingUpgradedWriteHalf` guards.
 - See [`examples/upgrade_tunnel.mojo`](../examples/upgrade_tunnel.mojo).

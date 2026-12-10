@@ -1,7 +1,7 @@
 """HTTP `Request` and `RequestBuilder` primitives."""
 
 from perno.bytes import Bytes
-from perno.core.traits import Send
+from perno.spi import Send
 from perno_http.body import Body
 from perno_http.connection_info import ArcConnectionInfo
 from perno_http.error import HttpError

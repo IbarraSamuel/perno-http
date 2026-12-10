@@ -10,6 +10,14 @@ from std.collections import MutSpan, Span
 from std.memory import ImmPointer, MutPointer, pack_bits
 from std.sys.info import simd_width_of
 
+from perno.bytes import (
+    ascii_to_lower as _bytes_ascii_to_lower,
+    ascii_to_lower_in_place as _bytes_ascii_to_lower_in_place,
+    find_crlf as _bytes_find_crlf,
+    find_crlf_crlf as _bytes_find_crlf_crlf,
+    memchr as _bytes_memchr,
+)
+
 
 comptime SIMD_WIDTH: Int = simd_width_of[DType.uint8]()
 comptime H2_CLIENT_PREFACE: StaticString = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -122,33 +130,10 @@ def _ascii_lower_scalar(b: UInt8) -> UInt8:
     return b
 
 
+@inline(.always)
 def find_byte(data: Span[UInt8, _], needle: UInt8) -> Int:
     """SIMD scan returning the first index of `needle` in `data`, or `-1`."""
-    var n = len(data)
-    if n == 0:
-        return -1
-    var ptr = (
-        data.unsafe_ptr()
-        .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
-    )
-    comptime w = SIMD_WIDTH
-    var target = SIMD[DType.uint8, w](needle)
-    var i = 0
-    while i + w <= n:
-        var chunk = ptr.unsafe_load[width=w, invariant=True](i)
-        var bits = pack_bits(chunk.eq(target))
-        if bits != 0:
-            keep(data)
-            return i + Int(count_trailing_zeros(bits))
-        i += w
-    while i < n:
-        if ptr[unsafe_offset=i] == needle:
-            keep(data)
-            return i
-        i += 1
-    keep(data)
-    return -1
+    return _bytes_memchr(data, needle)
 
 
 def find_cr_or_lf(data: Span[UInt8, _]) -> Int:
@@ -183,86 +168,18 @@ def find_cr_or_lf(data: Span[UInt8, _]) -> Int:
     return -1
 
 
+@inline(.always)
 def find_crlf(data: Span[UInt8, _]) -> Int:
     """SIMD scan returning the index of the first `\\r\\n` in `data`, or `-1`.
-
-    Vectorizes `\\n` discovery across `SIMD_WIDTH` lanes using `pack_bits` +
-    `count_trailing_zeros` and verifies the preceding `\\r` byte, handling
-    arbitrary chunk boundaries and unaligned `0..SIMD_WIDTH-1` tails.
     """
-    var n = len(data)
-    if n < 2:
-        return -1
-    var ptr = (
-        data.unsafe_ptr()
-        .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
-    )
-    comptime w = SIMD_WIDTH
-    var lf_v = SIMD[DType.uint8, w](UInt8(10))
-    var i = 1
-    while i + w <= n:
-        var chunk = ptr.unsafe_load[width=w, invariant=True](i)
-        var bits = pack_bits(chunk.eq(lf_v))
-        while bits != 0:
-            var lane = Int(count_trailing_zeros(bits))
-            var pos = i + lane
-            if ptr[unsafe_offset=pos - 1] == UInt8(13):
-                keep(data)
-                return pos - 1
-            bits &= bits - 1
-        i += w
-    while i < n:
-        if ptr[unsafe_offset=i] == UInt8(10) and ptr[
-            unsafe_offset=i - 1
-        ] == UInt8(13):
-            keep(data)
-            return i - 1
-        i += 1
-    keep(data)
-    return -1
+    return _bytes_find_crlf(data)
 
 
+@inline(.always)
 def find_crlf_crlf(data: Span[UInt8, _]) -> Int:
     """SIMD scan returning the index of the first `\\r\\n\\r\\n` in `data`, or `-1`.
     """
-    var n = len(data)
-    if n < 4:
-        return -1
-    var ptr = (
-        data.unsafe_ptr()
-        .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
-    )
-    comptime w = SIMD_WIDTH
-    var cr_v = SIMD[DType.uint8, w](UInt8(13))
-    var lf_v = SIMD[DType.uint8, w](UInt8(10))
-    var limit = n - 3
-    var i = 0
-    while i + w <= limit:
-        var c0 = ptr.unsafe_load[width=w, invariant=True](i)
-        var c1 = ptr.unsafe_load[width=w, invariant=True](i + 1)
-        var hit0 = c0.eq(cr_v) & c1.eq(lf_v)
-        if hit0.reduce_or():
-            var c2 = ptr.unsafe_load[width=w, invariant=True](i + 2)
-            var c3 = ptr.unsafe_load[width=w, invariant=True](i + 3)
-            var bits = pack_bits(hit0 & c2.eq(cr_v) & c3.eq(lf_v))
-            if bits != 0:
-                keep(data)
-                return i + Int(count_trailing_zeros(bits))
-        i += w
-    while i < limit:
-        if (
-            ptr[unsafe_offset=i] == UInt8(13)
-            and ptr[unsafe_offset=i + 1] == UInt8(10)
-            and ptr[unsafe_offset=i + 2] == UInt8(13)
-            and ptr[unsafe_offset=i + 3] == UInt8(10)
-        ):
-            keep(data)
-            return i
-        i += 1
-    keep(data)
-    return -1
+    return _bytes_find_crlf_crlf(data)
 
 
 def scan_header_name_end(data: Span[UInt8, _]) -> Tuple[Int, Bool]:
@@ -385,55 +302,16 @@ def validate_header_value_simd(data: Span[UInt8, _]) -> Bool:
     return True
 
 
+@inline(.always)
 def ascii_tolower_simd(dst: MutSpan[UInt8, _], src: Span[UInt8, _]):
     """Copies `src` into `dst` while lowercasing ASCII `A-Z` via SIMD."""
-    var n = len(src)
-    debug_assert(len(dst) >= n, "ascii_tolower_simd dst shorter than src")
-    if n == 0:
-        return
-    var src_ptr = (
-        src.unsafe_ptr()
-        .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
-    )
-    var dst_ptr = dst.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-    comptime w = SIMD_WIDTH
-    var a_upper = SIMD[DType.uint8, w](UInt8(65))
-    var z_upper = SIMD[DType.uint8, w](UInt8(90))
-    var bit32 = SIMD[DType.uint8, w](UInt8(32))
-    var i = 0
-    while i + w <= n:
-        var v = src_ptr.unsafe_load[width=w, invariant=True](i)
-        var is_upper = v.ge(a_upper) & v.le(z_upper)
-        dst_ptr.unsafe_store(i, is_upper.select(v | bit32, v))
-        i += w
-    while i < n:
-        dst_ptr[unsafe_offset=i] = _ascii_lower_scalar(src_ptr[unsafe_offset=i])
-        i += 1
-    keep(src)
-    keep(dst)
+    _bytes_ascii_to_lower(src, dst)
 
 
+@inline(.always)
 def ascii_tolower_inplace_simd(data: MutSpan[UInt8, _]):
     """Lowercases ASCII `A-Z` in-place via SIMD."""
-    var n = len(data)
-    if n == 0:
-        return
-    var ptr = data.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-    comptime w = SIMD_WIDTH
-    var a_upper = SIMD[DType.uint8, w](UInt8(65))
-    var z_upper = SIMD[DType.uint8, w](UInt8(90))
-    var bit32 = SIMD[DType.uint8, w](UInt8(32))
-    var i = 0
-    while i + w <= n:
-        var v = ptr.unsafe_load[width=w](i)
-        var is_upper = v.ge(a_upper) & v.le(z_upper)
-        ptr.unsafe_store(i, is_upper.select(v | bit32, v))
-        i += w
-    while i < n:
-        ptr[unsafe_offset=i] = _ascii_lower_scalar(ptr[unsafe_offset=i])
-        i += 1
-    keep(data)
+    _bytes_ascii_to_lower_in_place(data)
 
 
 def ascii_eq_ignore_case_simd(a: Span[UInt8, _], b: Span[UInt8, _]) -> Bool:

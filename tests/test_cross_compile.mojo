@@ -88,6 +88,7 @@ def _verify_linux_prelude_driver(triple: String) raises:
         "    HttpError,\n"
         "    HttpErrorCode,\n"
         "    HttpServer,\n"
+        "    LayeredMakeService,\n"
         "    LimitsConfig,\n"
         "    LinearBody,\n"
         "    Method,\n"
@@ -201,7 +202,6 @@ def test_cross_compile_perno_http_modules_linux() raises:
         "perno_http/response.mojo",
         "perno_http/date_cache.mojo",
         "perno_http/wire.mojo",
-        "perno_http/_io_util.mojo",
         "perno_http/upgrade.mojo",
         "perno_http/server_config.mojo",
         "perno_http/service.mojo",

@@ -20,6 +20,7 @@ from perno import (
     StopSource,
     StopToken,
     TcpListener,
+    TcpStream,
     sim_run,
 )
 from perno.bytes import Bytes
@@ -27,8 +28,9 @@ from perno.core.traits import Send
 from perno.io.traits import Io, IoGroup
 from perno.proactor import SimProactor
 from perno.sched import RuntimeApp
-from perno.service import Service
+from perno.service import Layer, Service
 from perno.spi import Proactor, Runtime, with_default_runtime
+from perno_tls import MaybeTlsStream
 from perno_http import (
     PERNO_HTTP_VERSION,
     Body,
@@ -42,12 +44,16 @@ from perno_http import (
     HttpClient,
     HttpError,
     HttpServer,
+    LayeredMakeService,
     LimitsConfig,
+    MakeService,
     Method,
     Request,
     Response,
     ServerConfig,
+    SharedMakeService,
     StatusCode,
+    UpgradedIo,
     Uri,
     Version,
     http_service_fn,
@@ -80,7 +86,7 @@ def _consumer_handler(var req: Request) -> Response:
 
 
 @fieldwise_init
-struct _ConsumerService(Copyable, Deinitable, Movable, Service):
+struct _ConsumerService(Copyable, Deinitable, Movable, Send, Service):
     comptime Request = Request
     comptime Response = Response
     comptime Error = HttpError
@@ -432,6 +438,187 @@ def test_consumer_live_loopback_and_alloc_spy() raises:
     var app = _ConsumerLoopbackApp(spy_active, dl_ptr)
     assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = dl^
+
+
+@fieldwise_init
+struct _ConsumerShardService(Copyable, Deinitable, Movable, Service):
+    comptime Request = Request
+    comptime Response = Response
+    comptime Error = HttpError
+
+    var shard_idx: Int
+    var shutdown_ptr: MutPointer[Int, MutUntrackedOrigin]
+
+    def call[
+        I: Io
+    ](
+        mut self, mut io: I, var req: Request, tok: StopToken
+    ) raises HttpError -> Response:
+        _ = io
+        _ = tok
+        _ = req^
+        var body = String("shard:", self.shard_idx)
+        return Response(
+            status=StatusCode.OK,
+            body=Body.full(Bytes.copy_from(body.as_bytes())),
+        )
+
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        _ = io
+        self.shutdown_ptr[] += 1
+
+
+struct _ConsumerMakeService(MakeService, Movable):
+    comptime Svc = _ConsumerShardService
+
+    var shutdown_ptr: MutPointer[Int, MutUntrackedOrigin]
+
+    def __init__(out self, shutdown_ptr: MutPointer[Int, MutUntrackedOrigin]):
+        self.shutdown_ptr = shutdown_ptr
+
+    def make_service(mut self, shard_idx: Int) raises -> _ConsumerShardService:
+        return _ConsumerShardService(shard_idx, self.shutdown_ptr)
+
+
+struct _ConsumerTagService[S: Service](
+    Copyable where conforms_to(S, Copyable),
+    Deinitable where conforms_to(S, Deinitable),
+    Movable,
+    Service,
+):
+    comptime Request = Self.S.Request
+    comptime Response = Self.S.Response
+    comptime Error = Self.S.Error
+
+    var _inner: Self.S
+    var _shard_idx: Int
+    var _layer_shutdown_ptr: MutPointer[Int, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        var inner: Self.S,
+        shard_idx: Int,
+        layer_shutdown_ptr: MutPointer[Int, MutUntrackedOrigin],
+    ):
+        self._inner = inner^
+        self._shard_idx = shard_idx
+        self._layer_shutdown_ptr = layer_shutdown_ptr
+
+    def call[
+        I: Io
+    ](
+        mut self, mut io: I, var req: Self.S.Request, tok: StopToken
+    ) raises Self.S.Error -> Self.S.Response:
+        return self._inner.call(io, req^, tok)
+
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        self._layer_shutdown_ptr[] += 1
+        self._inner.on_shard_shutdown(io)
+
+
+struct _ConsumerTagLayer(Copyable, Deinitable, Layer, Movable):
+    comptime Wrapped[S: Service] = _ConsumerTagService[S]
+
+    var _layer_shutdown_ptr: MutPointer[Int, MutUntrackedOrigin]
+
+    def __init__(
+        out self, layer_shutdown_ptr: MutPointer[Int, MutUntrackedOrigin]
+    ):
+        self._layer_shutdown_ptr = layer_shutdown_ptr
+
+    def layer[S: Service](deinit self, var inner: S) -> Self.Wrapped[S]:
+        return _ConsumerTagService[S](inner^, -1, self._layer_shutdown_ptr)
+
+    def layer_for_shard[
+        S: Service
+    ](deinit self, var inner: S, shard_idx: Int) -> Self.Wrapped[S]:
+        return _ConsumerTagService[S](
+            inner^, shard_idx, self._layer_shutdown_ptr
+        )
+
+
+def test_consumer_wave3_layered_make_service_and_upgraded_io() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        # 1. Tier-1 SharedMakeService + LayeredMakeService across `.mojoc` boundary
+        var shared = SharedMakeService(_ConsumerService())
+        var s0 = shared.make_service(0)
+        var r0 = s0.call(io, Request.get("/shared"), StopToken())
+        assert_equal(r0.status, StatusCode.OK)
+        _ = r0^
+        _ = s0^
+        _ = shared^
+
+        var inner_sd = 0
+        var layer_sd = 0
+        var lms = LayeredMakeService(
+            _ConsumerMakeService(
+                Pointer(to=inner_sd).unsafe_origin_cast[MutUntrackedOrigin]()
+            ),
+            _ConsumerTagLayer(
+                Pointer(to=layer_sd).unsafe_origin_cast[MutUntrackedOrigin]()
+            ),
+        )
+        var wrapped = lms.make_service(3)
+        assert_equal(wrapped._shard_idx, 3)
+        var rw = wrapped.call(io, Request.get("/layered"), StopToken())
+        assert_equal(rw.status, StatusCode.OK)
+        var bw = rw.take_body().collect(io)
+        assert_equal(String(from_utf8_lossy=bw.as_span()), "shard:3")
+        lms.on_shard_shutdown(io, wrapped)
+        assert_equal(layer_sd, 1)
+        assert_equal(inner_sd, 1)
+        _ = wrapped^
+        _ = lms^
+
+        # 2. Tier-1 UpgradedIo.read_with + into_split(io) + reunite() across `.mojoc`
+        var listener = TcpListener.bind(io, SockAddr.localhost(0))
+        var addr = listener.local_addr()
+        var cli = TcpStream.connect(io, addr)
+        var srv = listener.accept(io)
+        listener^.close(io)
+
+        var upg = UpgradedIo(
+            MaybeTlsStream[TcpStream].plain(srv^),
+            Bytes.from_static("pre:"),
+        )
+        var rx = List[UInt8](capacity=16)
+        rx.resize(16, UInt8(0))
+        var n_pre = upg.read_with(
+            io, Span(rx), Optional(Duration.ms(20)), StopToken()
+        )
+        assert_equal(n_pre, 4)
+        assert_equal(
+            String(from_utf8_lossy=Span(rx).unsafe_subspan(offset=0, length=4)),
+            "pre:",
+        )
+
+        var r_half, w_half = upg^.into_split(io)
+        _ = cli.send_all(io, "ping".as_bytes())
+        var n_net = r_half.read_with(
+            io, Span(rx), Optional(Duration.ms(50)), StopToken()
+        )
+        assert_equal(n_net, 4)
+        assert_equal(
+            String(from_utf8_lossy=Span(rx).unsafe_subspan(offset=0, length=4)),
+            "ping",
+        )
+        var nw = w_half.write_with(
+            io, "pong".as_bytes(), Optional(Duration.ms(50)), StopToken()
+        )
+        assert_equal(nw, 4)
+        var n_cli = cli.read(io, Span(rx))
+        assert_equal(n_cli, 4)
+        assert_equal(
+            String(from_utf8_lossy=Span(rx).unsafe_subspan(offset=0, length=4)),
+            "pong",
+        )
+
+        var reunited = r_half^.reunite(w_half^)
+        reunited^.close(io)
+        cli^.close(io)
+        return True
+
+    assert_true(sim_run(_entry, seed=100, strict_fds=True).into_value())
 
 
 def main() raises:

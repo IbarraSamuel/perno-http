@@ -14,7 +14,6 @@ Features:
 """
 
 from std.collections import Array, Dict, List
-from std.ffi import c_int
 from std.hash import Hasher
 from std.memory import (
     Allocation,
@@ -25,37 +24,16 @@ from std.memory import (
     alloc,
     dealloc,
 )
-from std.reflection import reflect
-from std.sys import CompilationTarget
 
-from perno.core.combinators import WithStopToken, WithTimeout
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.stop import StopToken
-from perno.core.traits import Send
-from perno.fiber.executor import FiberIo
-from perno.io.dns import AsyncDnsResolver, resolve_host
-from perno.io.tcp import ConnectSender, SockAddr, TcpStream
-from perno.io.traits import Io, ProactorIo
-from perno.proactor.linux_epoll import EpollProactor
-from perno.proactor.linux_uring import IoUringProactor
-from perno.proactor.macos_kqueue import KqueueProactor
-from perno.proactor.noop import NoopProactor
-from perno.proactor.sim import SimProactor
-from perno.proactor.traits import Proactor
-from perno.sync.primitives import LocalNotify
-from perno.sys.posix import errno_val
-from perno.sys.socket import (
-    AF_UNIX,
-    SOCK_CLOEXEC_LINUX,
-    SOCK_NONBLOCK_LINUX,
-    SOCK_STREAM,
-    set_nonblocking,
-    set_nosigpipe,
-    set_tcp_nodelay,
-    sockaddr_storage,
-    sockaddr_storage_family,
-    socket as sys_socket,
+from perno import Duration, IoError, SockAddr, StopToken, TcpStream
+from perno.spi import (
+    AsyncDnsResolver,
+    Io,
+    LocalNotify,
+    Send,
+    WithStopToken,
+    WithTimeout,
+    resolve_host_with,
 )
 from perno_http._compat import forget_deinit, rebind_var
 from perno_http.body import Body
@@ -77,8 +55,7 @@ from perno_http.response import Response
 from perno_http.spi.h1_codec import H1Limits
 from perno_http.spi.h2_codec import H2Config
 from perno_http.uri import Uri
-from perno_tls.connector import TlsConnector
-from perno_tls.maybe_tls import MaybeTlsStream
+from perno_tls import MaybeTlsStream, TlsConnector, TlsError
 
 
 # ===-----------------------------------------------------------------------===#
@@ -209,7 +186,7 @@ def _canonicalize_host(raw_host: String) -> String:
             lower.append(Codepoint(ch + 32))
         else:
             lower.append(Codepoint(ch))
-    if has_colon:
+    if has_colon and SockAddr.is_ipv6_literal(lower):
         try:
             var sa = SockAddr.parse_ip(lower, UInt16(80))
             var formatted = String(sa)
@@ -333,149 +310,14 @@ def _remaining_ns[
     return Optional(dl - now)
 
 
-def _create_posix_connect_fd(
-    addr_storage: sockaddr_storage,
-) raises IoError -> Int32:
-    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var domain = sockaddr_storage_family(addr_storage)
-        var sock_type = SOCK_STREAM
-        comptime if CompilationTarget.is_linux():
-            sock_type |= SOCK_NONBLOCK_LINUX | SOCK_CLOEXEC_LINUX
-        var raw_fd = sys_socket(domain, sock_type, 0)
-        if raw_fd < 0:
-            raise IoError.from_errno(errno_val())
-        comptime if CompilationTarget.is_macos():
-            _ = set_nonblocking(raw_fd)
-            _ = set_nosigpipe(raw_fd, True)
-        if domain != AF_UNIX:
-            _ = set_tcp_nodelay(raw_fd, True)
-        return Int32(raw_fd)
-    else:
-        raise IoError.NOT_SUPPORTED
-
-
-def _connect_sender_with_ctrl[
-    P: Proactor
-](
-    mut fio: FiberIo[P],
-    fd: Int32,
-    addr: SockAddr,
-    rem_opt: Optional[UInt64],
-    stop_token: StopToken,
-) raises IoError -> TcpStream:
-    var pp = fio.proactor_ptr()
-    try:
-        if case .some(rem) = rem_opt:
-            if stop_token.stop_possible():
-                _ = fio.async_op(
-                    WithStopToken(
-                        WithTimeout(ConnectSender[P](pp, fd, addr), rem),
-                        stop_token,
-                    )
-                )
-            else:
-                _ = fio.async_op(
-                    WithTimeout(ConnectSender[P](pp, fd, addr), rem)
-                )
-        elif stop_token.stop_possible():
-            _ = fio.async_op(
-                WithStopToken(ConnectSender[P](pp, fd, addr), stop_token)
-            )
-        else:
-            _ = fio.async_op(ConnectSender[P](pp, fd, addr))
-        return TcpStream(fd)
-    except err:
-        try:
-            fio.io_close(fd)
-        except:
-            pass
-        raise err
-
-
-def _connect_tcp_addr[
+def _remaining_duration[
     I: Io
-](
-    mut io: I,
-    addr: SockAddr,
-    deadline_ns: Optional[UInt64],
-    stop_token: StopToken,
-) raises IoError -> TcpStream:
-    if stop_token.stop_requested():
-        raise IoError.STOPPED
-    var rem_opt = _remaining_ns(io, deadline_ns)
-    if not Bool(rem_opt) and not stop_token.stop_possible():
-        return TcpStream.connect(io, addr)
-
-    comptime if I == FiberIo[SimProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[SimProactor]]()
-        var vfd = fio[].proactor_ptr()[].virtual_tcp_connect_addr(addr.storage)
-        return _connect_sender_with_ctrl(fio[], vfd, addr, rem_opt, stop_token)
-    elif I == FiberIo[KqueueProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[KqueueProactor]]()
-        var fd = _create_posix_connect_fd(addr.storage)
-        return _connect_sender_with_ctrl(fio[], fd, addr, rem_opt, stop_token)
-    elif I == FiberIo[EpollProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[EpollProactor]]()
-        var fd = _create_posix_connect_fd(addr.storage)
-        return _connect_sender_with_ctrl(fio[], fd, addr, rem_opt, stop_token)
-    elif I == FiberIo[IoUringProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[IoUringProactor]]()
-        var fd = _create_posix_connect_fd(addr.storage)
-        return _connect_sender_with_ctrl(fio[], fd, addr, rem_opt, stop_token)
-    elif I == FiberIo[NoopProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[NoopProactor]]()
-        var fd = _create_posix_connect_fd(addr.storage)
-        return _connect_sender_with_ctrl(fio[], fd, addr, rem_opt, stop_token)
-    elif reflect[I].base_name() == "ProactorIo":
-        if io.io_is_simulated():
-            var pio = Pointer(to=io).unsafe_bitcast[
-                ProactorIo[origin=MutUntrackedOrigin, P=SimProactor]
-            ]()
-            var vfd = (
-                pio[].proactor_ptr()[].virtual_tcp_connect_addr(addr.storage)
-            )
-            try:
-                if case .some(rem) = rem_opt:
-                    if stop_token.stop_possible():
-                        _ = pio[].async_op(
-                            WithStopToken(
-                                WithTimeout(
-                                    ConnectSender[SimProactor](
-                                        pio[].proactor_ptr(), vfd, addr
-                                    ),
-                                    rem,
-                                ),
-                                stop_token,
-                            )
-                        )
-                    else:
-                        _ = pio[].async_op(
-                            WithTimeout(
-                                ConnectSender[SimProactor](
-                                    pio[].proactor_ptr(), vfd, addr
-                                ),
-                                rem,
-                            )
-                        )
-                else:
-                    _ = pio[].async_op(
-                        WithStopToken(
-                            ConnectSender[SimProactor](
-                                pio[].proactor_ptr(), vfd, addr
-                            ),
-                            stop_token,
-                        )
-                    )
-                return TcpStream(vfd)
-            except err:
-                try:
-                    io.io_close(vfd)
-                except:
-                    pass
-                raise err
-        return TcpStream.connect(io, addr)
-    else:
-        return TcpStream.connect(io, addr)
+](mut io: I, deadline_ns: Optional[UInt64]) raises IoError -> Optional[
+    Duration
+]:
+    if case .some(rem_ns) = _remaining_ns(io, deadline_ns):
+        return Optional(Duration.ns(rem_ns))
+    return None
 
 
 def _resolve_addrs[
@@ -485,16 +327,37 @@ def _resolve_addrs[
     mut dns_resolver: Optional[AsyncDnsResolver],
     host: String,
     port: UInt16,
+    deadline_ns: Optional[UInt64],
+    stop_token: StopToken,
 ) raises HttpError -> List[SockAddr]:
+    var rem_dur: Optional[Duration]
+    try:
+        rem_dur = _remaining_duration(io, deadline_ns)
+    except err:
+        raise HttpError.from_io_error(
+            rebind_var[IoError](err), "DNS resolution deadline exceeded"
+        )
     if dns_resolver:
         try:
-            return dns_resolver.value().resolve(io, host, port)
+            return dns_resolver.value().resolve_with(
+                io,
+                host,
+                port,
+                timeout=rem_dur,
+                stop_token=stop_token,
+            )
         except err:
             raise HttpError.from_io_error(
                 rebind_var[IoError](err), "async DNS resolution failed"
             )
     try:
-        return resolve_host(io, host, port)
+        return resolve_host_with(
+            io,
+            host,
+            port,
+            timeout=rem_dur,
+            stop_token=stop_token,
+        )
     except err:
         raise HttpError.from_io_error(
             rebind_var[IoError](err), "DNS resolution failed"
@@ -513,71 +376,78 @@ def _dial_stream[
 ) raises HttpError -> MaybeTlsStream[TcpStream]:
     if stop_token.stop_requested():
         raise HttpError.simple(HttpErrorCode.STOPPED, "dial stopped")
+    if key.is_https and not Bool(tls_connector):
+        raise HttpError.simple(
+            HttpErrorCode.INVALID_CONFIG,
+            "https request requires configured TlsConnector",
+        )
     var dl_opt = _compute_deadline_ns(
         io,
         Optional(connect_timeout) if connect_timeout.as_ns() > 0 else None,
     )
-    var addrs = _resolve_addrs(io, dns_resolver, key.host, key.port)
+    var addrs = _resolve_addrs(
+        io, dns_resolver, key.host, key.port, dl_opt, stop_token
+    )
     if len(addrs) == 0:
         raise HttpError.simple(
             HttpErrorCode.IO, "DNS resolution returned no addresses"
         )
 
+    if key.is_https:
+        guard case .some(ref conn) = tls_connector else:
+            raise HttpError.simple(
+                HttpErrorCode.INVALID_CONFIG,
+                "https request requires configured TlsConnector",
+            )
+        var last_tls_err = TlsError.from_io_error(IoError.CONNREFUSED)
+        for i in range(len(addrs)):
+            if stop_token.stop_requested():
+                raise HttpError.simple(HttpErrorCode.STOPPED, "dial stopped")
+            var rem_dur: Optional[Duration]
+            try:
+                rem_dur = _remaining_duration(io, dl_opt)
+            except err:
+                raise HttpError.from_io_error(
+                    rebind_var[IoError](err), "TLS connect deadline exceeded"
+                )
+            try:
+                var tls = conn.connect_addr(
+                    io,
+                    addrs[i],
+                    key.host,
+                    timeout=rem_dur,
+                    stop_token=stop_token,
+                )
+                return MaybeTlsStream[TcpStream].tls(tls^)
+            except err:
+                last_tls_err = err
+                if (
+                    err == TlsError.from_io_error(IoError.STOPPED)
+                    or err == TlsError.from_io_error(IoError.TIMED_OUT)
+                    or err.code <= -2000
+                ):
+                    raise HttpError.from_tls_error(err, "TLS handshake failed")
+        raise HttpError.from_tls_error(last_tls_err, "TLS connect failed")
+
     var last_err = IoError.CONNREFUSED
-    var connected: Optional[TcpStream] = None
     for i in range(len(addrs)):
         if stop_token.stop_requested():
             raise HttpError.simple(HttpErrorCode.STOPPED, "dial stopped")
+        var rem_dur: Optional[Duration]
         try:
-            var tcp = _connect_tcp_addr(io, addrs[i], dl_opt, stop_token)
-            connected = Optional(tcp^)
-            break
+            rem_dur = _remaining_duration(io, dl_opt)
+        except err:
+            raise HttpError.from_io_error(
+                rebind_var[IoError](err), "TCP connect deadline exceeded"
+            )
+        try:
+            var tcp = TcpStream.connect_with(io, addrs[i], rem_dur, stop_token)
+            return MaybeTlsStream[TcpStream].plain(tcp^)
         except err:
             last_err = rebind_var[IoError](err)
             if last_err == IoError.STOPPED or last_err == IoError.TIMED_OUT:
                 raise HttpError.from_io_error(last_err, "TCP connect failed")
-    if not connected:
-        raise HttpError.from_io_error(last_err, "TCP connect failed")
-    var tcp_stream = connected.unsafe_take()
-
-    if not key.is_https:
-        return MaybeTlsStream[TcpStream].plain(tcp_stream^)
-
-    guard case .some(ref conn) = tls_connector else:
-        try:
-            tcp_stream^.close(io)
-        except:
-            pass
-        raise HttpError.simple(
-            HttpErrorCode.INVALID_CONFIG,
-            "https request requires configured TlsConnector",
-        )
-
-    var tls_tmo: Optional[Duration] = None
-    if case .some(dl) = dl_opt:
-        var now = io.io_now_ns()
-        if now >= dl:
-            try:
-                tcp_stream^.close(io)
-            except:
-                pass
-            raise HttpError.simple(
-                HttpErrorCode.TIMEOUT, "TLS handshake deadline exceeded"
-            )
-        tls_tmo = Optional(Duration(dl - now))
-
-    try:
-        var tls = conn.connect(
-            io,
-            tcp_stream^,
-            key.host,
-            port=key.port,
-            timeout=tls_tmo,
-            stop_token=stop_token,
-        )
-        return MaybeTlsStream[TcpStream].tls(tls^)
-    except err:
-        raise HttpError.from_tls_error(err, "TLS handshake failed")
+    raise HttpError.from_io_error(last_err, "TCP connect failed")
 
 
 # ===-----------------------------------------------------------------------===#
@@ -968,8 +838,9 @@ struct _ClientPoolBox(Deinitable, not Movable):
             and not box[].errored
             and not box[].needs_close
             and not box[].closed
-            and not box[].stream.is_closed()
-            and not box[].stream.is_poisoned()
+            and Bool(box[].stream)
+            and not box[].stream.unsafe_value().is_closed()
+            and not box[].stream.unsafe_value().is_poisoned()
             and box[].slab.readable_len() == 0
         )
 
@@ -1608,13 +1479,9 @@ struct ClientPool(
                 if not is_https:
                     negotiated_h2 = self._box[].pool_config.h2_prior_knowledge
                 else:
-                    try:
-                        if case .some(info) = stream.connection_info():
-                            if case .some(proto) = info.alpn:
-                                if proto == "h2":
-                                    negotiated_h2 = True
-                    except:
-                        pass
+                    if case .some(proto) = stream.selected_alpn():
+                        if proto == "h2":
+                            negotiated_h2 = True
 
                 if negotiated_h2:
                     var h2_conn: H2ClientConn

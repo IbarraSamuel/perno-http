@@ -12,18 +12,19 @@ from std.memory import (
     dealloc,
 )
 
+from perno import Duration, IoError, StopSource, StopToken, TcpStream
 from perno.bytes import Bytes, BytesMut
-from perno.core.combinators import WithStopToken, WithTimeout
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.header import WorkerHandle
-from perno.core.stop import StopCallbackNode, StopSource, StopToken
-from perno.io.tcp import TcpStream
-from perno.io.traits import Deadline, Io
-from perno.sync.primitives import LocalBoundedChannel
-from perno_tls.maybe_tls import MaybeTlsStream
+from perno.spi import (
+    Deadline,
+    Io,
+    LocalBoundedChannel,
+    StopCallbackNode,
+    WithStopToken,
+    WithTimeout,
+    WorkerHandle,
+)
+from perno_tls import MaybeTlsStream
 from perno_http._compat import forget_deinit
-from perno_http._io_util import _stream_read_with
 from perno_http.error import HttpError, HttpErrorCode
 from perno_http.headers import HeaderMap
 from perno_http.slab import ConnReadSlab
@@ -1058,8 +1059,7 @@ struct BodyStream(not Copyable, Deinitable, Movable):
             slab_ptr[].prepare_read()
             var n: Int
             try:
-                n = _stream_read_with(
-                    stream_ptr[],
+                n = stream_ptr[].read_with(
                     io,
                     slab_ptr[].writable_span(),
                     step_timeout,

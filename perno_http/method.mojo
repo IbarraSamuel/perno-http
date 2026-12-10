@@ -4,7 +4,7 @@ from std.collections import Span
 from std.hash import Hasher
 
 from perno.bytes import Bytes
-from perno.core.traits import Send
+from perno.spi import Send
 from perno_http.error import HttpError, HttpErrorCode
 
 

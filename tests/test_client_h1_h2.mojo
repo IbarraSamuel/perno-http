@@ -8,6 +8,7 @@ from perno import (
     Duration,
     FiberIo,
     IoError,
+    RuntimeConfig,
     SockAddr,
     StopSource,
     StopToken,
@@ -18,11 +19,15 @@ from perno import (
 from perno.bytes import Bytes, BytesMut
 from perno.io.traits import Io, IoGroup
 from perno.proactor import SimProactor
+from perno.sched import RuntimeApp
 from perno.service import Service
+from perno.spi import Proactor, Runtime, with_default_runtime
 from perno_tls import (
     CertKeyPair,
     MaybeTlsStream,
     RootCertStore,
+    SessionCacheConfig,
+    SessionCacheMode,
     TlsAcceptor,
     TlsClientConfig,
     TlsConfig,
@@ -2042,6 +2047,349 @@ def test_client_no_tls_tier1_config_bounded_redirect_drain_and_h2_close_goaway()
         return True
 
     assert_true(sim_run(_entry, seed=109, strict_fds=True).into_value())
+
+
+struct _ProbePlainConnArg(Deinitable, Movable):
+    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var stream: MaybeTlsStream[TcpStream]
+    var svc: MutPointer[_ClientTestService, MutUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var tok: StopToken
+
+    def __init__(
+        out self,
+        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        var stream: MaybeTlsStream[TcpStream],
+        svc: MutPointer[_ClientTestService, MutUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        tok: StopToken,
+    ):
+        self.srv = srv
+        self.stream = stream^
+        self.svc = svc
+        self.dc = dc
+        self.tok = tok.copy()
+
+    def into_stream(deinit self) -> MaybeTlsStream[TcpStream]:
+        return self.stream^
+
+
+def _probe_conn_srv_task[
+    P: Proactor
+](mut io: FiberIo[P], var a: _ProbePlainConnArg) raises:
+    var srvp = a.srv
+    var svcp = a.svc
+    var dcp = a.dc
+    var tok = a.tok.copy()
+    var st = a^.into_stream()
+    var ci: Optional[ArcConnectionInfo] = None
+    try:
+        var peer = st.peer_addr(io)
+        var local = st.local_addr(io)
+        var tinfo = st.connection_info()
+        ci = Optional(ArcConnectionInfo.create(peer, local, tinfo^))
+    except:
+        pass
+    try:
+        srvp[].serve_connection(
+            io,
+            st^,
+            svcp[],
+            dcp[],
+            conn_info=ci,
+            stop_token=tok,
+        )
+    except:
+        pass
+
+
+struct _ProbeAcceptArg(Deinitable, Movable):
+    var l: TcpListener
+    var acc: Optional[TlsAcceptor]
+    var svc: MutPointer[_ClientTestService, MutUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var cfg: MutPointer[ServerConfig, MutUntrackedOrigin]
+    var accept_count: MutPointer[Int, MutUntrackedOrigin]
+    var tok: StopToken
+
+    def __init__(
+        out self,
+        var l: TcpListener,
+        var acc: Optional[TlsAcceptor],
+        svc: MutPointer[_ClientTestService, MutUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        cfg: MutPointer[ServerConfig, MutUntrackedOrigin],
+        accept_count: MutPointer[Int, MutUntrackedOrigin],
+        tok: StopToken,
+    ):
+        self.l = l^
+        self.acc = acc^
+        self.svc = svc
+        self.dc = dc
+        self.cfg = cfg
+        self.accept_count = accept_count
+        self.tok = tok.copy()
+
+    def into_listener(deinit self) -> TcpListener:
+        return self.l^
+
+
+def _probe_accept_loop[
+    P: Proactor
+](mut io: FiberIo[P], var a: _ProbeAcceptArg) raises:
+    var acc = a.acc.copy()
+    var svcp = a.svc
+    var dcp = a.dc
+    var cfgp = a.cfg
+    var cnt_ptr = a.accept_count
+    var tok = a.tok.copy()
+    var srv = HttpServer(cfgp[].copy())
+    var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
+    var l = a^.into_listener()
+    var grp = IoGroup.for_io(io)
+    with l^.closing(io) as lc:
+        while not tok.stop_requested():
+            var raw: TcpStream
+            try:
+                raw = lc[].accept_resilient(io, tok)
+            except:
+                break
+            cnt_ptr[] += 1
+            if case .some(ref tls_acc) = acc:
+                try:
+                    var tls = tls_acc.accept(io, raw^, stop_token=tok)
+                    grp.spawn(
+                        io,
+                        _ProbePlainConnArg(
+                            srv_ptr,
+                            MaybeTlsStream[TcpStream].tls(tls^),
+                            svcp,
+                            dcp,
+                            tok,
+                        ),
+                        _probe_conn_srv_task[P],
+                        usable_stack_bytes=256 * 1024,
+                    )
+                except:
+                    pass
+            else:
+                grp.spawn(
+                    io,
+                    _ProbePlainConnArg(
+                        srv_ptr,
+                        MaybeTlsStream[TcpStream].plain(raw^),
+                        svcp,
+                        dcp,
+                        tok,
+                    ),
+                    _probe_conn_srv_task[P],
+                    usable_stack_bytes=256 * 1024,
+                )
+    _ = grp^.wait_all(io)
+    _ = srv^
+
+
+def _run_probe_idle_healthy_suite[
+    P: Proactor
+](mut io: FiberIo[P]) raises -> Bool:
+    # 1. Plaintext: healthy reuse (acc_cnt == 1) + peer-EOF eviction & redial (acc_cnt == 2)
+    var acc_plain = 0
+    var cfg_plain = ServerConfig(idle_keepalive_timeout=Duration.ms(25))
+    var svc_plain = _ClientTestService(
+        Pointer(to=acc_plain).unsafe_origin_cast[MutUntrackedOrigin](),
+        UInt16(0),
+        UInt16(0),
+    )
+    var dc = DateCache()
+    var lp = TcpListener.bind(io, SockAddr.loopback(0))
+    var paddr = lp.local_addr()
+    var ss_p = StopSource()
+    var tok_p = ss_p.token()
+    var g_p = IoGroup.for_io(io)
+    g_p.spawn(
+        io,
+        _ProbeAcceptArg(
+            lp^,
+            None,
+            Pointer(to=svc_plain).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=cfg_plain).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=acc_plain).unsafe_origin_cast[MutUntrackedOrigin](),
+            tok_p,
+        ),
+        _probe_accept_loop[P],
+        usable_stack_bytes=256 * 1024,
+    )
+
+    try:
+        var cli_p = ClientBuilder().no_tls().http1_only().build_local(io)
+        var key_p = PoolKey(False, "127.0.0.1", paddr.port())
+        with cli_p^.closing(io) as c:
+            var url_p = String("http://127.0.0.1:", paddr.port(), "/version")
+            var r1 = c.get(io, url_p)
+            assert_equal(r1.status, StatusCode.OK)
+            _ = r1.take_body().collect(io)
+            assert_equal(acc_plain, 1)
+            assert_equal(c[].idle_count_for(key_p), 1)
+
+            # Immediate second request reuses healthy idle socket (probe_idle_healthy == True)
+            var r2 = c.get(io, url_p)
+            assert_equal(r2.status, StatusCode.OK)
+            _ = r2.take_body().collect(io)
+            assert_equal(acc_plain, 1)
+
+            # Wait past server idle_keepalive_timeout so peer closes socket (FIN buffered)
+            io.sleep(Duration.ms(75))
+
+            # probe_idle_healthy detects peer EOF, evicts dead socket, and redials transparently!
+            var r3 = c.get(io, url_p)
+            assert_equal(r3.status, StatusCode.OK)
+            _ = r3.take_body().collect(io)
+            assert_equal(acc_plain, 2)
+    except err:
+        _ = ss_p.request_stop(io.worker())
+        _ = g_p^.wait_all(io)
+        raise err^
+
+    _ = ss_p.request_stop(io.worker())
+    _ = g_p^.wait_all(io)
+    _ = tok_p^
+    _ = cfg_plain^
+    _ = svc_plain^
+
+    # 2. TLS 1.3 with enable_tickets=True: probe_idle_healthy absorbs NewSessionTicket
+    #    non-destructively and reuses the idle TLS keep-alive connection (acc_tls == 1)!
+    var acc_tls = 0
+    var chain = server_chain_pem()
+    var srv_alpn = List[String]()
+    srv_alpn.append("http/1.1")
+    var tls_acc = TlsAcceptor(
+        TlsServerConfig(
+            CertKeyPair.from_pem_bytes(
+                chain.as_bytes(), SERVER_KEY_PEM.as_bytes()
+            ),
+            enable_tickets=True,
+            tls_config=TlsConfig(
+                preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                alpn_protocols=srv_alpn^,
+            ),
+        )
+    )
+    var roots = RootCertStore.empty()
+    _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
+    var cli_alpn = List[String]()
+    cli_alpn.append("http/1.1")
+    var tls_conn = TlsConnector(
+        TlsClientConfig(
+            root_store=Optional(roots^),
+            session_cache=SessionCacheConfig(mode=SessionCacheMode.SHARD_LOCAL),
+            tls_config=TlsConfig(
+                preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                alpn_protocols=cli_alpn^,
+            ),
+        )
+    )
+
+    var cfg_tls = ServerConfig()
+    var svc_tls = _ClientTestService(
+        Pointer(to=acc_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+        UInt16(0),
+        UInt16(0),
+    )
+    var lt = TcpListener.bind(io, SockAddr.loopback(0))
+    var taddr = lt.local_addr()
+    var ss_t = StopSource()
+    var tok_t = ss_t.token()
+    var g_t = IoGroup.for_io(io)
+    g_t.spawn(
+        io,
+        _ProbeAcceptArg(
+            lt^,
+            Optional(tls_acc^),
+            Pointer(to=svc_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=cfg_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=acc_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+            tok_t,
+        ),
+        _probe_accept_loop[P],
+        usable_stack_bytes=256 * 1024,
+    )
+
+    try:
+        var cli_t = (
+            ClientBuilder()
+            .tls_connector(tls_conn^)
+            .http1_only()
+            .build_local(io)
+        )
+        var key_t = PoolKey(True, "127.0.0.1", taddr.port())
+        with cli_t^.closing(io) as c:
+            var url_t = String("https://127.0.0.1:", taddr.port(), "/version")
+            var rt1 = c.get(io, url_t)
+            assert_equal(rt1.status, StatusCode.OK)
+            var bt1 = String(
+                from_utf8_lossy=rt1.take_body().collect(io).as_span()
+            )
+            assert_equal(bt1, "HTTP/1.1|http/1.1")
+            assert_equal(acc_tls, 1)
+            assert_equal(c[].idle_count_for(key_t), 1)
+
+            # Give OpenSSL 3.x post-handshake TLS 1.3 NewSessionTicket time to arrive
+            io.sleep(Duration.ms(25))
+
+            # probe_idle_healthy absorbs NewSessionTicket cleanly -> 0 redials!
+            var rt2 = c.get(io, url_t)
+            assert_equal(rt2.status, StatusCode.OK)
+            var bt2 = String(
+                from_utf8_lossy=rt2.take_body().collect(io).as_span()
+            )
+            assert_equal(bt2, "HTTP/1.1|http/1.1")
+            assert_equal(acc_tls, 1)
+
+            # Third request confirms TLS record stream stayed completely intact
+            var rt3 = c.get(io, url_t)
+            assert_equal(rt3.status, StatusCode.OK)
+            _ = rt3.take_body().collect(io)
+            assert_equal(acc_tls, 1)
+    except err:
+        _ = ss_t.request_stop(io.worker())
+        _ = g_t^.wait_all(io)
+        raise err^
+
+    _ = ss_t.request_stop(io.worker())
+    _ = g_t^.wait_all(io)
+    _ = tok_t^
+    _ = cfg_tls^
+    _ = svc_tls^
+    _ = dc^
+    return True
+
+
+struct _ProbeIdleLiveApp(RuntimeApp):
+    comptime Result = Bool
+
+    def __init__(out self):
+        pass
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
+        def _entry(mut io: FiberIo[P]) raises -> Bool:
+            return _run_probe_idle_healthy_suite[P](io)
+
+        return rt.run_fiber(_entry)
+
+
+def test_wave3_client_probe_idle_healthy_dst_and_live() raises:
+    # A. Deterministic SimProactor DST
+    def _dst_entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
+        return _run_probe_idle_healthy_suite[SimProactor](io)
+
+    assert_true(sim_run(_dst_entry, seed=110, strict_fds=True).into_value())
+
+    # B. Live OS proactor (kqueue / epoll / io_uring)
+    var app = _ProbeIdleLiveApp()
+    assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
 
 
 def main() raises:

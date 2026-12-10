@@ -3,8 +3,8 @@
 ### Three-Tier API Stability
 - **Tier 1 (`perno_http`)**: Curated application prelude (`<= 55` symbols) —
   `HttpServer`, `ClosingHttpConnection`, `ServerConfig`, `H2SettingsConfig`,
-  `LimitsConfig`, `MakeService`, `SharedMakeService`, `http_service_fn`,
-  `HttpClient`, `ClosingClient`, `ClientHandle`, `ClientConfig`, `ClientBuilder`,
+  `LimitsConfig`, `MakeService`, `SharedMakeService`, `LayeredMakeService`,
+  `http_service_fn`, `HttpClient`, `ClosingClient`, `ClientHandle`, `ClientConfig`, `ClientBuilder`,
   `ClientConnection`, `ClosingClientConnection`, `ClientConnectionHandle`,
   `PoolConfig`, `RedirectPolicy`, `TimeoutConfig`, `PoolKey`, `Request`,
   `RequestBuilder`, `Response`, `ResponseBuilder`, `Body`, `BodyChannel`,
@@ -47,12 +47,12 @@ from perno_http.server import ClosingHttpConnection, HttpServer
 from perno_http.server_config import (
     H2SettingsConfig,
     LimitsConfig,
-    NoopUpgradeHandler,
     ServerConfig,
     UpgradeHandler,
 )
 from perno_http.service import (
     FnService,
+    LayeredMakeService,
     MakeService,
     SharedMakeService,
     TryFnService,

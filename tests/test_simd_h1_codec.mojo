@@ -723,5 +723,101 @@ def test_h1_host_validation_absolute_uri_mismatch_and_http10_te_rejection() rais
     assert_true(Bool(wire10.find("connection: close")))
 
 
+def test_h1_parse_head_batched_refcount_slab_reclaim_and_gt32_headers() raises:
+    # 1. Pipelined 2-request slab parsed via BytesMut.split_to_batch, reclaiming
+    # the exact same backing block once Request/HeaderMap drop (500 rounds).
+    var slab = ConnReadSlab(slab_size=16384, min_read_chunk=1024)
+    var base_addr = Int(slab.buf.unsafe_ptr())
+    var p = H1Parser()
+    var hdrs = HeaderMap()
+    var req_pair = String(
+        "GET /one?x=1 HTTP/1.1\r\n"
+        "Host: example.com\r\n"
+        "User-Agent: perno-bench\r\n"
+        "Accept: application/json\r\n"
+        "X-Custom-One: alpha\r\n"
+        "\r\n"
+        "GET /two HTTP/1.1\r\n"
+        "Host: example.com\r\n"
+        "\r\n"
+    )
+    for _ in range(500):
+        slab.prepare_read(req_pair.byte_length())
+        slab.buf.extend(req_pair)
+        p.reset_for_request()
+        hdrs.clear()
+        var h1_opt = p.parse_head(slab, hdrs, is_eof=False)
+        assert_true(Bool(h1_opt))
+        var h1 = h1_opt.unsafe_take()
+        assert_equal(h1.uri.path(), Bytes.from_static("/one"))
+        assert_equal(
+            hdrs.get(HeaderId.HOST).value(), Bytes.from_static("example.com")
+        )
+        assert_equal(
+            hdrs.get("x-custom-one").value(), Bytes.from_static("alpha")
+        )
+        _ = h1^
+        hdrs.clear()
+
+        p.reset_for_request()
+        var h2_opt = p.parse_head(slab, hdrs, is_eof=False)
+        assert_true(Bool(h2_opt))
+        var h2 = h2_opt.unsafe_take()
+        assert_equal(h2.uri.path(), Bytes.from_static("/two"))
+        _ = h2^
+        hdrs.clear()
+        p.reset_for_request()
+
+        assert_equal(slab.readable_len(), 0)
+        assert_true(slab.buf.reclaim_if_unique())
+        assert_equal(Int(slab.buf.unsafe_ptr()), base_addr)
+
+    # 2. >32 headers (48 headers > _DEFAULT_BATCH_SLICES=32) falls back cleanly
+    # and still releases all refs back to unique ownership once dropped.
+    var many = String("GET /many HTTP/1.1\r\nHost: many.test\r\n")
+    for i in range(47):
+        many += String("X-H-", i, ": val-", i, "\r\n")
+    many += "\r\n"
+    slab.buf.extend(many)
+    p.reset_for_request()
+    hdrs.clear()
+    var hm_opt = p.parse_head(slab, hdrs, is_eof=False)
+    assert_true(Bool(hm_opt))
+    var hm = hm_opt.unsafe_take()
+    assert_equal(len(hdrs), 48)
+    assert_equal(hdrs.get("x-h-0").value(), Bytes.from_static("val-0"))
+    assert_equal(hdrs.get("x-h-46").value(), Bytes.from_static("val-46"))
+    _ = hm^
+    hdrs.clear()
+    p.reset_for_request()
+    assert_true(slab.buf.reclaim_if_unique())
+
+    # 3. 0-header HTTP/1.0 request through batched path
+    slab.buf.extend("GET /zero HTTP/1.0\r\n\r\n")
+    p.reset_for_request()
+    hdrs.clear()
+    var hz_opt = p.parse_head(slab, hdrs, is_eof=False)
+    assert_true(Bool(hz_opt))
+    assert_equal(len(hdrs), 0)
+    assert_equal(hz_opt.unsafe_take().uri.path(), Bytes.from_static("/zero"))
+    p.reset_for_request()
+    assert_true(slab.buf.reclaim_if_unique())
+
+    # 4. strict_crlf=False with bare LF terminator + body containing CRLFCRLF
+    # must NOT over-consume the body via the strict_crlf batched fast path.
+    var lax_lim = H1Limits()
+    lax_lim.strict_crlf = False
+    var p_lax = H1Parser(limits=lax_lim, is_request=True)
+    var bm_lax = BytesMut(capacity=256)
+    bm_lax.extend(
+        "POST /lax HTTP/1.1\nHost: a\nContent-Length: 8\n\nabcd\r\n\r\n"
+    )
+    var h_lax = HeaderMap()
+    var hl_opt = p_lax.parse_head(bm_lax, h_lax, is_eof=False)
+    assert_true(Bool(hl_opt))
+    assert_equal(len(bm_lax), 8)
+    assert_equal(String(from_utf8_lossy=bm_lax.as_span()), "abcd\r\n\r\n")
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

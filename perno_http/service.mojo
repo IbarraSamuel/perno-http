@@ -1,53 +1,16 @@
-"""`perno.service.Service` integration, `MakeService`, `SharedMakeService`, and `FnService`."""
+"""`perno.service.Service` integration, re-exported `MakeService`/`SharedMakeService`/`LayeredMakeService`, and `FnService`."""
 
-from perno.core.stop import StopToken
-from perno.core.traits import Send, Sync
-from perno.io.traits import Io
-from perno.service import Service
+from perno import StopToken
+from perno.service import (
+    LayeredMakeService,
+    MakeService,
+    Service,
+    SharedMakeService,
+)
+from perno.spi import Io, Send
 from perno_http.error import HttpError
 from perno_http.request import Request
 from perno_http.response import Response
-
-
-# ===-----------------------------------------------------------------------===#
-# MakeService & SharedMakeService
-# ===-----------------------------------------------------------------------===#
-
-
-trait MakeService(Movable):
-    """Per-shard factory creating a shard-confined `Svc: Service & Copyable`.
-
-    Invoked once per P-core shard inside `HttpServer.serve_all_shards`; the
-    returned `Svc` may be `!Send` and is destroyed on that same shard thread
-    after `IoGroup.wait_all(io)` drains all active connections.
-    """
-
-    comptime Svc: Service & Copyable & Deinitable
-
-    def make_service(mut self, shard_idx: Int) raises -> Self.Svc:
-        ...
-
-
-struct SharedMakeService[S: Service & Copyable & Deinitable & Send](
-    Copyable, Deinitable, MakeService, Movable, Send, Sync
-):
-    """Ergonomic `MakeService` cloning a `Copyable + Send` `Service` onto every shard.
-    """
-
-    comptime Svc = Self.S
-
-    var _svc: Self.S
-
-    def __init__(out self, var svc: Self.S):
-        self._svc = svc^
-
-    def __init__(out self, *, copy: Self):
-        self._svc = copy._svc.copy()
-
-    @inline(.always)
-    def make_service(mut self, shard_idx: Int) raises -> Self.S:
-        _ = shard_idx
-        return self._svc.copy()
 
 
 # ===-----------------------------------------------------------------------===#

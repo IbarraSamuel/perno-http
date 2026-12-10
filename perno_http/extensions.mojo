@@ -12,7 +12,7 @@ from std.memory import (
 )
 from std.reflection import reflect
 
-from perno.core.traits import Send
+from perno.spi import Send
 
 
 comptime _DropFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None

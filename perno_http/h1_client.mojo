@@ -5,16 +5,14 @@ Provides:
     `ConnWriteBuf`, `HeaderMap`, `H1Parser`, and `H1Encoder`.
   - Mode C (`H1ClientStream`) streaming response body with bounded synchronous
     unread-body drain or immediate connection eviction on drop.
-  - Transport-safe idle staleness probing (`SPEC.md` Gap 2) across plain POSIX
-    (`recv(..., MSG_DONTWAIT)`), TLS (`poll(..., 0)` + `read_with(..., 1ms)` so
-    post-handshake TLS 1.3 `NewSessionTicket`/`KeyUpdate` records do not cause
-    false-positive evictions), and `SimProactor` (`recv_timeout`/`read_with` 1ns).
+  - Transport-safe idle staleness probing via `MaybeTlsStream.probe_idle_healthy(io)`
+    across live OS proactors and `SimProactor` DST (`alloc_spy == 0`, preserving
+    TLS 1.3 post-handshake `NewSessionTicket` / `KeyUpdate` records).
   - Exact `wrote_to_wire` tracking so non-idempotent or post-write requests are
     never auto-retried.
 """
 
-from std.collections import Array, Span
-from std.ffi import c_int, c_size_t, c_uint, external_call
+from std.collections import Span
 from std.memory import (
     Allocation,
     Layout,
@@ -24,28 +22,10 @@ from std.memory import (
     alloc,
     dealloc,
 )
-from std.reflection import reflect
-from std.sys import CompilationTarget
 
+from perno import Duration, IoError, SockAddr, StopToken, TcpStream
 from perno.bytes import Bytes
-from perno.core.combinators import WithStopToken
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.stop import StopToken
-from perno.fiber.executor import FiberIo
-from perno.io.tcp import RecvTimeoutSender, SockAddr, TcpStream
-from perno.io.traits import Io, ProactorIo
-from perno.proactor.linux_epoll import EpollProactor
-from perno.proactor.linux_uring import IoUringProactor
-from perno.proactor.macos_kqueue import KqueueProactor
-from perno.proactor.noop import NoopProactor
-from perno.proactor.sim import SimProactor
-from perno.sys.posix import errno_val
-from perno.sys.socket import (
-    MSG_DONTWAIT,
-    close as sys_close,
-    recv as sys_recv,
-)
+from perno.spi import Io
 from perno_http._compat import forget_deinit
 from perno_http.body import (
     Body,
@@ -64,8 +44,7 @@ from perno_http.response import Response
 from perno_http.slab import ConnReadSlab, ConnWriteBuf
 from perno_http.spi.h1_codec import H1Encoder, H1Head, H1Limits, H1Parser
 from perno_http.status import StatusCode
-from perno_tls.maybe_tls import MaybeTlsStream
-from perno_tls.session import TlsConnectionInfo
+from perno_tls import MaybeTlsStream, TlsConnectionInfo
 
 
 comptime H1PoolReturnFn = def(
@@ -76,123 +55,23 @@ comptime H1PoolEvictFn = def(
 ) thin -> None
 
 
-comptime _POLLIN: Int16 = 0x0001
-comptime _POLLERR: Int16 = 0x0008
-comptime _POLLHUP: Int16 = 0x0010
-comptime _POLLNVAL: Int16 = 0x0020
-
-
-@fieldwise_init
-struct _H1PollFd(Defaultable, TrivialRegisterPassable):
-    var fd: c_int
-    var events: Int16
-    var revents: Int16
-
-    def __init__(out self):
-        self.fd = 0
-        self.events = 0
-        self.revents = 0
-
-
-def _plain_recv_timeout_stoppable[
-    I: Io
-](
-    mut io: I,
-    fd: Int32,
-    buf: Span[mut=True, UInt8, _],
-    rem_ns: UInt64,
-    stop_token: StopToken,
-) raises IoError -> Int:
-    var bptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-    var blen = len(buf)
-    if not stop_token.stop_possible():
-        return io.io_recv_timeout(fd, bptr, blen, rem_ns)
-    if stop_token.stop_requested():
-        raise IoError.STOPPED
-    comptime if I == FiberIo[SimProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[SimProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[SimProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, rem_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[KqueueProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[KqueueProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[KqueueProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, rem_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[IoUringProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[IoUringProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[IoUringProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, rem_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[EpollProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[EpollProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[EpollProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, rem_ns
-            ),
-            stop_token,
-        )
-    elif I == FiberIo[NoopProactor]:
-        var fio = Pointer(to=io).unsafe_bitcast[FiberIo[NoopProactor]]()
-        return fio[].async_op_stoppable(
-            RecvTimeoutSender[NoopProactor](
-                fio[].proactor_ptr(), fd, bptr, blen, rem_ns
-            ),
-            stop_token,
-        )
-    elif reflect[I].base_name() == "ProactorIo":
-        if io.io_is_simulated():
-            var pio = Pointer(to=io).unsafe_bitcast[
-                ProactorIo[origin=MutUntrackedOrigin, P=SimProactor]
-            ]()
-            return pio[].async_op(
-                WithStopToken(
-                    RecvTimeoutSender[SimProactor](
-                        pio[].proactor_ptr(), fd, bptr, blen, rem_ns
-                    ),
-                    stop_token,
-                )
-            )
-        return io.io_recv_timeout(fd, bptr, blen, rem_ns)
-    else:
-        return io.io_recv_timeout(fd, bptr, blen, rem_ns)
-
-
 def _build_conn_info[
     I: Io
 ](mut io: I, ref stream: MaybeTlsStream[TcpStream]) -> ArcConnectionInfo:
     var peer = SockAddr()
     var local = SockAddr()
     var tls_info: Optional[TlsConnectionInfo] = None
+    try:
+        peer = stream.peer_addr(io)
+    except:
+        pass
+    try:
+        local = stream.local_addr(io)
+    except:
+        pass
     if stream.is_tls():
         try:
-            peer = stream._tls.unsafe_ptr()[].stream.peer_addr(io)
-        except:
-            pass
-        try:
-            local = stream._tls.unsafe_ptr()[].stream.local_addr(io)
-        except:
-            pass
-        try:
             tls_info = stream.connection_info()
-        except:
-            pass
-    else:
-        try:
-            peer = stream._plain.unsafe_ptr()[].peer_addr(io)
-        except:
-            pass
-        try:
-            local = stream._plain.unsafe_ptr()[].local_addr(io)
         except:
             pass
     return ArcConnectionInfo.create(peer, local, tls_info^)
@@ -204,7 +83,7 @@ def _build_conn_info[
 
 
 struct _H1ClientBox(Deinitable, not Movable):
-    var stream: MaybeTlsStream[TcpStream]
+    var stream: Optional[MaybeTlsStream[TcpStream]]
     var slab: ConnReadSlab
     var wbuf: ConnWriteBuf
     var parser: H1Parser
@@ -234,7 +113,7 @@ struct _H1ClientBox(Deinitable, not Movable):
         limits: H1Limits = H1Limits(),
         max_unread_body_drain_bytes: Int = 65536,
     ):
-        self.stream = stream^
+        self.stream = Optional(stream^)
         self.slab = ConnReadSlab(slab_size=ConnReadSlab.DEFAULT_SLAB_SIZE)
         self.wbuf = ConnWriteBuf(scratch_size=ConnWriteBuf.DEFAULT_SCRATCH_SIZE)
         self.parser = H1Parser(limits=limits, is_request=False)
@@ -299,36 +178,30 @@ struct _H1ClientBox(Deinitable, not Movable):
             return
         self.closed = True
         self.in_stream_use = False
-        var dummy_plain = TcpStream(-1)
-        dummy_plain._closed = True
-        var stolen = MaybeTlsStream[TcpStream].plain(dummy_plain^)
-        var p_self = Pointer(to=self.stream)
-        var p_tmp = Pointer(to=stolen)
-        var old = p_self.unsafe_take_pointee()
-        p_self.unsafe_write(p_tmp.unsafe_take_pointee())
-        forget_deinit(stolen^)
-        if old.is_poisoned() or self.errored or self.needs_close:
-            old^.abort(io)
-        else:
-            try:
-                old^.close(io)
-            except:
-                pass
+        if self.stream:
+            var old = self.stream.unsafe_take()
+            if old.is_poisoned() or self.errored or self.needs_close:
+                old^.abort(io)
+            else:
+                var close_tmo = Optional(Duration.secs(2))
+                old.set_io_timeout(close_tmo)
+                try:
+                    old.shutdown_write(io)
+                except:
+                    pass
+                try:
+                    old^.close(io, close_tmo)
+                except:
+                    pass
 
     def abort_with_io[I: Io](mut self, mut io: I):
         if self.closed:
             return
         self.closed = True
         self.in_stream_use = False
-        var dummy_plain = TcpStream(-1)
-        dummy_plain._closed = True
-        var stolen = MaybeTlsStream[TcpStream].plain(dummy_plain^)
-        var p_self = Pointer(to=self.stream)
-        var p_tmp = Pointer(to=stolen)
-        var old = p_self.unsafe_take_pointee()
-        p_self.unsafe_write(p_tmp.unsafe_take_pointee())
-        forget_deinit(stolen^)
-        old^.abort(io)
+        if self.stream:
+            var old = self.stream.unsafe_take()
+            old^.abort(io)
 
     def abort_posix_fallback(mut self):
         """Emergency non-Io cleanup if pool was destroyed before a BodyStream dropped.
@@ -337,20 +210,8 @@ struct _H1ClientBox(Deinitable, not Movable):
             return
         self.closed = True
         self.in_stream_use = False
-        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            if self.stream.is_tls():
-                var fd = self.stream._tls.unsafe_ptr()[].stream.fd
-                if fd >= 0:
-                    _ = sys_close(c_int(fd))
-                    self.stream._tls.unsafe_ptr()[].stream._closed = True
-                    self.stream._tls.unsafe_ptr()[].session.free_now()
-                    self.stream._tls.unsafe_ptr()[]._closed = True
-            else:
-                var fd = self.stream._plain.unsafe_ptr()[].fd
-                if fd >= 0:
-                    _ = sys_close(c_int(fd))
-                    self.stream._plain.unsafe_ptr()[]._closed = True
-        self.stream._closed = True
+        if self.stream:
+            self.stream.unsafe_value().abort_sync()
 
     @staticmethod
     def free_box(box_ptr: MutPointer[_H1ClientBox, MutUntrackedOrigin]):
@@ -363,7 +224,7 @@ struct _H1ClientBox(Deinitable, not Movable):
         )
 
     def is_connection_healthy[I: Io](mut self, mut io: I) -> Bool:
-        """Transport-safe idle staleness probe (`SPEC.md` Gap 2).
+        """Transport-safe idle staleness probe via `MaybeTlsStream.probe_idle_healthy(io)`.
 
         Detects half-closed/reset sockets without breaking TLS 1.3
         post-handshake `NewSessionTicket` or `KeyUpdate` records.
@@ -373,97 +234,15 @@ struct _H1ClientBox(Deinitable, not Movable):
             or self.errored
             or self.needs_close
             or self.in_stream_use
-            or self.stream.is_closed()
-            or self.stream.is_poisoned()
+            or not self.stream
+            or self.stream.unsafe_value().is_closed()
+            or self.stream.unsafe_value().is_poisoned()
         ):
             return False
         if self.slab.readable_len() > 0:
             # Unsolicited leftover bytes on an idle H1.1 socket
             return False
-
-        if io.io_is_simulated():
-            var probe = Array[UInt8, 1](fill=UInt8(0))
-            if self.stream.is_tls():
-                if self.stream._tls.unsafe_ptr()[].session.read_eof:
-                    return False
-                try:
-                    _ = self.stream._tls.unsafe_ptr()[].read_with(
-                        io,
-                        Span(probe),
-                        timeout=Optional(Duration.ns(1)),
-                    )
-                    return False
-                except err:
-                    return err == IoError.TIMED_OUT or err == IoError.AGAIN
-            else:
-                try:
-                    _ = self.stream._plain.unsafe_ptr()[].recv_timeout(
-                        io, Span(probe), Duration.ns(1)
-                    )
-                    return False
-                except err:
-                    return err == IoError.TIMED_OUT or err == IoError.AGAIN
-
-        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            if not self.stream.is_tls():
-                var fd = self.stream._plain.unsafe_ptr()[].fd
-                if fd < 0:
-                    return False
-                var b: UInt8 = 0
-                var rc = sys_recv(
-                    c_int(fd),
-                    Pointer(to=b)
-                    .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin](),
-                    1,
-                    MSG_DONTWAIT,
-                )
-                if rc < 0:
-                    var e = IoError.from_errno(errno_val())
-                    return e == IoError.AGAIN
-                return False
-
-            # TLS on POSIX: check read_eof, then poll(0), then 1ms read_with on POLLIN
-            if self.stream._tls.unsafe_ptr()[].session.read_eof:
-                return False
-            var fd = self.stream._tls.unsafe_ptr()[].stream.fd
-            if fd < 0:
-                return False
-            var pfd = _H1PollFd(c_int(fd), _POLLIN, Int16(0))
-            var ptr = Pointer(to=pfd).unsafe_bitcast[NoneType]()
-            var rc: c_int
-            while True:
-                comptime if CompilationTarget.is_macos():
-                    rc = external_call["poll", c_int](ptr, c_uint(1), c_int(0))
-                else:
-                    rc = external_call["poll", c_int](
-                        ptr, c_size_t(1), c_int(0)
-                    )
-                if rc < 0 and IoError.from_errno(errno_val()) == IoError.INTR:
-                    continue
-                break
-            _ = pfd
-            if rc < 0:
-                return False
-            if rc == 0 or pfd.revents == 0:
-                return True
-            if (pfd.revents & (_POLLERR | _POLLHUP | _POLLNVAL)) != 0 and (
-                pfd.revents & _POLLIN
-            ) == 0:
-                return False
-
-            var probe = Array[UInt8, 1](fill=UInt8(0))
-            try:
-                _ = self.stream._tls.unsafe_ptr()[].read_with(
-                    io,
-                    Span(probe),
-                    timeout=Optional(Duration.ms(1)),
-                )
-                return False
-            except err:
-                return err == IoError.TIMED_OUT or err == IoError.AGAIN
-        else:
-            return True
+        return self.stream.unsafe_value().probe_idle_healthy(io)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -497,8 +276,9 @@ def _h1_client_on_eof_fn(state_ptr: MutOpaquePointer[MutUntrackedOrigin]):
         and not box_ptr[].errored
         and not box_ptr[].needs_close
         and not box_ptr[].closed
-        and not box_ptr[].stream.is_closed()
-        and not box_ptr[].stream.is_poisoned()
+        and Bool(box_ptr[].stream)
+        and not box_ptr[].stream.unsafe_value().is_closed()
+        and not box_ptr[].stream.unsafe_value().is_poisoned()
         and box_ptr[].slab.readable_len() == 0
     )
     if reusable:
@@ -527,8 +307,9 @@ def _h1_client_on_drop_fn(
             and not box_ptr[].errored
             and not box_ptr[].needs_close
             and not box_ptr[].closed
-            and not box_ptr[].stream.is_closed()
-            and not box_ptr[].stream.is_poisoned()
+            and Bool(box_ptr[].stream)
+            and not box_ptr[].stream.unsafe_value().is_closed()
+            and not box_ptr[].stream.unsafe_value().is_poisoned()
         )
         if can_sync_drain:
             if case .some(rem) = box_ptr[].parser.body_remaining():
@@ -618,48 +399,23 @@ def _read_into_slab[
 ) raises HttpError -> Int:
     if stop_token.stop_requested():
         raise HttpError.simple(HttpErrorCode.STOPPED, "HTTP/1.1 read stopped")
+    if not box_ptr[].stream:
+        raise HttpError.simple(
+            HttpErrorCode.CONNECTION_CLOSED, "H1.1 connection is closed"
+        )
     box_ptr[].slab.prepare_read()
     var rem_opt = _remaining_timeout(io, deadline_ns)
     try:
-        if case .some(rem) = rem_opt:
-            if box_ptr[].stream.is_tls():
-                return (
-                    box_ptr[]
-                    .stream._tls.unsafe_ptr()[]
-                    .read_with(
-                        io,
-                        box_ptr[].slab.writable_span(),
-                        timeout=Optional(rem),
-                        stop_token=stop_token,
-                    )
-                )
-            return _plain_recv_timeout_stoppable(
+        return (
+            box_ptr[]
+            .stream.unsafe_value()
+            .read_with(
                 io,
-                box_ptr[].stream._plain.unsafe_ptr()[].fd,
                 box_ptr[].slab.writable_span(),
-                rem.as_ns(),
-                stop_token,
+                timeout=rem_opt,
+                stop_token=stop_token,
             )
-        if stop_token.stop_possible():
-            if box_ptr[].stream.is_tls():
-                return (
-                    box_ptr[]
-                    .stream._tls.unsafe_ptr()[]
-                    .read_with(
-                        io,
-                        box_ptr[].slab.writable_span(),
-                        timeout=None,
-                        stop_token=stop_token,
-                    )
-                )
-            var sp = box_ptr[].slab.writable_span()
-            return io.io_recv_stoppable(
-                box_ptr[].stream._plain.unsafe_ptr()[].fd,
-                sp.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
-                len(sp),
-                stop_token,
-            )
-        return box_ptr[].stream.read(io, box_ptr[].slab.writable_span())
+        )
     except err:
         raise HttpError.from_io_error(err, "HTTP/1.1 transport read failed")
 
@@ -733,8 +489,9 @@ struct H1ClientConn(
             and not self._box[].errored
             and not self._box[].needs_close
             and not self._box[].closed
-            and not self._box[].stream.is_closed()
-            and not self._box[].stream.is_poisoned()
+            and Bool(self._box[].stream)
+            and not self._box[].stream.unsafe_value().is_closed()
+            and not self._box[].stream.unsafe_value().is_poisoned()
         )
 
     @inline(.always)
@@ -793,8 +550,9 @@ struct H1ClientConn(
         if (
             box[].closed
             or box[].errored
-            or box[].stream.is_closed()
-            or box[].stream.is_poisoned()
+            or not box[].stream
+            or box[].stream.unsafe_value().is_closed()
+            or box[].stream.unsafe_value().is_poisoned()
         ):
             raise HttpError.simple(
                 HttpErrorCode.CONNECTION_CLOSED, "H1.1 connection is closed"
@@ -826,16 +584,23 @@ struct H1ClientConn(
             var has_explicit_cl = req.headers.contains(HeaderId.CONTENT_LENGTH)
             var rem_tmo = _remaining_timeout(io, deadline_ns)
             try:
-                var n_written = box[].stream.write_chain(
-                    io,
-                    box[].wbuf.chain,
-                    timeout=rem_tmo,
-                    stop_token=stop_token,
+                var n_written = (
+                    box[]
+                    .stream.unsafe_value()
+                    .write_chain_with(
+                        io,
+                        box[].wbuf.chain,
+                        timeout=rem_tmo,
+                        stop_token=stop_token,
+                    )
                 )
-                if n_written > 0 or box[].stream.is_poisoned():
+                if n_written > 0 or box[].stream.unsafe_value().is_poisoned():
                     box[].last_wrote_to_wire = True
             except err:
-                if box[].wbuf.total_len() == 0 or box[].stream.is_poisoned():
+                if (
+                    box[].wbuf.total_len() == 0
+                    or box[].stream.unsafe_value().is_poisoned()
+                ):
                     box[].last_wrote_to_wire = True
                 box[].wbuf.reset_after_write()
                 box[].errored = True
@@ -856,7 +621,7 @@ struct H1ClientConn(
                     var tmo2 = _remaining_timeout(io, deadline_ns)
                     try:
                         if has_explicit_cl:
-                            box[].stream.write_all(
+                            box[].stream.unsafe_value().write_all(
                                 io,
                                 chunk.as_span(),
                                 timeout=tmo2,
@@ -864,11 +629,15 @@ struct H1ClientConn(
                             )
                         else:
                             H1Encoder.encode_chunk(box[].wbuf, chunk^)
-                            _ = box[].stream.write_chain(
-                                io,
-                                box[].wbuf.chain,
-                                timeout=tmo2,
-                                stop_token=stop_token,
+                            _ = (
+                                box[]
+                                .stream.unsafe_value()
+                                .write_chain_with(
+                                    io,
+                                    box[].wbuf.chain,
+                                    timeout=tmo2,
+                                    stop_token=stop_token,
+                                )
                             )
                             box[].wbuf.reset_after_write()
                     except err:
@@ -889,11 +658,15 @@ struct H1ClientConn(
                     H1Encoder.encode_chunk_end(box[].wbuf, tr_opt)
                     var tmo3 = _remaining_timeout(io, deadline_ns)
                     try:
-                        _ = box[].stream.write_chain(
-                            io,
-                            box[].wbuf.chain,
-                            timeout=tmo3,
-                            stop_token=stop_token,
+                        _ = (
+                            box[]
+                            .stream.unsafe_value()
+                            .write_chain_with(
+                                io,
+                                box[].wbuf.chain,
+                                timeout=tmo3,
+                                stop_token=stop_token,
+                            )
                         )
                     except err:
                         box[].wbuf.reset_after_write()
@@ -911,18 +684,22 @@ struct H1ClientConn(
             var initial_chain_len = box[].wbuf.total_len()
             var rem_tmo = _remaining_timeout(io, deadline_ns)
             try:
-                var n_written = box[].stream.write_chain(
-                    io,
-                    box[].wbuf.chain,
-                    timeout=rem_tmo,
-                    stop_token=stop_token,
+                var n_written = (
+                    box[]
+                    .stream.unsafe_value()
+                    .write_chain_with(
+                        io,
+                        box[].wbuf.chain,
+                        timeout=rem_tmo,
+                        stop_token=stop_token,
+                    )
                 )
-                if n_written > 0 or box[].stream.is_poisoned():
+                if n_written > 0 or box[].stream.unsafe_value().is_poisoned():
                     box[].last_wrote_to_wire = True
             except err:
                 var wrote_some = (
                     box[].wbuf.total_len() < initial_chain_len
-                    or box[].stream.is_poisoned()
+                    or box[].stream.unsafe_value().is_poisoned()
                 )
                 if wrote_some:
                     box[].last_wrote_to_wire = True
@@ -1037,9 +814,9 @@ struct H1ClientConn(
         # Streaming body via Mode C (H1ClientStream)
         box[].in_stream_use = True
         box[].body_eof_clean = False
-        var stream_ptr = Pointer(to=box[].stream).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var stream_ptr = Pointer(
+            to=box[].stream.unsafe_value()
+        ).unsafe_origin_cast[MutUntrackedOrigin]()
         var slab_ptr = Pointer(to=box[].slab).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()

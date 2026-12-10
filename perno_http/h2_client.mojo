@@ -1,7 +1,7 @@
 """Layer-1 HTTP/2 multiplexed client connection driver (`H2ClientConn`).
 
 Implements:
-  - `MaybeTlsStream[TcpStream].into_split()` with dedicated reader & writer
+  - `MaybeTlsStream[TcpStream].into_split(io)` with dedicated reader & writer
     fibers managed by a structured `ScopedIoGroup` supervisor fiber.
   - Dual-ring priority outbound queue prioritizing control frames (`SETTINGS`
     ACK, `PING` ACK, `WINDOW_UPDATE`, `RST_STREAM`, `GOAWAY`) ahead of bulk
@@ -27,15 +27,17 @@ from std.memory import (
     dealloc,
 )
 
+from perno import Duration, IoError, StopSource, StopToken, TcpStream
 from perno.bytes import BufChain, Bytes, BytesMut
-from perno.core.combinators import WithStopToken, WithTimeout
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.stop import StopSource, StopToken
-from perno.core.waker import WaitNode
-from perno.io.tcp import OwnedReadHalf, OwnedWriteHalf, TcpStream
-from perno.io.traits import Io
-from perno.sync.primitives import LocalNotify
+from perno.spi import (
+    Io,
+    LocalNotify,
+    OwnedReadHalf,
+    OwnedWriteHalf,
+    WaitNode,
+    WithStopToken,
+    WithTimeout,
+)
 from perno_http._compat import forget_deinit, rebind_var
 from perno_http.body import (
     Body,
@@ -70,7 +72,7 @@ from perno_http.spi.h2_frame import (
 from perno_http.spi.hpack import HpackPseudoHeaders
 from perno_http.status import StatusCode
 from perno_http.version import Version
-from perno_tls.maybe_tls import (
+from perno_tls import (
     MaybeTlsReadHalf,
     MaybeTlsStream,
     MaybeTlsWriteHalf,
@@ -928,6 +930,17 @@ def _h2_writer_fiber[
             except:
                 break
 
+        if (
+            not abort_tok.stop_requested()
+            and not w.is_poisoned()
+            and not Bool(core[].fatal_err)
+        ):
+            w.set_io_timeout(Optional(Duration.secs(2)))
+            try:
+                w.shutdown_write(io)
+            except:
+                pass
+
 
 def _h2_reader_fiber[
     I: Io
@@ -944,29 +957,12 @@ def _h2_reader_fiber[
             slab.prepare_read()
             var n: Int
             try:
-                if r.is_tls():
-                    n = (
-                        r[]
-                        ._tls.unsafe_ptr()[]
-                        .read_with(
-                            io,
-                            slab.writable_span(),
-                            timeout=None,
-                            stop_token=stop_tok,
-                        )
-                    )
-                elif stop_tok.stop_possible():
-                    var sp = slab.writable_span()
-                    n = io.io_recv_stoppable(
-                        r[]._plain.unsafe_ptr()[].fd,
-                        sp.unsafe_ptr().unsafe_origin_cast[
-                            MutUntrackedOrigin
-                        ](),
-                        len(sp),
-                        stop_tok,
-                    )
-                else:
-                    n = r.read(io, slab.writable_span())
+                n = r.read_with(
+                    io,
+                    slab.writable_span(),
+                    timeout=None,
+                    stop_token=stop_tok,
+                )
             except err:
                 if not Bool(core[].fatal_err) and not core[].closed:
                     core[].fatal_err = Optional(
@@ -1191,12 +1187,12 @@ def _h2_supervisor_entry[
         var stream = core[].init_stream.unsafe_take()
         var r_half: MaybeTlsReadHalf[OwnedReadHalf, OwnedWriteHalf]
         var w_half: MaybeTlsWriteHalf[OwnedReadHalf, OwnedWriteHalf]
-        r_half, w_half = stream^.into_split()
+        r_half, w_half = stream^.into_split(io)
         core[].init_r_half = Optional(r_half^)
         core[].init_w_half = Optional(w_half^)
     except err:
         core[].fatal_err = Optional(
-            HttpError.from_tls_error(err, "H2 stream into_split failed")
+            HttpError.from_io_error(err, "H2 stream into_split failed")
         )
         core[].fail_all_active_streams(core[].fatal_err.value().copy())
         core[].outbound.close()

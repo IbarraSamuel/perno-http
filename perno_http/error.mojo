@@ -1,8 +1,8 @@
 """Compact HTTP/1.1 & HTTP/2 error types (`HttpError`, `HttpErrorCode`, `H2ErrorCode`)."""
 
-from perno.core.error import IoError
-from perno.core.traits import Send
-from perno_tls.error import TlsError
+from perno import IoError
+from perno.spi import Send
+from perno_tls import TlsError
 
 
 # ===-----------------------------------------------------------------------===#

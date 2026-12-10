@@ -10,7 +10,7 @@ rejection, strict `Transfer-Encoding` coding validation, `HEAD` body omission,
 
 from std.collections import Array, Span
 
-from perno.bytes import BufChain, Bytes, BytesMut
+from perno.bytes import BufChain, Bytes, BytesBatch, BytesMut, find_crlf_crlf
 from perno_http.body import (
     Body,
     BodyEvent,
@@ -973,6 +973,204 @@ struct H1Parser(Defaultable, Deinitable, Movable):
             self._head.content_length = None
             self._state = _STATE_BODY_CLOSE_DELIMITED
 
+    def _parse_head_batch(
+        mut self,
+        mut buf: BytesMut,
+        head_len: Int,
+        mut out_headers: HeaderMap,
+    ) raises HttpError -> H1Head:
+        """Fast-path complete-head parse using `BytesMut.split_to_batch` (1 atomic RMW).
+
+        Reserves a batched slice budget on the slab block once, validates every
+        line/header identically to the incremental path, and carves URI/method/
+        header `Bytes` slices with zero per-slice atomic refcount increments.
+        """
+        comptime _DEFAULT_BATCH_SLICES: Int = 32
+        var batch = buf.split_to_batch(head_len, _DEFAULT_BATCH_SLICES)
+        var base = batch.unsafe_ptr()
+
+        # 1. Start-line
+        var rem0 = Span[UInt8, ImmUntrackedOrigin](
+            unsafe_ptr=base, length=head_len
+        )
+        var start_info = _find_line_end(
+            rem0,
+            True,
+            self.limits.max_request_line_bytes,
+            HttpErrorCode.URI_TOO_LONG if self._is_request else HttpErrorCode.HEADER_TOO_LARGE,
+            True,
+        )
+        var start_len = start_info[0]
+        var start_eol = start_info[1]
+        if start_len <= 0:
+            raise HttpError.simple(
+                HttpErrorCode.PROTOCOL_ERROR, "empty HTTP start line"
+            )
+        var start_line = rem0.unsafe_subspan(offset=0, length=start_len)
+        if self._is_request:
+            var sp1 = find_byte(start_line, UInt8(0x20))
+            if sp1 <= 0:
+                raise HttpError.simple(
+                    HttpErrorCode.INVALID_METHOD, "missing SP after method"
+                )
+            var sp2 = -1
+            for i in range(sp1 + 1, start_len):
+                if start_line[i] == UInt8(0x20):
+                    sp2 = i
+                    break
+            if sp2 < 0 or sp2 == sp1 + 1:
+                raise HttpError.simple(
+                    HttpErrorCode.INVALID_URI,
+                    "missing request-target or version",
+                )
+            var ver_span = start_line.unsafe_subspan(
+                offset=sp2 + 1, length=start_len - sp2 - 1
+            )
+            var version = _parse_http_version(ver_span)
+            var m_tag = Method._match_standard_tag(
+                start_line.unsafe_subspan(offset=0, length=sp1)
+            )
+            var method: Method
+            if m_tag != 0:
+                method = Method(_tag=m_tag)
+            else:
+                method = Method.from_bytes(batch.slice(0, sp1))
+            var target_bytes = batch.slice(sp1 + 1, sp2)
+            self._head.method = method^
+            self._head.uri = Uri.parse(target_bytes^, allow_fragment=False)
+            self._head.version = version
+        else:
+            if start_len < 12:
+                raise HttpError.simple(
+                    HttpErrorCode.INVALID_STATUS, "truncated HTTP status line"
+                )
+            var ver_span = start_line.unsafe_subspan(offset=0, length=8)
+            var version = _parse_http_version(ver_span)
+            if start_line[8] != UInt8(0x20):
+                raise HttpError.simple(
+                    HttpErrorCode.INVALID_STATUS,
+                    "expected SP after HTTP version",
+                )
+            var d0 = start_line[9]
+            var d1 = start_line[10]
+            var d2 = start_line[11]
+            if not (_is_digit(d0) and _is_digit(d1) and _is_digit(d2)):
+                raise HttpError.simple(
+                    HttpErrorCode.INVALID_STATUS,
+                    "non-digit HTTP status code",
+                )
+            var code = (
+                UInt16(d0 - UInt8(ord("0"))) * 100
+                + UInt16(d1 - UInt8(ord("0"))) * 10
+                + UInt16(d2 - UInt8(ord("0")))
+            )
+            var status = StatusCode.from_u16(code)
+            if start_len > 12:
+                if start_line[12] != UInt8(0x20):
+                    raise HttpError.simple(
+                        HttpErrorCode.INVALID_STATUS,
+                        "expected SP after status code",
+                    )
+                if start_len > 13:
+                    var reason = start_line.unsafe_subspan(
+                        offset=13, length=start_len - 13
+                    )
+                    if not validate_header_value_simd(reason):
+                        raise HttpError.simple(
+                            HttpErrorCode.INVALID_STATUS,
+                            "invalid control byte in reason phrase",
+                        )
+            self._head.version = version
+            self._head.status = status
+
+        var pos = start_len + start_eol
+        self._state = _STATE_HEADERS
+
+        # 2. Headers
+        while pos < head_len:
+            var rem = Span[UInt8, ImmUntrackedOrigin](
+                unsafe_ptr=base.unsafe_offset(pos), length=head_len - pos
+            )
+            var rem_hdr_budget = (
+                self.limits.max_header_bytes - self._header_bytes
+            )
+            if rem_hdr_budget < 0:
+                rem_hdr_budget = 0
+            var line_info = _find_line_end(
+                rem,
+                True,
+                rem_hdr_budget,
+                HttpErrorCode.HEADER_TOO_LARGE,
+                True,
+            )
+            var line_len = line_info[0]
+            var eol_len = line_info[1]
+            self._header_bytes += line_len + eol_len
+            if self._header_bytes > self.limits.max_header_bytes:
+                raise HttpError.simple(
+                    HttpErrorCode.HEADER_TOO_LARGE,
+                    "total header bytes exceed limit",
+                )
+            if line_len == 0:
+                self._finalize_headers()
+                _ = batch^
+                return self._head.copy()
+
+            if self._header_count + 1 > self.limits.max_header_count:
+                raise HttpError.simple(
+                    HttpErrorCode.TOO_MANY_HEADERS,
+                    "header count exceeds limit",
+                )
+
+            var line = rem.unsafe_subspan(offset=0, length=line_len)
+            if _is_ows(line[0]):
+                raise HttpError.simple(
+                    HttpErrorCode.INVALID_HEADER_NAME,
+                    "obsolete header line folding (obs-fold) rejected",
+                )
+
+            var name_scan = scan_header_name_end(line)
+            var colon_idx = name_scan[0]
+            var name_ok = name_scan[1]
+            if colon_idx <= 0 or not name_ok:
+                raise HttpError.simple(
+                    HttpErrorCode.INVALID_HEADER_NAME,
+                    "invalid header name or space before colon",
+                )
+
+            var bounds = _trim_ows_bounds(line, colon_idx + 1, line_len)
+            var val_start = bounds[0]
+            var val_end = bounds[1]
+            var val_span = line.unsafe_subspan(
+                offset=val_start, length=val_end - val_start
+            )
+            if not validate_header_value_simd(val_span):
+                raise HttpError.simple(
+                    HttpErrorCode.INVALID_HEADER_VALUE,
+                    "invalid control character in header value",
+                )
+
+            var name_span = line.unsafe_subspan(offset=0, length=colon_idx)
+            var id = HeaderId.from_span(name_span)
+            self._process_special_header(id, val_span)
+            self._header_count += 1
+
+            if id != HeaderId.CUSTOM:
+                var val_bytes = batch.slice(pos + val_start, pos + val_end)
+                out_headers.append_validated(id, Bytes(), val_bytes^)
+            else:
+                var name_bytes = batch.slice(pos, pos + colon_idx)
+                var val_bytes = batch.slice(pos + val_start, pos + val_end)
+                out_headers.append_validated(
+                    HeaderId.CUSTOM, name_bytes^, val_bytes^
+                )
+            pos += line_len + eol_len
+
+        _ = batch^
+        raise HttpError.simple(
+            HttpErrorCode.INCOMPLETE, "unexpected end of HTTP header block"
+        )
+
     def parse_head(
         mut self,
         mut buf: BytesMut,
@@ -991,6 +1189,12 @@ struct H1Parser(Defaultable, Deinitable, Movable):
         if self._state == _STATE_START_LINE:
             if len(buf) == 0:
                 return None
+            if self.limits.strict_crlf and len(buf) >= 4:
+                var head_end = find_crlf_crlf(buf.as_span())
+                if head_end >= 0:
+                    return Optional(
+                        self._parse_head_batch(buf, head_end + 4, out_headers)
+                    )
             if not self._parse_start_line(buf, is_eof):
                 return None
 

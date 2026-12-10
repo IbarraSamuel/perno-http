@@ -25,19 +25,19 @@ extra-args = ["--Werror"]
 
 [package.host-dependencies]
 mojo-compiler = "==1.3.0.dev2026120805"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "7b0374142c1a7d0bf10e8ba499be10255121609c" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "13a161b5caffe2fdbd5b0392b475b45c5890d1da" }
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "aca6966def4e3e5d5613662d4c16ad4d9c158033" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "3739cfa18f4d1de59d28c045768825e846f0aeb6" }
 
 [package.run-dependencies]
 openssl = ">=3.0,<4"
 ca-certificates = "*"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "7b0374142c1a7d0bf10e8ba499be10255121609c" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "13a161b5caffe2fdbd5b0392b475b45c5890d1da" }
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "aca6966def4e3e5d5613662d4c16ad4d9c158033" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "3739cfa18f4d1de59d28c045768825e846f0aeb6" }
 
 [dependencies]
 mojo = "==1.3.0.dev2026120805"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "7b0374142c1a7d0bf10e8ba499be10255121609c" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "13a161b5caffe2fdbd5b0392b475b45c5890d1da" }
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "aca6966def4e3e5d5613662d4c16ad4d9c158033" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "3739cfa18f4d1de59d28c045768825e846f0aeb6" }
 
 [feature.bench.dependencies]
 go = ">=1.23"

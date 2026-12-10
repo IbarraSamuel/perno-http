@@ -10,11 +10,10 @@ Provides:
 
 from std.memory import MutPointer, Pointer
 
-from perno.core.duration import Duration
-from perno.core.stop import StopToken
-from perno.io.tcp import TcpStream
-from perno.io.traits import Io
+from perno import Duration, StopToken, TcpStream
+from perno.bytes import Bytes
 from perno.service import Service
+from perno.spi import Io
 from perno_http._compat import forget_deinit
 from perno_http.body import Body
 from perno_http.client_pool import ClientPool, PoolKey, RedirectPolicy
@@ -25,12 +24,11 @@ from perno_http.headers import HeaderId, HeaderMap
 from perno_http.method import Method
 from perno_http.request import Request
 from perno_http.response import Response
-from perno_http.slab import Bytes
 from perno_http.spi.h1_codec import H1Limits
 from perno_http.spi.h2_codec import H2Config
 from perno_http.status import StatusCode
 from perno_http.uri import Uri
-from perno_tls.maybe_tls import MaybeTlsStream
+from perno_tls import MaybeTlsStream
 
 
 # ===-----------------------------------------------------------------------===#
@@ -472,13 +470,9 @@ struct ClientConnection(
         if case .some(forced) = is_h2:
             use_h2 = forced
         elif is_tls:
-            try:
-                if case .some(info) = stream.connection_info():
-                    if case .some(proto) = info.alpn:
-                        if proto == "h2":
-                            use_h2 = True
-            except:
-                pass
+            if case .some(proto) = stream.selected_alpn():
+                if proto == "h2":
+                    use_h2 = True
 
         if use_h2:
             return Self.handshake_h2(

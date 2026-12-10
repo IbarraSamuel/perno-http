@@ -1,6 +1,6 @@
 """HTTP protocol version (`Version`: HTTP/1.0, HTTP/1.1, HTTP/2.0)."""
 
-from perno.core.traits import Send
+from perno.spi import Send
 
 
 @fieldwise_init

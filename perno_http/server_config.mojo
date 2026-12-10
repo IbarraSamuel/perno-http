@@ -1,10 +1,8 @@
 """HTTP server configuration (`ServerConfig`, `H2SettingsConfig`, `LimitsConfig`, `UpgradeHandler`)."""
 
-from perno.core.duration import Duration
-from perno.core.stop import StopToken
-from perno.core.traits import Send
-from perno.io.traits import Io
-from perno_tls.acceptor import TlsAcceptor
+from perno import Duration, StopToken
+from perno.spi import Io, Send
+from perno_tls import TlsAcceptor
 from perno_http.request import Request
 from perno_http.response import Response
 from perno_http.spi.h1_codec import H1Limits

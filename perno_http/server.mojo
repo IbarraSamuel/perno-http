@@ -1,49 +1,40 @@
 """Top-level `HttpServer`, `ClosingHttpConnection`, ALPN/`h2c` dispatch, and multi-shard orchestration."""
 
-from std.atomic import Atomic, fence, Ordering
+from std.atomic import Atomic
 from std.collections import List, Optional
-from std.memory import (
-    Allocation,
-    Layout,
-    MutOpaquePointer,
-    MutPointer,
-    Pointer,
-    alloc,
-    dealloc,
-)
-from std.sys import CompilationTarget
+from std.memory import MutPointer, Pointer
 
-from perno.core.combinators import with_stop_token
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.stop import StopToken
-from perno.core.traits import Send, Sync
-from perno.fiber.stack_pool import FIBER_STACK_USABLE_BYTES
-from perno.io.tcp import SockAddr, TcpListener, TcpStream
-from perno.io.traits import Deadline, Io, IoGroup
-from perno.sched.runtime import (
+from perno import (
+    Duration,
     FiberIo,
-    Proactor,
+    IoError,
+    IoGroup,
     Runtime,
-    RuntimeHandle,
-    ShardWaker,
-    SimProactor,
+    SockAddr,
+    StopToken,
+    TcpListener,
+    TcpStream,
 )
-from perno.service import Service
-from perno.sync.primitives import Notify
-from perno.sync.spsc import RigtorpSpsc
-from perno.sys.arch import cpu_relax
-from perno_tls.error import TlsError
-from perno_tls.listener import TlsIncoming, TlsListener
-from perno_tls.maybe_tls import MaybeTlsStream
-from perno_tls.session import TlsConnectionInfo
-from perno_tls.stream import TlsStream
+from perno.service import MakeService, Service, SharedMakeService
+from perno.spi import (
+    Deadline,
+    Io,
+    Proactor,
+    Send,
+    Sync,
+)
+from perno_tls import (
+    MaybeTlsStream,
+    TlsConnectionInfo,
+    TlsIncoming,
+    TlsListener,
+    TlsStream,
+)
 
 from perno_http.connection_info import ArcConnectionInfo
 from perno_http.date_cache import DateCache
 from perno_http.experimental import HttpRuntimeStats
 from perno_http.h1_server import (
-    _h1_stream_read_with,
     serve_h1_connection,
     serve_h1_connection_with_slab,
 )
@@ -56,7 +47,6 @@ from perno_http.server_config import (
     ServerConfig,
     UpgradeHandler,
 )
-from perno_http.service import MakeService, SharedMakeService
 from perno_http.slab import ConnReadSlab
 from perno_http.spi.simd_scan import (
     H2_CLIENT_PREFACE,
@@ -103,6 +93,26 @@ def _safe_peer_addr[I: Io](mut io: I, mut tcp: TcpStream) -> SockAddr:
 def _safe_local_addr[I: Io](mut io: I, mut tcp: TcpStream) -> SockAddr:
     try:
         return tcp.local_addr(io)
+    except:
+        return SockAddr()
+
+
+@inline(.always)
+def _safe_tls_peer_addr[
+    I: Io
+](mut io: I, tls: TlsStream[TcpStream]) -> SockAddr:
+    try:
+        return tls.peer_addr(io)
+    except:
+        return SockAddr()
+
+
+@inline(.always)
+def _safe_tls_local_addr[
+    I: Io
+](mut io: I, tls: TlsStream[TcpStream]) -> SockAddr:
+    try:
+        return tls.local_addr(io)
     except:
         return SockAddr()
 
@@ -157,15 +167,10 @@ def serve_connection_stream[
     var eff_ci = conn_info.value().copy() if conn_info else ArcConnectionInfo()
     if stream.is_tls():
         var is_h2 = False
-        if eff_ci.is_tls():
+        if case .some(alpn) = stream.selected_alpn():
+            is_h2 = alpn == "h2"
+        elif eff_ci.is_tls():
             is_h2 = _is_h2_alpn(eff_ci.alpn())
-        else:
-            try:
-                var tls_info = stream.connection_info()
-                if case .some(ref info) = tls_info:
-                    is_h2 = _is_h2_alpn(info.alpn)
-            except:
-                pass
 
         if is_h2:
             if config.enable_h2:
@@ -293,9 +298,7 @@ def serve_connection_stream[
 
             var n: Int
             try:
-                n = _h1_stream_read_with(
-                    stream, io, wsp, read_timeout, stop_token
-                )
+                n = stream.read_with(io, wsp, read_timeout, stop_token)
             except:
                 _close_or_abort_stream(io, stream^)
                 return
@@ -393,6 +396,17 @@ def serve_accepted_tcp[
         except:
             # TlsIncoming.handshake closes `tcp` on any handshake error/timeout/stop.
             return
+        var alpn_h2 = False
+        if case .some(proto) = tls.selected_alpn():
+            alpn_h2 = proto == "h2"
+        if (alpn_h2 and not config.enable_h2) or (
+            not alpn_h2 and not config.enable_h1
+        ):
+            try:
+                tls^.close(io, Optional(Duration.secs(2)))
+            except:
+                pass
+            return
         var tls_info: Optional[TlsConnectionInfo] = None
         try:
             tls_info = Optional(tls.connection_info())
@@ -443,12 +457,23 @@ def serve_accepted_tls[
 ) raises:
     """Completes `TlsIncoming.handshake` inside the connection fiber, populates `ArcConnectionInfo`, and serves.
     """
-    var laddr = _safe_local_addr(io, inc.tcp)
     var tls: TlsStream[TcpStream]
     try:
         tls = inc^.handshake(io, config.tls_handshake_timeout, stop_token)
     except:
         return
+    var alpn_h2 = False
+    if case .some(proto) = tls.selected_alpn():
+        alpn_h2 = proto == "h2"
+    if (alpn_h2 and not config.enable_h2) or (
+        not alpn_h2 and not config.enable_h1
+    ):
+        try:
+            tls^.close(io, Optional(Duration.secs(2)))
+        except:
+            pass
+        return
+    var laddr = _safe_tls_local_addr(io, tls)
     var tls_info: Optional[TlsConnectionInfo] = None
     try:
         tls_info = Optional(tls.connection_info())
@@ -519,8 +544,8 @@ struct ClosingHttpConnection[io_origin: MutOrigin, //, I: Io](
         ref[Self.io_origin] io: Self.I,
         var tls: TlsStream[TcpStream],
     ) -> Self:
-        var paddr = _safe_peer_addr(io, tls.stream)
-        var laddr = _safe_local_addr(io, tls.stream)
+        var paddr = _safe_tls_peer_addr(io, tls)
+        var laddr = _safe_tls_local_addr(io, tls)
         var tls_info: Optional[TlsConnectionInfo] = None
         try:
             tls_info = Optional(tls.connection_info())
@@ -606,122 +631,20 @@ struct ClosingHttpConnection[io_origin: MutOrigin, //, I: Io](
 
 
 # ===-----------------------------------------------------------------------===#
-# Multi-Shard State & macOS FD Handoff
+# Per-Shard State & Connection Fiber Tasks
 # ===-----------------------------------------------------------------------===#
 
 
 @align(128)
-struct _HttpShardHandoff(Defaultable, not Movable):
-    var ring: RigtorpSpsc[Int32, 1024]
-    var notify: Notify
-    var closed: Atomic[UInt8]
-    var waker: Optional[ShardWaker]
+struct _ShardHttpSlot[U: UpgradeHandler & Copyable](Deinitable, Movable):
+    """Cache-line-isolated per-shard `DateCache` and `UpgradeHandler`."""
 
-    def __init__(out self):
-        self.ring = RigtorpSpsc[Int32, 1024]()
-        self.notify = Notify()
-        self.closed = Atomic[UInt8](0)
-        self.waker = None
-
-
-struct _HttpMultiShardShared[
-    M: MakeService & Sync,
-    U: UpgradeHandler & Copyable & Send,
-](not Movable):
-    var make_svc: MutPointer[Self.M, MutUntrackedOrigin]
-    var make_lock: Atomic[UInt8]
-    var config: ServerConfig
+    var date_cache: DateCache
     var upgrade_handler: Self.U
-    var addr: SockAddr
-    var usable_stack_bytes: Int
-    var n_shards: Int
-    var use_mac_handoff: Bool
-    var bound_addr: SockAddr
-    var bound_ready: Atomic[UInt8]
-    var bound_failed: Atomic[UInt8]
-    var shards_ready: Atomic[Int]
-    var handoff_slots: MutPointer[_HttpShardHandoff, MutUntrackedOrigin]
-    var bound_notifies: MutPointer[Notify, MutUntrackedOrigin]
-    var shard_wakers: List[ShardWaker]
-    var on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]]
-    var ready_flag: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]]
-    var has_slots: Bool
-    var has_notifies: Bool
 
-    def __init__(
-        out self,
-        make_svc: MutPointer[Self.M, MutUntrackedOrigin],
-        config: ServerConfig,
-        var upgrade_handler: Self.U,
-        addr: SockAddr,
-        usable_stack_bytes: Int,
-        n_shards: Int,
-        use_mac_handoff: Bool,
-        var shard_wakers: List[ShardWaker],
-        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]],
-        ready_flag: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]],
-    ):
-        self.make_svc = make_svc
-        self.make_lock = Atomic[UInt8](UInt8(0))
-        self.config = config.copy()
+    def __init__(out self, var upgrade_handler: Self.U):
+        self.date_cache = DateCache()
         self.upgrade_handler = upgrade_handler^
-        self.addr = addr.copy()
-        self.usable_stack_bytes = usable_stack_bytes
-        self.n_shards = n_shards
-        self.use_mac_handoff = use_mac_handoff
-        self.bound_addr = addr.copy()
-        self.bound_ready = Atomic[UInt8](0)
-        self.bound_failed = Atomic[UInt8](0)
-        self.shards_ready = Atomic[Int](0)
-        self.shard_wakers = shard_wakers^
-        self.on_bound = on_bound
-        self.ready_flag = ready_flag
-
-        var slots_alloc = alloc(Layout[_HttpShardHandoff](length=n_shards))
-        self.handoff_slots = slots_alloc^.unsafe_leak()
-        for i in range(n_shards):
-
-            def _mk_slot() -> _HttpShardHandoff:
-                return _HttpShardHandoff()
-
-            self.handoff_slots.unsafe_offset(i).unsafe_write(init_with=_mk_slot)
-            if i < len(self.shard_wakers):
-                self.handoff_slots.unsafe_offset(i)[].waker = Optional(
-                    self.shard_wakers[i].copy()
-                )
-        self.has_slots = True
-
-        var notif_alloc = alloc(Layout[Notify](length=n_shards))
-        self.bound_notifies = notif_alloc^.unsafe_leak()
-        for i in range(n_shards):
-
-            def _mk_notify() -> Notify:
-                return Notify()
-
-            self.bound_notifies.unsafe_offset(i).unsafe_write(
-                init_with=_mk_notify
-            )
-        self.has_notifies = True
-
-    def __deinit__(deinit self):
-        if self.has_slots:
-            for i in range(self.n_shards):
-                self.handoff_slots.unsafe_offset(i).unsafe_deinit_pointee()
-            dealloc(
-                Allocation[_HttpShardHandoff](
-                    unsafe_owned_ptr=self.handoff_slots,
-                    layout=Layout[_HttpShardHandoff](length=self.n_shards),
-                )
-            )
-        if self.has_notifies:
-            for i in range(self.n_shards):
-                self.bound_notifies.unsafe_offset(i).unsafe_deinit_pointee()
-            dealloc(
-                Allocation[Notify](
-                    unsafe_owned_ptr=self.bound_notifies,
-                    layout=Layout[Notify](length=self.n_shards),
-                )
-            )
 
 
 struct _TcpConnTaskArg[
@@ -849,268 +772,6 @@ def _tls_conn_fiber[
         )
     except:
         pass
-
-
-def _mark_shard_ready[
-    M: MakeService & Sync,
-    U: UpgradeHandler & Copyable & Send,
-](sh: MutPointer[_HttpMultiShardShared[M, U], MutUntrackedOrigin]):
-    var prev = sh[].shards_ready.fetch_add[ordering=Ordering.sequential](1)
-    if prev + 1 == sh[].n_shards:
-        if case .some(bp) = sh[].on_bound:
-            bp[] = sh[].bound_addr.copy()
-        if case .some(rf) = sh[].ready_flag:
-            fence[ordering=Ordering.sequential]()
-            rf[].store[ordering=Ordering.release](UInt8(1))
-
-
-def _http_shard_worker[
-    P: Proactor,
-    M: MakeService & Sync,
-    U: UpgradeHandler & Copyable & Send,
-](
-    mut io: FiberIo[P],
-    sid: Int,
-    tok: StopToken,
-    sh: MutPointer[_HttpMultiShardShared[M, U], MutUntrackedOrigin],
-) raises:
-    while True:
-        var expected: UInt8 = 0
-        if sh[].make_lock.compare_exchange[
-            success_ordering=Ordering.acquire,
-            failure_ordering=Ordering.relaxed,
-        ](expected, UInt8(1)):
-            break
-        while sh[].make_lock.load[ordering=Ordering.relaxed]() != 0:
-            cpu_relax()
-
-    var config = sh[].config.copy()
-    var uh = sh[].upgrade_handler.copy()
-    var svc: M.Svc
-    try:
-        svc = sh[].make_svc[].make_service(sid)
-    except make_err:
-        sh[].make_lock.store[ordering=Ordering.release](UInt8(0))
-        raise make_err^
-    sh[].make_lock.store[ordering=Ordering.release](UInt8(0))
-
-    var date_cache = DateCache()
-    var grp = IoGroup.for_io(io)
-    if config.max_connections_per_shard > 0:
-        grp.set_max_concurrency(config.max_connections_per_shard)
-
-    var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
-    var dc_ptr = Pointer(to=date_cache).unsafe_origin_cast[MutUntrackedOrigin]()
-    var cfg_ptr = Pointer(to=config).unsafe_origin_cast[MutUntrackedOrigin]()
-    var uh_ptr = Pointer(to=uh).unsafe_origin_cast[MutUntrackedOrigin]()
-    var tok_ptr = Pointer(to=tok).unsafe_origin_cast[MutUntrackedOrigin]()
-    var stack_bytes = sh[].usable_stack_bytes
-    var n_shards = sh[].n_shards
-    var use_mac = sh[].use_mac_handoff
-
-    var my_waker: Optional[ShardWaker] = None
-    if sid < len(sh[].shard_wakers):
-        my_waker = Optional(sh[].shard_wakers[sid].copy())
-
-    var loop_err: Optional[Error] = None
-    try:
-        if use_mac and sid > 0:
-            # macOS worker shard: wait for shard 0 bind status then drain handoff ring.
-            while (
-                sh[].bound_ready.load[ordering=Ordering.acquire]() == 0
-                and sh[].bound_failed.load[ordering=Ordering.acquire]() == 0
-                and not tok.stop_requested()
-            ):
-                try:
-                    io.async_op(
-                        sh[]
-                        .bound_notifies.unsafe_offset(sid)[]
-                        .notified(my_waker.copy())
-                        | with_stop_token(tok)
-                    )
-                except:
-                    break
-
-            if (
-                sh[].bound_failed.load[ordering=Ordering.acquire]() == 0
-                and not tok.stop_requested()
-            ):
-                _mark_shard_ready(sh)
-                var slot = sh[].handoff_slots.unsafe_offset(sid)
-                while True:
-                    var drained_any = False
-                    while case .some(fd) = slot[].ring.try_pop():
-                        drained_any = True
-                        if tok.stop_requested():
-                            try:
-                                io.io_close(fd)
-                            except:
-                                pass
-                            continue
-                        var conn = TcpStream.from_fd(fd)
-                        var carg = _TcpConnTaskArg[M.Svc, U](
-                            conn^,
-                            svc.copy(),
-                            dc_ptr,
-                            cfg_ptr,
-                            uh_ptr[].copy(),
-                            tok,
-                        )
-                        grp.spawn(
-                            io,
-                            carg^,
-                            _tcp_conn_fiber[FiberIo[P], M.Svc, U],
-                            stack_bytes,
-                        )
-                        _ = grp.reap_completed(io.worker())
-
-                    if (
-                        tok.stop_requested()
-                        or slot[].closed.load[ordering=Ordering.acquire]() != 0
-                    ):
-                        while case .some(rem_fd) = slot[].ring.try_pop():
-                            try:
-                                io.io_close(rem_fd)
-                            except:
-                                pass
-                        break
-
-                    if not drained_any:
-                        try:
-                            io.async_op(
-                                slot[].notify.notified(my_waker.copy())
-                                | with_stop_token(tok)
-                            )
-                        except:
-                            break
-        else:
-            # Listener shard:
-            # - Linux SO_REUSEPORT: Shard 0 binds first (resolving port 0), notifies others.
-            # - macOS / single-shard: Shard 0 binds alone.
-            if sid > 0:
-                while (
-                    sh[].bound_ready.load[ordering=Ordering.acquire]() == 0
-                    and sh[].bound_failed.load[ordering=Ordering.acquire]() == 0
-                    and not tok.stop_requested()
-                ):
-                    try:
-                        io.async_op(
-                            sh[]
-                            .bound_notifies.unsafe_offset(sid)[]
-                            .notified(my_waker.copy())
-                            | with_stop_token(tok)
-                        )
-                    except:
-                        break
-
-            if (
-                sh[].bound_failed.load[ordering=Ordering.acquire]() == 0
-                and not tok.stop_requested()
-            ):
-                var target_addr = (
-                    sh[].addr.copy() if sid == 0 else sh[].bound_addr.copy()
-                )
-                var listener: TcpListener
-                try:
-                    listener = TcpListener.bind(
-                        io,
-                        target_addr,
-                        reuse_port=config.reuse_port,
-                        backlog=config.backlog,
-                    )
-                except bind_err:
-                    if sid == 0:
-                        sh[].bound_failed.store[ordering=Ordering.release](
-                            UInt8(1)
-                        )
-                        for k in range(1, n_shards):
-                            sh[].bound_notifies.unsafe_offset(k)[].notify_one()
-                            sh[].handoff_slots.unsafe_offset(k)[].closed.store[
-                                ordering=Ordering.release
-                            ](UInt8(1))
-                            sh[].handoff_slots.unsafe_offset(
-                                k
-                            )[].notify.notify_one()
-                    raise bind_err.to_error()
-
-                if sid == 0:
-                    try:
-                        sh[].bound_addr = listener.local_addr()
-                    except:
-                        sh[].bound_addr = listener.addr.copy()
-                    sh[].bound_ready.store[ordering=Ordering.release](UInt8(1))
-                    for k in range(1, n_shards):
-                        sh[].bound_notifies.unsafe_offset(k)[].notify_one()
-
-                _mark_shard_ready(sh)
-
-                var rr = 0
-                with listener^.closing(io) as l:
-                    while not tok.stop_requested():
-                        var stream: TcpStream
-                        try:
-                            stream = l[].accept_resilient(io, tok)
-                        except acc_err:
-                            if (
-                                acc_err == IoError.STOPPED
-                                or acc_err == IoError.CANCELED
-                            ):
-                                break
-                            raise acc_err.to_error()
-
-                        var handed_off = False
-                        comptime if CompilationTarget.is_macos() and P != SimProactor:
-                            if use_mac and n_shards > 1:
-                                var dst = rr % n_shards
-                                rr += 1
-                                if dst > 0:
-                                    var raw_fd = stream.fd
-                                    var dst_slot = (
-                                        sh[].handoff_slots.unsafe_offset(dst)
-                                    )
-                                    if dst_slot[].ring.try_push(raw_fd):
-                                        dst_slot[].notify.notify_one()
-                                        handed_off = True
-
-                        if not handed_off:
-                            var carg = _TcpConnTaskArg[M.Svc, U](
-                                stream^,
-                                svc.copy(),
-                                dc_ptr,
-                                cfg_ptr,
-                                uh_ptr[].copy(),
-                                tok,
-                            )
-                            grp.spawn(
-                                io,
-                                carg^,
-                                _tcp_conn_fiber[FiberIo[P], M.Svc, U],
-                                stack_bytes,
-                            )
-                            _ = grp.reap_completed(io.worker())
-
-                if sid == 0 and use_mac:
-                    for k in range(1, n_shards):
-                        sh[].handoff_slots.unsafe_offset(k)[].closed.store[
-                            ordering=Ordering.release
-                        ](UInt8(1))
-                        sh[].handoff_slots.unsafe_offset(
-                            k
-                        )[].notify.notify_one()
-    except e:
-        loop_err = Optional(e^)
-
-    # Critical lifecycle guarantee: wait for ALL active connection fibers on this
-    # shard BEFORE destroying shard-local `date_cache` and `!Send` `svc`!
-    _ = grp^.wait_all(io)
-    _ = tok_ptr
-    _ = svc_ptr
-    _ = config^
-    _ = date_cache^
-    _ = svc^
-
-    if case .some(ref err) = loop_err:
-        raise err.copy()
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1259,6 +920,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
             loop_err = Optional(e^)
 
         _ = grp^.wait_all(io)
+        svc.on_shard_shutdown(io)
         _ = cfg_copy^
         _ = upgrade_handler^
         if case .some(ref err) = loop_err:
@@ -1385,6 +1047,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
             loop_err = Optional(e^)
 
         _ = grp^.wait_all(io)
+        svc.on_shard_shutdown(io)
         _ = cfg_copy^
         _ = upgrade_handler^
         if case .some(ref err) = loop_err:
@@ -1436,42 +1099,63 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
     ) raises:
         """Runs shared-nothing HTTP server across all P-core shards of `Runtime[P]`.
 
-        Each shard instantiates its own `!Send` `M.Svc` and `DateCache` on the shard
-        thread and destroys them only after `IoGroup.wait_all(io)` drains every active
-        connection fiber on that shard.
+        Delegates Linux `SO_REUSEPORT` port-0 bind coordination and macOS
+        Shard-0 FD handoff to `Runtime.serve_service_all_shards` /
+        `ShardedTcpListener`. Each shard instantiates its own `!Send` `M.Svc`
+        via `make_svc.make_service(shard_idx)`, runs off-loop TLS handshakes
+        inside connection fibers, drains all active connection fibers via
+        `IoGroup.wait_all(io)`, and invokes `make_svc.on_shard_shutdown(io, svc)`
+        before dropping `svc` on its owning shard thread.
         """
         var n_shards = rt.num_p_shards()
         if n_shards < 1:
             n_shards = 1
-        var use_mac_handoff = False
-        comptime if CompilationTarget.is_macos() and P != SimProactor:
-            use_mac_handoff = n_shards > 1
+        var slots = List[_ShardHttpSlot[U]](capacity=n_shards)
+        for _ in range(n_shards):
+            slots.append(_ShardHttpSlot[U](upgrade_handler.copy()))
+        var slots_ptr = slots.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var cfg_copy = self.config.copy()
+        var cfg_ptr = Pointer(to=cfg_copy).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
 
-        var wakers = List[ShardWaker](capacity=n_shards)
-        for i in range(n_shards):
-            wakers.append(rt.waker(i))
+        def _http_conn_handler(
+            mut cio: FiberIo[P],
+            var tcp: TcpStream,
+            peer_addr: SockAddr,
+            var conn_svc: M.Svc,
+            shard_idx: Int,
+            tok: StopToken,
+        ) raises {imm slots_ptr, imm cfg_ptr, imm n_shards}:
+            var sidx = shard_idx if shard_idx < n_shards else 0
+            ref slot = slots_ptr[unsafe_offset=sidx]
+            serve_accepted_tcp(
+                cio,
+                tcp^,
+                conn_svc,
+                slot.date_cache,
+                cfg_ptr[],
+                slot.upgrade_handler.copy(),
+                Optional(peer_addr.copy()),
+                tok,
+            )
 
-        var shared = _HttpMultiShardShared[M, U](
-            Pointer(to=make_svc).unsafe_origin_cast[MutUntrackedOrigin](),
-            self.config,
-            upgrade_handler^,
+        rt.serve_service_all_shards(
             addr,
-            usable_stack_bytes,
-            n_shards,
-            use_mac_handoff,
-            wakers^,
-            on_bound,
-            ready_flag,
+            make_svc,
+            _http_conn_handler,
+            reuse_port=self.config.reuse_port,
+            backlog=self.config.backlog,
+            max_connections_per_shard=self.config.max_connections_per_shard,
+            usable_stack_bytes=usable_stack_bytes,
+            on_bound=on_bound,
+            ready_flag=ready_flag,
         )
-        var sh_ptr = Pointer(to=shared).unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def _shard_entry(
-            mut io: FiberIo[P], sid: Int, tok: StopToken
-        ) raises {imm sh_ptr}:
-            _http_shard_worker[P, M, U](io, sid, tok, sh_ptr)
-
-        rt.run_on_all_shards(_shard_entry, usable_stack_bytes)
-        _ = shared^
+        _ = cfg_copy^
+        _ = slots^
+        _ = upgrade_handler^
 
     def serve_all_shards[
         P: Proactor,

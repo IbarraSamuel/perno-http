@@ -9,11 +9,8 @@ Re-exports `RedirectPolicy`, `PoolConfig`, and `TimeoutConfig` from
 `perno_http.client_pool`.
 """
 
-from perno.core.duration import Duration
-from perno.core.traits import Send
-from perno.io.dns import AsyncDnsResolver
-from perno.io.tcp import SockAddr
-from perno.io.traits import Io
+from perno import Duration, SockAddr
+from perno.spi import AsyncDnsResolver, Io, Send
 from perno_http.client import HttpClient
 from perno_http.client_pool import (
     ClientPool,
@@ -23,13 +20,13 @@ from perno_http.client_pool import (
 )
 from perno_http.error import HttpError, HttpErrorCode
 from perno_http.server_config import H2SettingsConfig, LimitsConfig
-from perno_tls.config import (
+from perno_tls import (
     SessionCacheConfig,
     SessionCacheMode,
     TlsClientConfig,
     TlsConfig,
+    TlsConnector,
 )
-from perno_tls.connector import TlsConnector
 
 
 def _build_default_tls_connector(

@@ -12,7 +12,7 @@ clients/servers and upper web layers (`perno-web`):
 from std.collections import List, Span
 
 from perno.bytes import Bytes, BytesMut
-from perno.core.traits import Send
+from perno.spi import Send
 from perno_http.date_cache import parse_http_date
 from perno_http.error import HttpError, HttpErrorCode
 from perno_http.headers import HeaderId, HeaderMap
