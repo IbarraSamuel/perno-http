@@ -81,8 +81,8 @@ environments:
       - conda: https://conda.modular.com/max-nightly/linux-64/mojo-compiler-1.3.0.dev2026120805-release.conda
       - conda: https://conda.modular.com/max-nightly/noarch/mblack-26.8.0.dev2026120805-release.conda
       - conda: https://conda.modular.com/max-nightly/noarch/mojo-python-1.3.0.dev2026120805-libpython_release.conda
-      - conda_source: perno-tls[1ab253de] @ git+https://github.com/ibarrasamuel/perno-tls?rev=3739cfa18f4d1de59d28c045768825e846f0aeb6#3739cfa18f4d1de59d28c045768825e846f0aeb6
-      - conda_source: perno[7da94c4d] @ git+https://github.com/ibarrasamuel/perno?rev=aca6966def4e3e5d5613662d4c16ad4d9c158033#aca6966def4e3e5d5613662d4c16ad4d9c158033
+      - conda_source: perno-tls[8598d7f7] @ git+https://github.com/ibarrasamuel/perno-tls?rev=120513f343a4ad521a07f4e10907510b23179f83#120513f343a4ad521a07f4e10907510b23179f83
+      - conda_source: perno[f1250e0d] @ git+https://github.com/ibarrasamuel/perno?rev=6a7602876f91839944de0cf213e66b7d03b66d2f#6a7602876f91839944de0cf213e66b7d03b66d2f
       linux-aarch64:
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/_openmp_mutex-4.5-20_gnu.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/bzip2-1.0.8-h4777abc_10.conda
@@ -137,8 +137,8 @@ environments:
       - conda: https://conda.modular.com/max-nightly/linux-aarch64/mojo-compiler-1.3.0.dev2026120805-release.conda
       - conda: https://conda.modular.com/max-nightly/noarch/mblack-26.8.0.dev2026120805-release.conda
       - conda: https://conda.modular.com/max-nightly/noarch/mojo-python-1.3.0.dev2026120805-libpython_release.conda
-      - conda_source: perno-tls[d2b4e6de] @ git+https://github.com/ibarrasamuel/perno-tls?rev=3739cfa18f4d1de59d28c045768825e846f0aeb6#3739cfa18f4d1de59d28c045768825e846f0aeb6
-      - conda_source: perno[1c5d6ad9] @ git+https://github.com/ibarrasamuel/perno?rev=aca6966def4e3e5d5613662d4c16ad4d9c158033#aca6966def4e3e5d5613662d4c16ad4d9c158033
+      - conda_source: perno-tls[045eac82] @ git+https://github.com/ibarrasamuel/perno-tls?rev=120513f343a4ad521a07f4e10907510b23179f83#120513f343a4ad521a07f4e10907510b23179f83
+      - conda_source: perno[7aa8033a] @ git+https://github.com/ibarrasamuel/perno?rev=6a7602876f91839944de0cf213e66b7d03b66d2f#6a7602876f91839944de0cf213e66b7d03b66d2f
       osx-arm64:
       - conda: https://conda.anaconda.org/conda-forge/noarch/_python_abi3_support-1.0-hd8ed1ab_3.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
@@ -192,8 +192,8 @@ environments:
       - conda: https://conda.modular.com/max-nightly/noarch/mojo-python-1.3.0.dev2026120805-libpython_release.conda
       - conda: https://conda.modular.com/max-nightly/osx-arm64/mojo-1.3.0.dev2026120805-release.conda
       - conda: https://conda.modular.com/max-nightly/osx-arm64/mojo-compiler-1.3.0.dev2026120805-release.conda
-      - conda_source: perno-tls[4150b8bd] @ git+https://github.com/ibarrasamuel/perno-tls?rev=3739cfa18f4d1de59d28c045768825e846f0aeb6#3739cfa18f4d1de59d28c045768825e846f0aeb6
-      - conda_source: perno[2b41dc69] @ git+https://github.com/ibarrasamuel/perno?rev=aca6966def4e3e5d5613662d4c16ad4d9c158033#aca6966def4e3e5d5613662d4c16ad4d9c158033
+      - conda_source: perno-tls[6d403a68] @ git+https://github.com/ibarrasamuel/perno-tls?rev=120513f343a4ad521a07f4e10907510b23179f83#120513f343a4ad521a07f4e10907510b23179f83
+      - conda_source: perno[34940f6e] @ git+https://github.com/ibarrasamuel/perno?rev=6a7602876f91839944de0cf213e66b7d03b66d2f#6a7602876f91839944de0cf213e66b7d03b66d2f
   default:
     channels:
     - url: https://conda.modular.com/max-nightly/
@@ -249,8 +249,8 @@ environments:
       - conda: https://conda.modular.com/max-nightly/linux-64/mojo-compiler-1.3.0.dev2026120805-release.conda
       - conda: https://conda.modular.com/max-nightly/noarch/mblack-26.8.0.dev2026120805-release.conda
       - conda: https://conda.modular.com/max-nightly/noarch/mojo-python-1.3.0.dev2026120805-libpython_release.conda
-      - conda_source: perno-tls[1ab253de] @ git+https://github.com/ibarrasamuel/perno-tls?rev=3739cfa18f4d1de59d28c045768825e846f0aeb6#3739cfa18f4d1de59d28c045768825e846f0aeb6
-      - conda_source: perno[7da94c4d] @ git+https://github.com/ibarrasamuel/perno?rev=aca6966def4e3e5d5613662d4c16ad4d9c158033#aca6966def4e3e5d5613662d4c16ad4d9c158033
+      - conda_source: perno-tls[8598d7f7] @ git+https://github.com/ibarrasamuel/perno-tls?rev=120513f343a4ad521a07f4e10907510b23179f83#120513f343a4ad521a07f4e10907510b23179f83
+      - conda_source: perno[f1250e0d] @ git+https://github.com/ibarrasamuel/perno?rev=6a7602876f91839944de0cf213e66b7d03b66d2f#6a7602876f91839944de0cf213e66b7d03b66d2f
       linux-aarch64:
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/_openmp_mutex-4.5-20_gnu.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/bzip2-1.0.8-h4777abc_10.conda
@@ -301,8 +301,8 @@ environments:
       - conda: https://conda.modular.com/max-nightly/linux-aarch64/mojo-compiler-1.3.0.dev2026120805-release.conda
       - conda: https://conda.modular.com/max-nightly/noarch/mblack-26.8.0.dev2026120805-release.conda
       - conda: https://conda.modular.com/max-nightly/noarch/mojo-python-1.3.0.dev2026120805-libpython_release.conda
-      - conda_source: perno-tls[d2b4e6de] @ git+https://github.com/ibarrasamuel/perno-tls?rev=3739cfa18f4d1de59d28c045768825e846f0aeb6#3739cfa18f4d1de59d28c045768825e846f0aeb6
-      - conda_source: perno[1c5d6ad9] @ git+https://github.com/ibarrasamuel/perno?rev=aca6966def4e3e5d5613662d4c16ad4d9c158033#aca6966def4e3e5d5613662d4c16ad4d9c158033
+      - conda_source: perno-tls[045eac82] @ git+https://github.com/ibarrasamuel/perno-tls?rev=120513f343a4ad521a07f4e10907510b23179f83#120513f343a4ad521a07f4e10907510b23179f83
+      - conda_source: perno[7aa8033a] @ git+https://github.com/ibarrasamuel/perno?rev=6a7602876f91839944de0cf213e66b7d03b66d2f#6a7602876f91839944de0cf213e66b7d03b66d2f
       osx-arm64:
       - conda: https://conda.anaconda.org/conda-forge/noarch/_python_abi3_support-1.0-hd8ed1ab_3.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
@@ -347,8 +347,8 @@ environments:
       - conda: https://conda.modular.com/max-nightly/noarch/mojo-python-1.3.0.dev2026120805-libpython_release.conda
       - conda: https://conda.modular.com/max-nightly/osx-arm64/mojo-1.3.0.dev2026120805-release.conda
       - conda: https://conda.modular.com/max-nightly/osx-arm64/mojo-compiler-1.3.0.dev2026120805-release.conda
-      - conda_source: perno-tls[4150b8bd] @ git+https://github.com/ibarrasamuel/perno-tls?rev=3739cfa18f4d1de59d28c045768825e846f0aeb6#3739cfa18f4d1de59d28c045768825e846f0aeb6
-      - conda_source: perno[2b41dc69] @ git+https://github.com/ibarrasamuel/perno?rev=aca6966def4e3e5d5613662d4c16ad4d9c158033#aca6966def4e3e5d5613662d4c16ad4d9c158033
+      - conda_source: perno-tls[6d403a68] @ git+https://github.com/ibarrasamuel/perno-tls?rev=120513f343a4ad521a07f4e10907510b23179f83#120513f343a4ad521a07f4e10907510b23179f83
+      - conda_source: perno[34940f6e] @ git+https://github.com/ibarrasamuel/perno?rev=6a7602876f91839944de0cf213e66b7d03b66d2f#6a7602876f91839944de0cf213e66b7d03b66d2f
 packages:
 - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
   build_number: 20
@@ -2044,7 +2044,86 @@ packages:
   run_exports: {}
   size: 59312980
   timestamp: 1796707849868
-- conda_source: perno-tls[1ab253de] @ git+https://github.com/ibarrasamuel/perno-tls?rev=3739cfa18f4d1de59d28c045768825e846f0aeb6#3739cfa18f4d1de59d28c045768825e846f0aeb6
+- conda_source: perno-tls[045eac82] @ git+https://github.com/ibarrasamuel/perno-tls?rev=120513f343a4ad521a07f4e10907510b23179f83#120513f343a4ad521a07f4e10907510b23179f83
+  version: 0.1.0
+  build: he8cfe8b_0
+  subdir: linux-aarch64
+  variants:
+    target_platform: linux-aarch64
+  depends:
+  - ca-certificates
+  - mojo-compiler ==1.3.0.dev2026120805 release
+  - openssl >=3.0,<4
+  - perno
+  license: Apache-2.0
+  source_depends:
+    perno:
+      git: https://github.com/IbarraSamuel/perno
+      rev: 6a7602876f91839944de0cf213e66b7d03b66d2f
+  host_packages:
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/_openmp_mutex-4.5-20_gnu.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/bzip2-1.0.8-h4777abc_10.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/ld_impl_linux-aarch64-2.46.1-bootstrap_h5389653_3.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libedit-3.1.20260512-pl5321hc48eb74_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libexpat-2.11.0-h4154aff_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libffi-3.7.0-hdaad0be_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgcc-16.2.0-h205dda4_7.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgomp-16.2.0-h8acb6b2_7.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/liblzma-5.8.5-h5bc82ec_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libmpdec-4.0.0-he30d5cf_2.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libpython-3.15.2-hc71fabe_103_cp315.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libsqlite-3.55.0-hd26f1b6_100.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libuuid-2.42.4-hd6fdeab_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libzlib-1.3.2-hef77f89_4.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/ncurses-6.6-h2b6f883_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/openssl-3.6.5-he6ad1d5_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/python-3.15.2-h1c0d211_103_cp315.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/tk-8.6.13-noxft_hf03c496_4.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/zstd-1.6.0-hb4c5c4e_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.15-9_cp315.conda
+  - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
+  - conda: https://conda.modular.com/max-nightly/linux-aarch64/mojo-compiler-1.3.0.dev2026120805-release.conda
+  - conda: https://conda.modular.com/max-nightly/noarch/mojo-python-1.3.0.dev2026120805-libpython_release.conda
+  - conda_source: perno[7aa8033a] @ git+https://github.com/ibarrasamuel/perno?rev=6a7602876f91839944de0cf213e66b7d03b66d2f#6a7602876f91839944de0cf213e66b7d03b66d2f
+- conda_source: perno-tls[6d403a68] @ git+https://github.com/ibarrasamuel/perno-tls?rev=120513f343a4ad521a07f4e10907510b23179f83#120513f343a4ad521a07f4e10907510b23179f83
+  version: 0.1.0
+  build: h60d57d3_0
+  subdir: osx-arm64
+  variants:
+    target_platform: osx-arm64
+  depends:
+  - ca-certificates
+  - mojo-compiler ==1.3.0.dev2026120805 release
+  - openssl >=3.0,<4
+  - perno
+  license: Apache-2.0
+  source_depends:
+    perno:
+      git: https://github.com/IbarraSamuel/perno
+      rev: 6a7602876f91839944de0cf213e66b7d03b66d2f
+  host_packages:
+  - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.15-9_cp315.conda
+  - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/bzip2-1.0.8-h4e30115_10.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libedit-3.1.20260512-pl5321h26f1114_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libexpat-2.11.0-h367fcd6_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libffi-3.7.0-h47dc5ef_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/liblzma-5.8.5-hd9a3630_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libmpdec-4.0.0-h84a0fba_2.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libpython-3.15.2-hb350d79_103_cp315.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libsqlite-3.55.0-hcf5279c_100.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libzlib-1.3.2-hd9a3630_4.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/ncurses-6.6-he64c551_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/openssl-3.6.5-h55eecbc_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/python-3.15.2-h3dc335a_103_cp315.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/tk-8.6.13-hbeba79b_4.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.6.0-hc9dc16f_0.conda
+  - conda: https://conda.modular.com/max-nightly/noarch/mojo-python-1.3.0.dev2026120805-libpython_release.conda
+  - conda: https://conda.modular.com/max-nightly/osx-arm64/mojo-compiler-1.3.0.dev2026120805-release.conda
+  - conda_source: perno[34940f6e] @ git+https://github.com/ibarrasamuel/perno?rev=6a7602876f91839944de0cf213e66b7d03b66d2f#6a7602876f91839944de0cf213e66b7d03b66d2f
+- conda_source: perno-tls[8598d7f7] @ git+https://github.com/ibarrasamuel/perno-tls?rev=120513f343a4ad521a07f4e10907510b23179f83#120513f343a4ad521a07f4e10907510b23179f83
   version: 0.1.0
   build: hb0f4dca_0
   subdir: linux-64
@@ -2059,7 +2138,7 @@ packages:
   source_depends:
     perno:
       git: https://github.com/IbarraSamuel/perno
-      rev: aca6966def4e3e5d5613662d4c16ad4d9c158033
+      rev: 6a7602876f91839944de0cf213e66b7d03b66d2f
   host_packages:
   - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
   - conda: https://conda.anaconda.org/conda-forge/linux-64/bzip2-1.0.8-hda65f42_10.conda
@@ -2084,23 +2163,16 @@ packages:
   - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
   - conda: https://conda.modular.com/max-nightly/linux-64/mojo-compiler-1.3.0.dev2026120805-release.conda
   - conda: https://conda.modular.com/max-nightly/noarch/mojo-python-1.3.0.dev2026120805-nolibpython_release.conda
-  - conda_source: perno[7da94c4d] @ git+https://github.com/ibarrasamuel/perno?rev=aca6966def4e3e5d5613662d4c16ad4d9c158033#aca6966def4e3e5d5613662d4c16ad4d9c158033
-- conda_source: perno-tls[4150b8bd] @ git+https://github.com/ibarrasamuel/perno-tls?rev=3739cfa18f4d1de59d28c045768825e846f0aeb6#3739cfa18f4d1de59d28c045768825e846f0aeb6
+  - conda_source: perno[f1250e0d] @ git+https://github.com/ibarrasamuel/perno?rev=6a7602876f91839944de0cf213e66b7d03b66d2f#6a7602876f91839944de0cf213e66b7d03b66d2f
+- conda_source: perno[34940f6e] @ git+https://github.com/ibarrasamuel/perno?rev=6a7602876f91839944de0cf213e66b7d03b66d2f#6a7602876f91839944de0cf213e66b7d03b66d2f
   version: 0.1.0
   build: h60d57d3_0
   subdir: osx-arm64
   variants:
     target_platform: osx-arm64
   depends:
-  - ca-certificates
   - mojo-compiler ==1.3.0.dev2026120805 release
-  - openssl >=3.0,<4
-  - perno
   license: Apache-2.0
-  source_depends:
-    perno:
-      git: https://github.com/IbarraSamuel/perno
-      rev: aca6966def4e3e5d5613662d4c16ad4d9c158033
   host_packages:
   - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
   - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.15-9_cp315.conda
@@ -2121,50 +2193,7 @@ packages:
   - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.6.0-hc9dc16f_0.conda
   - conda: https://conda.modular.com/max-nightly/noarch/mojo-python-1.3.0.dev2026120805-libpython_release.conda
   - conda: https://conda.modular.com/max-nightly/osx-arm64/mojo-compiler-1.3.0.dev2026120805-release.conda
-  - conda_source: perno[2b41dc69] @ git+https://github.com/ibarrasamuel/perno?rev=aca6966def4e3e5d5613662d4c16ad4d9c158033#aca6966def4e3e5d5613662d4c16ad4d9c158033
-- conda_source: perno-tls[d2b4e6de] @ git+https://github.com/ibarrasamuel/perno-tls?rev=3739cfa18f4d1de59d28c045768825e846f0aeb6#3739cfa18f4d1de59d28c045768825e846f0aeb6
-  version: 0.1.0
-  build: he8cfe8b_0
-  subdir: linux-aarch64
-  variants:
-    target_platform: linux-aarch64
-  depends:
-  - ca-certificates
-  - mojo-compiler ==1.3.0.dev2026120805 release
-  - openssl >=3.0,<4
-  - perno
-  license: Apache-2.0
-  source_depends:
-    perno:
-      git: https://github.com/IbarraSamuel/perno
-      rev: aca6966def4e3e5d5613662d4c16ad4d9c158033
-  host_packages:
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/_openmp_mutex-4.5-20_gnu.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/bzip2-1.0.8-h4777abc_10.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/ld_impl_linux-aarch64-2.46.1-bootstrap_h5389653_3.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libedit-3.1.20260512-pl5321hc48eb74_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libexpat-2.11.0-h4154aff_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libffi-3.7.0-hdaad0be_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgcc-16.2.0-h205dda4_7.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgomp-16.2.0-h8acb6b2_7.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/liblzma-5.8.5-h5bc82ec_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libmpdec-4.0.0-he30d5cf_2.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libpython-3.15.2-hc71fabe_103_cp315.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libsqlite-3.55.0-hd26f1b6_100.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libuuid-2.42.4-hd6fdeab_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libzlib-1.3.2-hef77f89_4.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/ncurses-6.6-h2b6f883_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/openssl-3.6.5-he6ad1d5_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/python-3.15.2-h1c0d211_103_cp315.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/tk-8.6.13-noxft_hf03c496_4.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/zstd-1.6.0-hb4c5c4e_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.15-9_cp315.conda
-  - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
-  - conda: https://conda.modular.com/max-nightly/linux-aarch64/mojo-compiler-1.3.0.dev2026120805-release.conda
-  - conda: https://conda.modular.com/max-nightly/noarch/mojo-python-1.3.0.dev2026120805-libpython_release.conda
-  - conda_source: perno[1c5d6ad9] @ git+https://github.com/ibarrasamuel/perno?rev=aca6966def4e3e5d5613662d4c16ad4d9c158033#aca6966def4e3e5d5613662d4c16ad4d9c158033
-- conda_source: perno[1c5d6ad9] @ git+https://github.com/ibarrasamuel/perno?rev=aca6966def4e3e5d5613662d4c16ad4d9c158033#aca6966def4e3e5d5613662d4c16ad4d9c158033
+- conda_source: perno[7aa8033a] @ git+https://github.com/ibarrasamuel/perno?rev=6a7602876f91839944de0cf213e66b7d03b66d2f#6a7602876f91839944de0cf213e66b7d03b66d2f
   version: 0.1.0
   build: he8cfe8b_0
   subdir: linux-aarch64
@@ -2198,36 +2227,7 @@ packages:
   - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
   - conda: https://conda.modular.com/max-nightly/linux-aarch64/mojo-compiler-1.3.0.dev2026120805-release.conda
   - conda: https://conda.modular.com/max-nightly/noarch/mojo-python-1.3.0.dev2026120805-libpython_release.conda
-- conda_source: perno[2b41dc69] @ git+https://github.com/ibarrasamuel/perno?rev=aca6966def4e3e5d5613662d4c16ad4d9c158033#aca6966def4e3e5d5613662d4c16ad4d9c158033
-  version: 0.1.0
-  build: h60d57d3_0
-  subdir: osx-arm64
-  variants:
-    target_platform: osx-arm64
-  depends:
-  - mojo-compiler ==1.3.0.dev2026120805 release
-  license: Apache-2.0
-  host_packages:
-  - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.15-9_cp315.conda
-  - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/bzip2-1.0.8-h4e30115_10.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libedit-3.1.20260512-pl5321h26f1114_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libexpat-2.11.0-h367fcd6_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libffi-3.7.0-h47dc5ef_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/liblzma-5.8.5-hd9a3630_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libmpdec-4.0.0-h84a0fba_2.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libpython-3.15.2-hb350d79_103_cp315.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libsqlite-3.55.0-hcf5279c_100.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libzlib-1.3.2-hd9a3630_4.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/ncurses-6.6-he64c551_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/openssl-3.6.5-h55eecbc_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/python-3.15.2-h3dc335a_103_cp315.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/tk-8.6.13-hbeba79b_4.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.6.0-hc9dc16f_0.conda
-  - conda: https://conda.modular.com/max-nightly/noarch/mojo-python-1.3.0.dev2026120805-libpython_release.conda
-  - conda: https://conda.modular.com/max-nightly/osx-arm64/mojo-compiler-1.3.0.dev2026120805-release.conda
-- conda_source: perno[7da94c4d] @ git+https://github.com/ibarrasamuel/perno?rev=aca6966def4e3e5d5613662d4c16ad4d9c158033#aca6966def4e3e5d5613662d4c16ad4d9c158033
+- conda_source: perno[f1250e0d] @ git+https://github.com/ibarrasamuel/perno?rev=6a7602876f91839944de0cf213e66b7d03b66d2f#6a7602876f91839944de0cf213e66b7d03b66d2f
   version: 0.1.0
   build: hb0f4dca_0
   subdir: linux-64

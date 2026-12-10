@@ -1,6 +1,6 @@
 # Compatibility, Stability Tiers & Packaging Policy
 
-`perno-http` targets Unix platforms natively on exact Mojo nightly **`==1.3.0.dev2026120805`**, pinned [`perno`](https://github.com/IbarraSamuel/perno) (`aca6966def4e3e5d5613662d4c16ad4d9c158033`), and pinned [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`3739cfa18f4d1de59d28c045768825e846f0aeb6`).
+`perno-http` targets Unix platforms natively on exact Mojo nightly **`==1.3.0.dev2026120805`**, pinned [`perno`](https://github.com/IbarraSamuel/perno) (`6a7602876f91839944de0cf213e66b7d03b66d2f`), and pinned [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`120513f343a4ad521a07f4e10907510b23179f83`).
 
 > **Related Guides:** [Getting Started](getting-started.md) · [Testing & DST](testing-dst-and-sanitizers.md) · [Benchmarks](benchmarks.md)
 
@@ -44,12 +44,12 @@
 
 ```bash
 git clone https://github.com/IbarraSamuel/perno.git /tmp/_perno
-git -C /tmp/_perno checkout aca6966def4e3e5d5613662d4c16ad4d9c158033
+git -C /tmp/_perno checkout 6a7602876f91839944de0cf213e66b7d03b66d2f
 pixi exec rattler-build build --recipe /tmp/_perno/conda.recipe/recipe.yaml \
   -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
 
 git clone https://github.com/IbarraSamuel/perno-tls.git /tmp/_perno_tls
-git -C /tmp/_perno_tls checkout 3739cfa18f4d1de59d28c045768825e846f0aeb6
+git -C /tmp/_perno_tls checkout 120513f343a4ad521a07f4e10907510b23179f83
 pixi exec rattler-build build --recipe /tmp/_perno_tls/conda.recipe/recipe.yaml \
   -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
 
