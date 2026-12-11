@@ -32,7 +32,6 @@ from std.ffi import (
     c_int,
     c_size_t,
     c_uint,
-    external_call,
 )
 from std.memory import (
     Allocation,
@@ -42,6 +41,7 @@ from std.memory import (
     MutOpaquePointer,
     MutPointer,
     Pointer,
+    ThinAllocation,
     alloc,
     dealloc,
 )
@@ -162,6 +162,39 @@ comptime _SlabLayout = Layout[UInt8, alignment=.of_bytes[16]()]
 comptime _SlabAlloc = Allocation[UInt8, alignment=.of_bytes[16]()]
 
 
+@inline(.always)
+def _fallback_alloc(req_size: c_size_t) -> _BrotliOpaqueOpt:
+    """Allocates a 16-byte-aligned fallback block via Mojo `std.memory.alloc`.
+
+    Avoids bare `external_call["malloc"/"free"]`, which collides at LLVM
+    lowering with Mojo stdlib's `std.sys._libc.free` attributes when a
+    downstream translation unit imports `std.subprocess` or similar stdlib APIs.
+    Stores the exact allocation length in a 16-byte header so `_fallback_free`
+    restores the original `Layout` for `std.memory.dealloc`.
+    """
+    comptime MAX_REQ = Int.max - 16
+    if req_size > c_size_t(MAX_REQ):
+        return None
+    var size = Int(req_size)
+    if size <= 0:
+        size = 1
+    var total = size + 16
+    var base = alloc(_SlabLayout(length=total)).unsafe_leak()
+    base.unsafe_bitcast[Int]()[] = total
+    return Optional(base.unsafe_offset(16).unsafe_bitcast[NoneType]())
+
+
+@inline(.always)
+def _fallback_free(ptr: _BrotliOpaque):
+    var base = ptr.unsafe_bitcast[UInt8]().unsafe_offset(-16)
+    var total = base.unsafe_bitcast[Int]()[]
+    dealloc(
+        ThinAllocation[UInt8](unsafe_owned_ptr=base).unsafe_with_layout(
+            _SlabLayout(length=total)
+        )
+    )
+
+
 @fieldwise_init
 struct _FreeRange(Copyable, Defaultable, Movable, TrivialRegisterPassable):
     var offset: Int
@@ -254,8 +287,8 @@ struct _BrotliArena(Deinitable, not Movable):
                     )
                 )
 
-        # Graceful fallback to system malloc for oversized windows / high quality.
-        var raw = external_call["malloc", _BrotliOpaqueOpt](c_size_t(size))
+        # Graceful fallback to std.memory.alloc for oversized windows / high quality.
+        var raw = _fallback_alloc(c_size_t(size))
         if raw:
             self._fallback_allocs += 1
             self._fallback_live += 1
@@ -323,8 +356,8 @@ struct _BrotliArena(Deinitable, not Movable):
                 self._free_count += 1
             return
 
-        # Fallback pointer -> system free.
-        external_call["free", NoneType](ptr)
+        # Fallback pointer -> std.memory.dealloc.
+        _fallback_free(ptr)
         if self._fallback_live > 0:
             self._fallback_live -= 1
 
@@ -333,7 +366,7 @@ def _brotli_arena_alloc_cb(
     opaque: _BrotliOpaqueOpt, size: c_size_t
 ) abi(.c) -> _BrotliOpaqueOpt:
     guard case .some(op) = opaque else:
-        return external_call["malloc", _BrotliOpaqueOpt](size)
+        return _fallback_alloc(size)
     var arena = op.unsafe_bitcast[_BrotliArena]()
     return arena[].alloc_bytes(Int(size))
 
@@ -343,7 +376,7 @@ def _brotli_arena_free_cb(
 ) abi(.c):
     guard case .some(op) = opaque else:
         if case .some(p) = address:
-            external_call["free", NoneType](p)
+            _fallback_free(p)
         return
     var arena = op.unsafe_bitcast[_BrotliArena]()
     arena[].free_bytes(address)

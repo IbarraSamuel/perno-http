@@ -6,6 +6,7 @@ Runs strictly against precompiled `perno_compress.mojoc`, `perno_http.mojoc`,
 """
 
 from std.collections import List
+from std.subprocess import run
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno import FiberIo, StopToken, sim_run
@@ -172,6 +173,13 @@ def test_mojoc_tier1_and_spi_surface() raises:
         assert_equal(err.code, CompressErrorCode.DECOMPRESSION_BOMB)
         saw_bomb = True
     assert_true(saw_bomb)
+
+    # Verify perno_compress.mojoc coexists with std.subprocess (`_libc.free`)
+    assert_equal(run("echo brotli-mojoc-ok").strip(), "brotli-mojoc-ok")
+    assert_equal(
+        BrotliDecoder.decode(BrotliEncoder.encode(msp).as_span()),
+        Bytes.copy_from(msp),
+    )
 
 
 def test_mojoc_decompression_client_layer_sim() raises:

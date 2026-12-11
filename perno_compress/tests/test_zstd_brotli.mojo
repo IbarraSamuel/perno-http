@@ -3,6 +3,7 @@
 from std.collections import List
 from std.ffi import c_int, external_call
 from std.os import remove
+from std.subprocess import run
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno.bytes import Bytes, BytesMut
@@ -606,6 +607,32 @@ def test_zstd_window_cap_brotli_wbits_cap_availability_and_truncated() raises:
             assert_equal(err.code, CompressErrorCode.CORRUPT_DATA)
             saw_bt = True
         assert_true(saw_bt, "truncated brotli stream must raise CORRUPT_DATA")
+
+
+def test_brotli_coexists_with_std_subprocess() raises:
+    """Regression: Brotli arena fallback must not collide with `std.sys._libc.free`.
+    """
+    var sub_out = run("echo brotli-subprocess-ok")
+    assert_equal(sub_out.strip(), "brotli-subprocess-ok")
+
+    var payload = _make_text(4096)
+    var psp = Span(payload)
+    # Default q4 arena path
+    var c_q4 = BrotliEncoder.encode(psp)
+    var d_q4 = BrotliDecoder.decode(c_q4.as_span())
+    _assert_bytes_eq(d_q4.as_span(), psp)
+
+    # High-quality / large-window fallback path (`_fallback_alloc` / `_fallback_free`)
+    var big = _make_text(256 * 1024)
+    var bsp = Span(big)
+    var hi_enc = BrotliEncoder(quality=11, lgwin=24)
+    var hi_buf = BytesMut(capacity=256 * 1024)
+    hi_enc.encode_into(bsp, hi_buf)
+    assert_true(hi_enc.fallback_alloc_count() > 0)
+    var hi_dec = BrotliDecoder(max_wbits=24)
+    var hi_plain = BytesMut(capacity=256 * 1024)
+    hi_dec.decode_into(hi_buf.as_span(), hi_plain)
+    _assert_bytes_eq(hi_plain.as_span(), bsp)
 
 
 def main() raises:
