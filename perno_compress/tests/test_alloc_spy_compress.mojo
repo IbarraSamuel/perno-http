@@ -133,7 +133,9 @@ def test_alloc_spy_zero_steady_state_all_codecs() raises:
         c_sum ^= crc32(psp)
         a_sum ^= adler32(psp)
     assert_true(c_sum == 0 and a_sum == 0)
-    assert_equal(spy.count(), UInt64(0), "crc32/adler32 must hit 0 allocs")
+    assert_equal(
+        spy.thread_count(), UInt64(0), "crc32/adler32 must hit 0 allocs"
+    )
 
     # 2. Pure-Mojo DEFLATE / Gzip / Zlib: 0 allocs
     spy.reset()
@@ -156,7 +158,7 @@ def test_alloc_spy_zero_steady_state_all_codecs() raises:
         z_dec.decode_into(comp_buf.as_span(), dec_buf, limits)
         assert_equal(len(dec_buf), len(psp))
     assert_equal(
-        spy.count(),
+        spy.thread_count(),
         UInt64(0),
         "DEFLATE/gzip/zlib steady-state must hit 0 allocs",
     )
@@ -186,7 +188,7 @@ def test_alloc_spy_zero_steady_state_all_codecs() raises:
         )
         assert_equal(len(dec_buf), len(psp))
     assert_equal(
-        spy.count(),
+        spy.thread_count(),
         UInt64(0),
         "RFC 7692 sync-flush steady-state must hit 0 allocs",
     )
@@ -200,7 +202,9 @@ def test_alloc_spy_zero_steady_state_all_codecs() raises:
         zs_dec.decode_into(comp_buf.as_span(), dec_buf, limits)
         assert_equal(len(dec_buf), len(psp))
     assert_equal(
-        spy.count(), UInt64(0), "Zstd level 3 steady-state must hit 0 allocs"
+        spy.thread_count(),
+        UInt64(0),
+        "Zstd level 3 steady-state must hit 0 allocs",
     )
 
     # 5. Brotli (default quality 4 custom arena): 0 allocs
@@ -212,7 +216,7 @@ def test_alloc_spy_zero_steady_state_all_codecs() raises:
         br_dec.decode_into(comp_buf.as_span(), dec_buf, limits)
         assert_equal(len(dec_buf), len(psp))
     assert_equal(
-        spy.count(),
+        spy.thread_count(),
         UInt64(0),
         "Brotli quality 4 steady-state must hit 0 allocs",
     )
@@ -289,7 +293,7 @@ def test_alloc_spy_brotli_q4_1mib_zero_fallback() raises:
     assert_equal(len(dec_buf), len(psp))
 
     assert_equal(
-        spy.count(),
+        spy.thread_count(),
         UInt64(0),
         "Brotli q4/lgwin20 >= 1 MiB steady-state must hit alloc_spy == 0",
     )
