@@ -1515,6 +1515,236 @@ def test_h1_stale_detection_and_no_auto_retry_after_wire_write() raises:
 # ===-----------------------------------------------------------------------===#
 
 
+@inline(.never)
+def _redir_check_basic[
+    I: Io
+](mut io: I, mut c: HttpClient, base: String) raises:
+    # Simple 302
+    var r1 = c.get(io, String(base, "/redir-302"))
+    assert_equal(r1.status, StatusCode.OK)
+    assert_equal(
+        String(from_utf8_lossy=r1.take_body().collect(io).as_span()),
+        "reached-final",
+    )
+
+    # Relative path + query-only resolution (/dir/start -> /dir/nested -> /dir/nested?q=only)
+    var r_rel = c.get(io, String(base, "/dir/start"))
+    assert_equal(r_rel.status, StatusCode.OK)
+    assert_equal(
+        String(from_utf8_lossy=r_rel.take_body().collect(io).as_span()),
+        "/dir/nested?q=only",
+    )
+
+    # Protocol-relative //127.0.0.1:port/final
+    var r_proto = c.get(io, String(base, "/redir-proto-rel"))
+    assert_equal(r_proto.status, StatusCode.OK)
+    assert_equal(
+        String(from_utf8_lossy=r_proto.take_body().collect(io).as_span()),
+        "reached-final",
+    )
+
+    # max_redirects exceeded -> TOO_MANY_REDIRECTS
+    var got_too_many = False
+    try:
+        _ = c.get(io, String(base, "/redir-loop"))
+    except err:
+        got_too_many = err.code == HttpErrorCode.TOO_MANY_REDIRECTS
+    assert_true(got_too_many)
+
+    # Body.Stream redirect refusal -> NON_REPLAYABLE_REDIRECT_BODY
+    var chunks = List[Bytes]()
+    chunks.append(Bytes.from_static("stream-chunk"))
+    var stream_req = Request(
+        method=Method.POST,
+        uri=Uri.parse(
+            Bytes.copy_from(String(base, "/redir-307-post").as_bytes())
+        ),
+        body=Body.stream(BodyStream.from_chunks(chunks^)),
+    )
+    var got_non_replay = False
+    try:
+        _ = c.send(io, stream_req^)
+    except err:
+        got_non_replay = err.code == HttpErrorCode.NON_REPLAYABLE_REDIRECT_BODY
+    assert_true(got_non_replay)
+
+
+@inline(.never)
+def _redir_check_methods[
+    I: Io
+](mut io: I, mut c: HttpClient, base: String) raises:
+    # 301 POST -> rewritten to GET with empty body and Content-Type stripped
+    var req301 = (
+        Request.builder()
+        .method(Method.POST)
+        .uri(
+            Uri.parse(
+                Bytes.copy_from(String(base, "/redir-301-post").as_bytes())
+            )
+        )
+        .header(HeaderId.CONTENT_TYPE, "text/plain")
+        .body("abc")
+        .build()
+    )
+    var r301 = c.send(io, req301^)
+    assert_equal(
+        String(from_utf8_lossy=r301.take_body().collect(io).as_span()),
+        "m=GET,body=,ct=False,cl=False",
+    )
+
+    # 303 PUT -> rewritten to GET with empty body
+    var req303 = (
+        Request.builder()
+        .method(Method.PUT)
+        .uri(
+            Uri.parse(
+                Bytes.copy_from(String(base, "/redir-303-put").as_bytes())
+            )
+        )
+        .header(HeaderId.CONTENT_TYPE, "application/json")
+        .body("{}")
+        .build()
+    )
+    var r303 = c.send(io, req303^)
+    assert_equal(
+        String(from_utf8_lossy=r303.take_body().collect(io).as_span()),
+        "m=GET,body=,ct=False,cl=False",
+    )
+
+    # 307 POST -> preserves POST and replayable body
+    var req307 = (
+        Request.builder()
+        .method(Method.POST)
+        .uri(
+            Uri.parse(
+                Bytes.copy_from(String(base, "/redir-307-post").as_bytes())
+            )
+        )
+        .header(HeaderId.CONTENT_TYPE, "text/plain")
+        .body("keep-307")
+        .build()
+    )
+    var r307 = c.send(io, req307^)
+    var s307 = String(from_utf8_lossy=r307.take_body().collect(io).as_span())
+    assert_true("m=POST,body=keep-307,ct=True" in s307)
+
+    # 308 POST -> preserves POST and replayable body
+    var req308 = (
+        Request.builder()
+        .method(Method.POST)
+        .uri(
+            Uri.parse(
+                Bytes.copy_from(String(base, "/redir-308-post").as_bytes())
+            )
+        )
+        .body("keep-308")
+        .build()
+    )
+    var r308 = c.send(io, req308^)
+    var s308 = String(from_utf8_lossy=r308.take_body().collect(io).as_span())
+    assert_true("m=POST,body=keep-308" in s308)
+
+
+@inline(.never)
+def _redir_check_security[
+    I: Io
+](
+    mut io: I,
+    mut c: HttpClient,
+    base: String,
+    port2: UInt16,
+    port_tls: UInt16,
+) raises:
+    # Same-origin keeps Authorization / Proxy-Authorization / Cookie
+    var req_same = (
+        Request.builder()
+        .method(Method.GET)
+        .uri(
+            Uri.parse(
+                Bytes.copy_from(String(base, "/redir-same-origin").as_bytes())
+            )
+        )
+        .header(HeaderId.AUTHORIZATION, "Bearer tok1")
+        .header(HeaderId.PROXY_AUTHORIZATION, "Basic p1")
+        .header(HeaderId.COOKIE, "sid=xyz")
+        .build()
+    )
+    var r_same = c.send(io, req_same^)
+    var s_same = String(
+        from_utf8_lossy=r_same.take_body().collect(io).as_span()
+    )
+    assert_true("auth=Bearer tok1" in s_same)
+    assert_true("pauth=Basic p1" in s_same)
+    assert_true("cookie=sid=xyz" in s_same)
+
+    # Cross-origin strips Authorization, Proxy-Authorization, Cookie, stale Host
+    var req_cross = (
+        Request.builder()
+        .method(Method.GET)
+        .uri(
+            Uri.parse(
+                Bytes.copy_from(String(base, "/redir-cross-origin").as_bytes())
+            )
+        )
+        .header(HeaderId.AUTHORIZATION, "Bearer secret")
+        .header(HeaderId.PROXY_AUTHORIZATION, "Basic proxysecret")
+        .header(HeaderId.COOKIE, "session=secret")
+        .header(HeaderId.HOST, "stale.example.com")
+        .build()
+    )
+    var r_cross = c.send(io, req_cross^)
+    var s_cross = String(
+        from_utf8_lossy=r_cross.take_body().collect(io).as_span()
+    )
+    var expected_host = String("127.0.0.1:", port2)
+    assert_true("auth=none" in s_cross)
+    assert_true("pauth=none" in s_cross)
+    assert_true("cookie=none" in s_cross)
+    assert_true(String("host=", expected_host) in s_cross)
+
+    # https -> http downgrade refused by default
+    var got_downgrade_err = False
+    try:
+        _ = c.get(
+            io,
+            String("https://127.0.0.1:", port_tls, "/redir-downgrade"),
+        )
+    except err:
+        got_downgrade_err = err.code == HttpErrorCode.INVALID_URI
+    assert_true(got_downgrade_err)
+
+
+@inline(.never)
+def _redir_check_disabled[I: Io](mut io: I, port1: UInt16) raises:
+    var cli_off = ClientBuilder().http1_only().build_local(io)
+    with cli_off^.closing(io) as c:
+        var r = c.get(io, String("http://127.0.0.1:", port1, "/redir-302"))
+        assert_equal(r.status, StatusCode.FOUND)
+
+
+@inline(.never)
+def _redir_check_downgrade_allowed[
+    I: Io
+](mut io: I, var tls_conn: TlsConnector, port_tls: UInt16) raises:
+    var cli_down = (
+        ClientBuilder()
+        .tls_connector(tls_conn^)
+        .http1_only()
+        .follow_redirects(max_redirects=3, allow_https_downgrade=True)
+        .build_local(io)
+    )
+    with cli_down^.closing(io) as cd:
+        var rd = cd.get(
+            io,
+            String("https://127.0.0.1:", port_tls, "/redir-downgrade"),
+        )
+        assert_equal(rd.status, StatusCode.OK)
+        assert_equal(
+            String(from_utf8_lossy=rd.take_body().collect(io).as_span()),
+            "reached-final",
+        )
+
+
 def test_redirects_policy_and_rfc_semantics() raises:
     def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
         _set_sim_wall_secs(io, VALID_NOT_BEFORE_SECS + 10_000)
@@ -1590,16 +1820,9 @@ def test_redirects_policy_and_rfc_semantics() raises:
         )
 
         # 1. Redirects disabled by default
-        var cli_off = ClientBuilder().http1_only().build_local(io)
-        with cli_off^.closing(io) as c:
-            var r = c.get(
-                io, String("http://127.0.0.1:", addr1.port(), "/redir-302")
-            )
-            assert_equal(r.status, StatusCode.FOUND)
+        _redir_check_disabled(io, addr1.port())
 
-        # 2. Opt-in redirects: relative, protocol-relative, max_redirects,
-        #    301/302/303 vs 307/308, Body.Stream refusal, cross-origin stripping,
-        #    https -> http downgrade refusal
+        # 2. Opt-in redirects: split into non-inlined helpers to stay well under 64 KiB fiber stack
         var cli_on = (
             ClientBuilder()
             .tls_connector(tls_conn.copy())
@@ -1609,229 +1832,14 @@ def test_redirects_policy_and_rfc_semantics() raises:
         )
         with cli_on^.closing(io) as c:
             var base = String("http://127.0.0.1:", addr1.port())
-
-            # Simple 302
-            var r1 = c.get(io, String(base, "/redir-302"))
-            assert_equal(r1.status, StatusCode.OK)
-            assert_equal(
-                String(from_utf8_lossy=r1.take_body().collect(io).as_span()),
-                "reached-final",
+            _redir_check_basic(io, c._ptr[], base)
+            _redir_check_methods(io, c._ptr[], base)
+            _redir_check_security(
+                io, c._ptr[], base, addr2.port(), addr_tls.port()
             )
-
-            # Relative path + query-only resolution (/dir/start -> /dir/nested -> /dir/nested?q=only)
-            var r_rel = c.get(io, String(base, "/dir/start"))
-            assert_equal(r_rel.status, StatusCode.OK)
-            assert_equal(
-                String(from_utf8_lossy=r_rel.take_body().collect(io).as_span()),
-                "/dir/nested?q=only",
-            )
-
-            # Protocol-relative //127.0.0.1:port/final
-            var r_proto = c.get(io, String(base, "/redir-proto-rel"))
-            assert_equal(r_proto.status, StatusCode.OK)
-            assert_equal(
-                String(
-                    from_utf8_lossy=r_proto.take_body().collect(io).as_span()
-                ),
-                "reached-final",
-            )
-
-            # max_redirects exceeded -> TOO_MANY_REDIRECTS
-            var got_too_many = False
-            try:
-                _ = c.get(io, String(base, "/redir-loop"))
-            except err:
-                got_too_many = err.code == HttpErrorCode.TOO_MANY_REDIRECTS
-            assert_true(got_too_many)
-
-            # Body.Stream redirect refusal -> NON_REPLAYABLE_REDIRECT_BODY
-            var chunks = List[Bytes]()
-            chunks.append(Bytes.from_static("stream-chunk"))
-            var stream_req = Request(
-                method=Method.POST,
-                uri=Uri.parse(
-                    Bytes.copy_from(String(base, "/redir-307-post").as_bytes())
-                ),
-                body=Body.stream(BodyStream.from_chunks(chunks^)),
-            )
-            var got_non_replay = False
-            try:
-                _ = c.send(io, stream_req^)
-            except err:
-                got_non_replay = (
-                    err.code == HttpErrorCode.NON_REPLAYABLE_REDIRECT_BODY
-                )
-            assert_true(got_non_replay)
-
-            # 301 POST -> rewritten to GET with empty body and Content-Type stripped
-            var req301 = (
-                Request.builder()
-                .method(Method.POST)
-                .uri(
-                    Uri.parse(
-                        Bytes.copy_from(
-                            String(base, "/redir-301-post").as_bytes()
-                        )
-                    )
-                )
-                .header(HeaderId.CONTENT_TYPE, "text/plain")
-                .body("abc")
-                .build()
-            )
-            var r301 = c.send(io, req301^)
-            assert_equal(
-                String(from_utf8_lossy=r301.take_body().collect(io).as_span()),
-                "m=GET,body=,ct=False,cl=False",
-            )
-
-            # 303 PUT -> rewritten to GET with empty body
-            var req303 = (
-                Request.builder()
-                .method(Method.PUT)
-                .uri(
-                    Uri.parse(
-                        Bytes.copy_from(
-                            String(base, "/redir-303-put").as_bytes()
-                        )
-                    )
-                )
-                .header(HeaderId.CONTENT_TYPE, "application/json")
-                .body("{}")
-                .build()
-            )
-            var r303 = c.send(io, req303^)
-            assert_equal(
-                String(from_utf8_lossy=r303.take_body().collect(io).as_span()),
-                "m=GET,body=,ct=False,cl=False",
-            )
-
-            # 307 POST -> preserves POST and replayable body
-            var req307 = (
-                Request.builder()
-                .method(Method.POST)
-                .uri(
-                    Uri.parse(
-                        Bytes.copy_from(
-                            String(base, "/redir-307-post").as_bytes()
-                        )
-                    )
-                )
-                .header(HeaderId.CONTENT_TYPE, "text/plain")
-                .body("keep-307")
-                .build()
-            )
-            var r307 = c.send(io, req307^)
-            var s307 = String(
-                from_utf8_lossy=r307.take_body().collect(io).as_span()
-            )
-            assert_true("m=POST,body=keep-307,ct=True" in s307)
-
-            # 308 POST -> preserves POST and replayable body
-            var req308 = (
-                Request.builder()
-                .method(Method.POST)
-                .uri(
-                    Uri.parse(
-                        Bytes.copy_from(
-                            String(base, "/redir-308-post").as_bytes()
-                        )
-                    )
-                )
-                .body("keep-308")
-                .build()
-            )
-            var r308 = c.send(io, req308^)
-            var s308 = String(
-                from_utf8_lossy=r308.take_body().collect(io).as_span()
-            )
-            assert_true("m=POST,body=keep-308" in s308)
-
-            # Same-origin keeps Authorization / Proxy-Authorization / Cookie
-            var req_same = (
-                Request.builder()
-                .method(Method.GET)
-                .uri(
-                    Uri.parse(
-                        Bytes.copy_from(
-                            String(base, "/redir-same-origin").as_bytes()
-                        )
-                    )
-                )
-                .header(HeaderId.AUTHORIZATION, "Bearer tok1")
-                .header(HeaderId.PROXY_AUTHORIZATION, "Basic p1")
-                .header(HeaderId.COOKIE, "sid=xyz")
-                .build()
-            )
-            var r_same = c.send(io, req_same^)
-            var s_same = String(
-                from_utf8_lossy=r_same.take_body().collect(io).as_span()
-            )
-            assert_true("auth=Bearer tok1" in s_same)
-            assert_true("pauth=Basic p1" in s_same)
-            assert_true("cookie=sid=xyz" in s_same)
-
-            # Cross-origin strips Authorization, Proxy-Authorization, Cookie, stale Host
-            var req_cross = (
-                Request.builder()
-                .method(Method.GET)
-                .uri(
-                    Uri.parse(
-                        Bytes.copy_from(
-                            String(base, "/redir-cross-origin").as_bytes()
-                        )
-                    )
-                )
-                .header(HeaderId.AUTHORIZATION, "Bearer secret")
-                .header(HeaderId.PROXY_AUTHORIZATION, "Basic proxysecret")
-                .header(HeaderId.COOKIE, "session=secret")
-                .header(HeaderId.HOST, "stale.example.com")
-                .build()
-            )
-            var r_cross = c.send(io, req_cross^)
-            var s_cross = String(
-                from_utf8_lossy=r_cross.take_body().collect(io).as_span()
-            )
-            var expected_host = String("127.0.0.1:", addr2.port())
-            assert_true("auth=none" in s_cross)
-            assert_true("pauth=none" in s_cross)
-            assert_true("cookie=none" in s_cross)
-            assert_true(String("host=", expected_host) in s_cross)
-
-            # https -> http downgrade refused by default
-            var got_downgrade_err = False
-            try:
-                _ = c.get(
-                    io,
-                    String(
-                        "https://127.0.0.1:",
-                        addr_tls.port(),
-                        "/redir-downgrade",
-                    ),
-                )
-            except err:
-                got_downgrade_err = err.code == HttpErrorCode.INVALID_URI
-            assert_true(got_downgrade_err)
 
         # 3. allow_https_downgrade=True succeeds
-        var cli_down = (
-            ClientBuilder()
-            .tls_connector(tls_conn^)
-            .http1_only()
-            .follow_redirects(max_redirects=3, allow_https_downgrade=True)
-            .build_local(io)
-        )
-        with cli_down^.closing(io) as cd:
-            var rd = cd.get(
-                io,
-                String(
-                    "https://127.0.0.1:", addr_tls.port(), "/redir-downgrade"
-                ),
-            )
-            assert_equal(rd.status, StatusCode.OK)
-            assert_equal(
-                String(from_utf8_lossy=rd.take_body().collect(io).as_span()),
-                "reached-final",
-            )
+        _redir_check_downgrade_allowed(io, tls_conn^, addr_tls.port())
 
         _ = ss.request_stop(io.worker())
         _ = sgrp^.wait_all(io)

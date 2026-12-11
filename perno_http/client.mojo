@@ -30,6 +30,7 @@ from perno_http.spi.h2_codec import H2Config
 from perno_http.status import StatusCode
 from perno_http.upgrade import UpgradedIo
 from perno_http.uri import Uri
+from perno_http.version import Version
 from perno_tls import MaybeTlsStream
 
 
@@ -182,18 +183,113 @@ struct HttpClient(
         if not self.redirect_policy.is_follow():
             if not self._cookie_jar:
                 return self._pool.send(io, req^, stop_token)
-            var req_uri = req.uri.copy()
-            var now_ns = io.io_wall_now_ns()
-            if case .some(var jar_hdr) = (
-                self._cookie_jar.value().cookie_header_for(req_uri, now_ns)
-            ):
-                _attach_cookie_header(req.headers, jar_hdr^)
-            var resp = self._pool.send(io, req^, stop_token)
-            _ = self._cookie_jar.value().store_from_headers(
-                req_uri, resp.headers, io.io_wall_now_ns()
-            )
-            return resp^
+            return self._send_with_jar(io, req^, stop_token)
+        return self._send_with_redirects(io, req^, stop_token)
 
+    @inline(.never)
+    def _send_with_jar[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        var req: Request,
+        stop_token: StopToken,
+    ) raises HttpError -> Response:
+        var req_uri = req.uri.copy()
+        var now_ns = io.io_wall_now_ns()
+        if case .some(var jar_hdr) = (
+            self._cookie_jar.value().cookie_header_for(req_uri, now_ns)
+        ):
+            _attach_cookie_header(req.headers, jar_hdr^)
+        var resp = self._pool.send(io, req^, stop_token)
+        _ = self._cookie_jar.value().store_from_headers(
+            req_uri, resp.headers, io.io_wall_now_ns()
+        )
+        return resp^
+
+    @staticmethod
+    @inline(.never)
+    def _build_redirect_next_request(
+        status_code: UInt16,
+        prev_origin: PoolKey,
+        prev_uri: Uri,
+        prev_method: Method,
+        prev_version: Version,
+        var prev_headers: HeaderMap,
+        var prev_body_opt: Optional[Body],
+        location: Span[UInt8, _],
+        allow_https_downgrade: Bool,
+    ) raises HttpError -> Request:
+        var next_uri = prev_uri.resolve(location)
+        var next_origin = PoolKey.from_uri(next_uri)
+
+        if (
+            prev_origin.is_https
+            and not next_origin.is_https
+            and not allow_https_downgrade
+        ):
+            raise HttpError.simple(
+                HttpErrorCode.INVALID_URI,
+                "refusing unsafe https to http redirect downgrade",
+            )
+
+        var next_headers = prev_headers^
+        _ = next_headers.remove(HeaderId.HOST)
+        if next_origin != prev_origin:
+            _ = next_headers.remove(HeaderId.AUTHORIZATION)
+            _ = next_headers.remove(HeaderId.PROXY_AUTHORIZATION)
+            _ = next_headers.remove(HeaderId.COOKIE)
+
+        var next_method = prev_method
+        var next_body = Body.empty()
+
+        if status_code == UInt16(303):
+            if prev_method != Method.GET and prev_method != Method.HEAD:
+                next_method = Method.GET
+            _strip_body_headers(next_headers)
+        elif status_code == UInt16(301) or status_code == UInt16(302):
+            if prev_method == Method.POST:
+                next_method = Method.GET
+                _strip_body_headers(next_headers)
+            else:
+                if not prev_body_opt:
+                    raise HttpError.simple(
+                        HttpErrorCode.NON_REPLAYABLE_REDIRECT_BODY,
+                        (
+                            "cannot follow redirect with non-replayable"
+                            " streaming body"
+                        ),
+                    )
+                next_body = prev_body_opt.unsafe_take()
+        else:
+            # 307 / 308: preserve method and body strictly
+            if not prev_body_opt:
+                raise HttpError.simple(
+                    HttpErrorCode.NON_REPLAYABLE_REDIRECT_BODY,
+                    (
+                        "cannot follow 307/308 redirect with non-replayable"
+                        " streaming body"
+                    ),
+                )
+            next_body = prev_body_opt.unsafe_take()
+
+        return Request(
+            method=next_method,
+            uri=next_uri^,
+            headers=next_headers^,
+            body=next_body^,
+            version=prev_version,
+        )
+
+    @inline(.never)
+    def _send_with_redirects[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        var req: Request,
+        stop_token: StopToken,
+    ) raises HttpError -> Response:
         var redirects_followed = 0
         var cur_req = req^
 
@@ -244,66 +340,17 @@ struct HttpClient(
                     "exceeded maximum redirect limit",
                 )
 
-            var next_uri = prev_uri.resolve(location.as_span())
-            var next_origin = PoolKey.from_uri(next_uri)
-
-            if (
-                prev_origin.is_https
-                and not next_origin.is_https
-                and not self.redirect_policy.allow_https_downgrade
-            ):
-                raise HttpError.simple(
-                    HttpErrorCode.INVALID_URI,
-                    "refusing unsafe https to http redirect downgrade",
-                )
-
-            var next_headers = prev_headers^
-            _ = next_headers.remove(HeaderId.HOST)
-            if next_origin != prev_origin:
-                _ = next_headers.remove(HeaderId.AUTHORIZATION)
-                _ = next_headers.remove(HeaderId.PROXY_AUTHORIZATION)
-                _ = next_headers.remove(HeaderId.COOKIE)
-
-            var next_method = prev_method
-            var next_body = Body.empty()
-
-            if status_code == UInt16(303):
-                if prev_method != Method.GET and prev_method != Method.HEAD:
-                    next_method = Method.GET
-                _strip_body_headers(next_headers)
-            elif status_code == UInt16(301) or status_code == UInt16(302):
-                if prev_method == Method.POST:
-                    next_method = Method.GET
-                    _strip_body_headers(next_headers)
-                else:
-                    if not prev_body_opt:
-                        raise HttpError.simple(
-                            HttpErrorCode.NON_REPLAYABLE_REDIRECT_BODY,
-                            (
-                                "cannot follow redirect with non-replayable"
-                                " streaming body"
-                            ),
-                        )
-                    next_body = prev_body_opt.unsafe_take()
-            else:
-                # 307 / 308: preserve method and body strictly
-                if not prev_body_opt:
-                    raise HttpError.simple(
-                        HttpErrorCode.NON_REPLAYABLE_REDIRECT_BODY,
-                        (
-                            "cannot follow 307/308 redirect with non-replayable"
-                            " streaming body"
-                        ),
-                    )
-                next_body = prev_body_opt.unsafe_take()
-
             redirects_followed += 1
-            cur_req = Request(
-                method=next_method,
-                uri=next_uri^,
-                headers=next_headers^,
-                body=next_body^,
-                version=prev_version,
+            cur_req = Self._build_redirect_next_request(
+                status_code,
+                prev_origin,
+                prev_uri,
+                prev_method,
+                prev_version,
+                prev_headers^,
+                prev_body_opt^,
+                location.as_span(),
+                self.redirect_policy.allow_https_downgrade,
             )
 
     @inline(.always)
