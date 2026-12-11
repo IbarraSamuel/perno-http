@@ -7,8 +7,8 @@
 - **Hardened HTTP/1.1 & HTTP/2 Servers:** Unified `MaybeTlsStream[TcpStream]` driver with ALPN (`h2` / `http/1.1`) via zero-alloc `selected_alpn()`, `h2c` prior knowledge, `ShardedTcpListener` multi-shard serving (`Runtime.serve_service_all_shards`) with canonical `perno.service.{MakeService, SharedMakeService, LayeredMakeService}` (`shard_idx` + `on_shard_shutdown`), buffered H1 `Body.full` fast-path, pipelined batch-flush, 64 KiB streaming coalescing, deferred `100-continue`, UAF-safe `H1ServerBodyLease`, `BodyChannel`, raw `101 Upgrade` / `CONNECT` via `UpgradedIo` (`SplittableStream` `into_split(io)` + `read_with` + preserved `req.headers`/`req.extensions`), **RFC 8441 HTTP/2 Extended CONNECT** (`SETTINGS_ENABLE_CONNECT_PROTOCOL`, `:protocol`, `H2ExtendedConnectProtocol`, `H2StreamIo`), dual-ring control-priority H2 writer with `HEADERS`+`DATA` coalescing, two-phase `GOAWAY` + RFC 9113 §6.8 half-close linger, `DateCache` (`io.io_wall_now_ns()`), and RFC 9112/9113 smuggling + CVE-2023-44487 + CVE-2024-27316 defenses.
 - **Shard-Local Pooled `HttpClient` & `ClientConnection`:** Lock-free per-shard H1.1 LIFO idle pool with `probe_idle_healthy(io)` (live OS + DST + non-destructive TLS 1.3 `NewSessionTicket` absorption), H2 multiplexed pool (single-flight coalescing, leader cancellation resilience, ALPN fallback, immediate `GOAWAY` eviction, clean `close()` `GOAWAY` + `shutdown_write`), `ClientConnection.send_upgrade(...)` & `H2ClientConn.open_extended_connect(...)`, `ClientBuilder.no_tls()`, opt-in RFC 6265 `.cookie_store(True)` / `.cookie_jar(...)`, shared `TlsConnector` (`.with_shard_local_cache()`), Tier-1 `LimitsConfig`/`H2SettingsConfig` on `ClientConfig`, single-deadline `TlsConnector.connect_addr`, and opt-in RFC-compliant redirects.
 - **Optional Zero-Leakage Sibling Packages (Same Monorepo, Opt-In):**
-  - **[`perno_compress/`](perno_compress/)** (`perno-compress 0.2.0`): Pure-Mojo pooled DEFLATE/Gzip/Zlib + lazy `OwnedDLHandle` Zstd (`libzstd.1`, default level 3, `windowLogMax=23`) & Brotli (`libbrotlicommon.1` + `libbrotlienc.1` + `libbrotlidec.1`, default quality 4, shard-local arena `alloc_spy == 0` with large-window fallback) + `DecompressionLimits` + `DecompressionClientLayer`. Core `perno-http` remains 100% free of `zstd` and `libbrotli*`.
-  - **[`perno_ws/`](perno_ws/)** (`perno-ws 0.2.0`): RFC 6455 WebSocket engine (`WsFrameCodec`, `WebSocket`, `WsReadHalf`/`WsWriteHalf` over both H1 `UpgradedIo` and RFC 8441 H2 `H2StreamIo`), RFC 7692 `permessage-deflate` over pure-Mojo DEFLATE, DST-deterministic `WsHeartbeat`, and `WsClient` (H1.1 `101` + H2 Extended CONNECT).
+  - **[`perno_compress/`](perno_compress/README.md)** (`perno-compress 0.2.0`): Pure-Mojo pooled DEFLATE/Gzip/Zlib + lazy `OwnedDLHandle` Zstd (`libzstd.1`, default level 3, `windowLogMax=23`) & Brotli (`libbrotlicommon.1` + `libbrotlienc.1` + `libbrotlidec.1`, default quality 4, shard-local arena `alloc_spy == 0` with large-window fallback) + `DecompressionLimits` + `DecompressionClientLayer`. Core `perno-http` remains 100% free of `zstd` and `libbrotli*`.
+  - **[`perno_ws/`](perno_ws/README.md)** (`perno-ws 0.2.0`): RFC 6455 WebSocket engine (`WsFrameCodec`, `WebSocket`, `WsReadHalf`/`WsWriteHalf` over both H1 `UpgradedIo` and RFC 8441 H2 `H2StreamIo`), RFC 7692 `permessage-deflate` over pure-Mojo DEFLATE, DST-deterministic `WsHeartbeat`, and `WsClient` (H1.1 `101` + H2 Extended CONNECT).
 - **Zero Ambient TLS (`LD-5`), Clean Facades & Deterministic Simulation (`SimProactor`):** Zero internal `perno.*`/`perno_tls.*` imports anywhere in `perno_http/`; every async API threads `io: I` and `StopToken` explicitly and reads clocks from `io.io_now_ns()` / `io.io_wall_now_ns()`.
 
 ---
@@ -96,9 +96,11 @@ def main():
 | Guide | Contents |
 | :--- | :--- |
 | **[Getting Started](docs/getting-started.md)** | Installation (`pixi-build-mojo`), three-tier APIs, `Request`/`Response`/`HeaderMap`/`Body`/`Extensions`, `Uri` spans, and first server & client. |
-| **[Architecture & Zero-Alloc Memory](docs/architecture.md)** | Compact struct sizes, `ConnReadSlab` + `BytesBatch`, `ConnWriteBuf`, `HeaderMap` (`12` inline / `72` tags), `BodyChannel`, `H1ServerBodyLease`, SIMD & RFC wire helpers (`perno_http.spi`), HPACK, `H2Codec` (`H2StreamIndexMap`), `DateCache`, and `Extensions`. |
-| **[Server, Sharding & Upgrades](docs/server.md)** | `HttpServer`, `ShardedTcpListener` (`serve_all_shards`), canonical `MakeService`/`LayeredMakeService` + `on_shard_shutdown`, H1 buffered/pipelined/deferred-100-continue, H2 split writer & `GOAWAY` linger, and `UpgradedIo` (`into_split(io)` + `read_with`). |
-| **[Pooled Client & Redirects](docs/client.md)** | `ClientBuilder` (`no_tls()`, Tier-1 limits/H2 settings), `HttpClient`, `ClientConnection`, `probe_idle_healthy(io)`, H2 single-flight coalescing, clean `GOAWAY` close, and `RedirectPolicy`. |
+| **[Architecture & Zero-Alloc Memory](docs/architecture.md)** | Compact struct sizes, `ConnReadSlab` + `BytesBatch`, `ConnWriteBuf`, `HeaderMap` (`12` inline / `75` tags), `BodyChannel`, `H1ServerBodyLease`, SIMD & RFC wire helpers (`perno_http.spi`), `CookieJar`, `MultipartParser`/`MultipartForm`, HPACK, `H2Codec` (`H2StreamIndexMap`, RFC 8441), `DateCache`, and zero-leakage sibling boundary. |
+| **[Server, Sharding & Upgrades](docs/server.md)** | `HttpServer`, `ShardedTcpListener` (`serve_all_shards`), canonical `MakeService`/`LayeredMakeService` + `on_shard_shutdown`, H1 buffered/pipelined/deferred-100-continue, H2 split writer & `GOAWAY` linger, `UpgradedIo` (`into_split(io)` + `read_with`), and RFC 8441 Extended CONNECT (`H2StreamIo`). |
+| **[Pooled Client, Cookies & Multipart](docs/client.md)** | `ClientBuilder` (`no_tls()`, Tier-1 limits/H2 settings, `.cookie_store()`/`.cookie_jar()`), `HttpClient`, `ClientConnection` (`send_upgrade`, RFC 8441 `open_extended_connect`), `probe_idle_healthy(io)`, H2 single-flight coalescing, `MultipartForm`, and `RedirectPolicy`. |
+| **[Perno-Compress Sibling Guide](perno_compress/README.md)** | Pure-Mojo DEFLATE/Gzip/Zlib + RFC 7692 sync-flush, lazy versioned `libzstd` (level 3) & `libbrotli` (quality 4 + slab arena `alloc_spy == 0`), `DecompressionLimits`, and `DecompressionClientLayer`. |
+| **[Perno-WS Sibling Guide](perno_ws/README.md)** | RFC 6455 `WebSocket` over H1 `UpgradedIo` + H2 `H2StreamIo`, RFC 7692 `permessage-deflate`, virtual-clock `WsHeartbeat`, and `WsClient` (H1 `101` + RFC 8441 H2 Extended CONNECT). |
 | **[Security & Smuggling Defenses](docs/security-and-smuggling.md)** | RFC 9110/9112/9113 smuggling & URI/Host/HPACK rules, CVE-2023-44487 & CVE-2024-27316 guards, `H1ServerBodyLease` UAF safety, and compile-time linear/Tier-1 safety recipes. |
 | **[Testing, DST & Sanitizers](docs/testing-dst-and-sanitizers.md)** | `SimProactor` DST, `alloc_spy == 0`, ASan/LSan, TSan, live `curl` & `h2spec` interop, `LD-3` seccomp `epoll`, and `.mojoc` gates. |
 | **[Benchmarks](docs/benchmarks.md)** | Comparative methodology & reproduction commands (`bench/BENCHMARK_REPORT.md`). |
@@ -113,6 +115,7 @@ def main():
 - [`examples/pooled_client.mojo`](examples/pooled_client.mojo) — Shard-local pooled `HttpClient` (`ClientBuilder`, TLS ALPN, redirects, plus plaintext `no_tls()`).
 - [`examples/upgrade_tunnel.mojo`](examples/upgrade_tunnel.mojo) — `101 Switching Protocols` preserving `req.headers`/`req.extensions` + `UpgradedIo` `into_split(io)` & `read_with`/`write_with`.
 - [`examples/streaming.mojo`](examples/streaming.mojo) — Live `BodyChannel.open(io)` streaming with `BodySender` trailers/`peer_stop_token()` and `LinearBody` guard.
+- [`examples/v02_cookies_multipart_h2_connect.mojo`](examples/v02_cookies_multipart_h2_connect.mojo) — v0.2.0 core showcase under `SimProactor`: RFC 6265 `CookieJar` across redirects, streaming `MultipartForm` upload + Sans-I/O `MultipartParser`, and RFC 8441 HTTP/2 Extended CONNECT (`H2ExtendedConnectProtocol` + `H2StreamIo`).
 
 ---
 
@@ -124,11 +127,14 @@ pixi run test              # Core HTTP, DST, alloc_spy, sanitizer-lifecycle & cu
 pixi run test-alloc-spy    # Strict alloc_spy == 0 steady-state H1.1, H2, UpgradedIo split & batched H1 parse gate
 pixi run test-dst          # SimProactor DST (strict_fds=True)
 pixi run test-prelude      # Tier-1 <= 55 symbols & zero SPI leak check
+pixi run test-zero-leakage # Verify core perno-http has zero zstd/libbrotli/sibling leakage
 pixi run test-compile-fail # Linear Closing* / LinearBody / BodySender / Tier-1 compile-fail guards
 pixi run test-docs         # Compile README.md, docs/*.md fenced snippets & examples/*.mojo
 pixi run test-asan         # ASan + UBSan (+ LSan on Linux)
 pixi run test-tsan         # TSan multi-shard & H2 split concurrency
 pixi run test-mojoc        # Isolated precompiled .mojoc consumer + alloc_spy == 0
 pixi run test-pixi-build   # Fresh temp pixi-build-mojo consumer workspace
-pixi run format            # Format perno_http, tests, examples & bench
+pixi run -e compress test-compress # Optional perno_compress sibling suite (incl. alloc_spy == 0 & CLI interop)
+pixi run -e ws test-ws             # Optional perno_ws sibling suite (RFC 6455/7692/8441 + WsHeartbeat DST)
+pixi run format            # Format perno_http, perno_compress, perno_ws, tests, examples & bench
 ```

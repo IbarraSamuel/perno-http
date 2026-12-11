@@ -77,5 +77,75 @@ When an HTTP/1.1 handler returns `101 Switching Protocols` or `2xx` to `CONNECT`
 - `UpgradedIo` conforms to `SplittableStream`, `AsyncClose`, `AsyncRead`, `AsyncWrite`, and `AsyncWriteVectored`.
 - `UpgradedIo.read(io, buf)` and `UpgradedIo.read_with(io, buf, timeout, stop_token)` drain any parser-buffered trailing bytes (`prebuf`) first before reading from `MaybeTlsStream[TcpStream]`.
 - `upgraded^.into_split(io) -> (UpgradedReadHalf, UpgradedWriteHalf)` (`alloc_spy == 0`) splits into independent halves supporting `read_with`, `write_with`, `write_chain_with`, `write_vectored`, `reunite()`, and linear `ClosingUpgradedIo` / `ClosingUpgradedReadHalf` / `ClosingUpgradedWriteHalf` guards.
-- **RFC 8441 HTTP/2 Extended CONNECT:** Set `h2.enable_connect_protocol = True` on `ServerConfig.h2` (`H2SettingsConfig`) to advertise `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`. Extended CONNECT requests arrive in `Service.call` with `req.method == Method.CONNECT`, `:path` routed to `req.uri`, `:authority` mirrored to `Host`, and `H2ExtendedConnectProtocol(Bytes)` attached to `req.extensions`; return `200 OK` with a `BodyChannel` response body and wrap `(req.take_body().take_stream().unsafe_take(), tx^)` into `H2StreamIo.from_server_parts(...)` for bidirectional stream I/O.
 - See [`examples/upgrade_tunnel.mojo`](../examples/upgrade_tunnel.mojo).
+
+---
+
+## 5. RFC 8441 HTTP/2 Extended CONNECT (`H2ExtendedConnectProtocol` & `H2StreamIo`)
+
+Enable `H2SettingsConfig.enable_connect_protocol = True` on `ServerConfig.h2` to advertise `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1` (monotonic `0 -> 1`). Incoming Extended CONNECT requests arrive in `Service.call` with:
+- `req.method == Method.CONNECT`, `:path` routed to `req.uri`, and `:authority` mirrored to `Host`.
+- `H2ExtendedConnectProtocol(Bytes)` (`perno_http.spi`) attached in `req.extensions`.
+
+Return `200 OK` carrying a `BodyChannel` response body and wrap `(req.take_body().take_stream().unsafe_take(), tx^)` into `H2StreamIo.from_server_parts(...)` (`into_split`, `read_with`, `write_with`, `close_with`, `abort`) for full-duplex tunnel I/O:
+
+```mojo
+from perno import StopToken
+from perno.service import Service
+from perno.spi import Io
+from perno_http import (
+    BodyChannel,
+    H2SettingsConfig,
+    HttpError,
+    HttpServer,
+    Method,
+    Request,
+    Response,
+    ServerConfig,
+    StatusCode,
+)
+from perno_http.spi import H2ExtendedConnectProtocol, H2StreamIo
+
+
+@fieldwise_init
+struct ExtendedConnectSvc(Copyable, Deinitable, Movable, Service):
+    comptime Request = Request
+    comptime Response = Response
+    comptime Error = HttpError
+
+    def call[
+        I: Io
+    ](
+        mut self, mut io: I, var req: Request, tok: StopToken
+    ) raises HttpError -> Response:
+        if req.method == Method.CONNECT:
+            if case .some(proto) = req.extensions.get[
+                H2ExtendedConnectProtocol
+            ]():
+                if proto[].as_span() == "websocket".as_bytes():
+                    var tx, body = BodyChannel.open(
+                        io, capacity=8, stop_token=tok
+                    )
+                    var req_body = req.take_body()
+                    var in_opt = req_body.take_stream()
+                    var in_stream = in_opt.unsafe_take()
+                    var stream_io = H2StreamIo.from_server_parts(
+                        in_stream^, tx^
+                    )
+                    # Hand `stream_io` to a spawned fiber (e.g. `perno_ws.WebSocket.from_h2_stream`).
+                    stream_io^.abort(io)
+                    _ = req^
+                    return Response(status=StatusCode.OK, body=body^)
+        _ = req^
+        return Response.with_status(StatusCode.NOT_FOUND)
+
+
+def main():
+    var h2 = H2SettingsConfig()
+    h2.enable_connect_protocol = True
+    var srv = HttpServer(ServerConfig(h2=h2))
+    _ = srv
+    _ = ExtendedConnectSvc()
+```
+
+See [`examples/v02_cookies_multipart_h2_connect.mojo`](../examples/v02_cookies_multipart_h2_connect.mojo) for a complete runnable Extended CONNECT client/server round-trip, and [`perno_ws/README.md`](../perno_ws/README.md) for RFC 8441 WebSocket handshakes (`validate_h2_ws_connect`, `WebSocket.from_h2_stream`).

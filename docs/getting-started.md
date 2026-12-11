@@ -21,9 +21,12 @@ preview = ["pixi-build"]
 [dependencies]
 mojo = "==1.3.0.dev2026120805"
 perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "<commit-sha>" }
+# Optional opt-in sibling packages (never pulled by core perno-http):
+# perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", rev = "<commit-sha>", subdirectory = "perno_compress" }
+# perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", rev = "<commit-sha>", subdirectory = "perno_ws" }
 ```
 
-`pixi install` compiles `perno_http.mojoc`, `perno_tls.mojoc`, and `perno.mojoc`, and resolves OpenSSL 3.x (`openssl >=3.0,<4`) and `ca-certificates` automatically.
+`pixi install` compiles `perno_http.mojoc`, `perno_tls.mojoc`, and `perno.mojoc`, and resolves OpenSSL 3.x (`openssl >=3.0,<4`) and `ca-certificates` automatically. Core `perno-http` never pulls `zstd` or `libbrotli*`; see [`perno_compress/README.md`](../perno_compress/README.md) and [`perno_ws/README.md`](../perno_ws/README.md) when opting into compression or WebSockets.
 
 ---
 
@@ -155,4 +158,4 @@ def main() raises:
     _ = run(_entry)
 ```
 
-See [`examples/h1_server.mojo`](../examples/h1_server.mojo), [`examples/h2_tls_server.mojo`](../examples/h2_tls_server.mojo), [`examples/pooled_client.mojo`](../examples/pooled_client.mojo), [`examples/upgrade_tunnel.mojo`](../examples/upgrade_tunnel.mojo), and [`examples/streaming.mojo`](../examples/streaming.mojo) for complete runnable programs.
+See [`examples/h1_server.mojo`](../examples/h1_server.mojo), [`examples/h2_tls_server.mojo`](../examples/h2_tls_server.mojo), [`examples/pooled_client.mojo`](../examples/pooled_client.mojo), [`examples/upgrade_tunnel.mojo`](../examples/upgrade_tunnel.mojo), [`examples/streaming.mojo`](../examples/streaming.mojo), and [`examples/v02_cookies_multipart_h2_connect.mojo`](../examples/v02_cookies_multipart_h2_connect.mojo) for complete runnable programs.

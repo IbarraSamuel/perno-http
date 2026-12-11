@@ -18,10 +18,10 @@
 
 ---
 
-## 2. `HeaderMap` (`12` Inline Slots) & `HeaderId` (`72` Interned Tags)
+## 2. `HeaderMap` (`12` Inline Slots) & `HeaderId` (`75` Interned Tags)
 
 - `HeaderMap` stores up to `HeaderMap.INLINE_CAP` (`12`) `HeaderEntry` structs inline inside `Array[MaybeUninit[HeaderEntry], 12]` (zero construction cost for unused slots) before spilling to `_overflow: List[HeaderEntry]`.
-- `HeaderId` maps **`72`** common HTTP/1.1 & HTTP/2 lowercase header names to a `1`-byte tag (`UInt8`), including web security, CORS, WebSocket, and SSE headers (`X_CONTENT_TYPE_OPTIONS`, `X_FRAME_OPTIONS`, `REFERRER_POLICY`, `STRICT_TRANSPORT_SECURITY`, `SEC_WEBSOCKET_PROTOCOL`, `ACCESS_CONTROL_REQUEST_METHOD`, `ACCESS_CONTROL_REQUEST_HEADERS`, `X_ACCEL_BUFFERING`). When `id != HeaderId.CUSTOM`, `HeaderEntry.name` remains empty `Bytes()` and resolves from static bytes (`id.as_static_bytes()`).
+- `HeaderId` maps **`75`** common HTTP/1.1 & HTTP/2 lowercase header names to a `1`-byte tag (`UInt8`), including web security, CSRF, CORS, WebSocket, and SSE headers (`X_CONTENT_TYPE_OPTIONS`, `X_FRAME_OPTIONS`, `REFERRER_POLICY`, `STRICT_TRANSPORT_SECURITY`, `SEC_FETCH_SITE`, `X_CSRF_TOKEN`, `SEC_WEBSOCKET_PROTOCOL`, `SEC_WEBSOCKET_EXTENSIONS`, `ACCESS_CONTROL_REQUEST_METHOD`, `ACCESS_CONTROL_REQUEST_HEADERS`, `X_ACCEL_BUFFERING`). When `id != HeaderId.CUSTOM`, `HeaderEntry.name` remains empty `Bytes()` and resolves from static bytes (`id.as_static_bytes()`).
 
 ---
 
@@ -101,10 +101,19 @@ def main() raises:
 - **SIMD Scanners (`perno_http.spi.simd_scan`):** Delegates `find_byte`, `find_crlf`, `find_crlf_crlf`, `ascii_tolower_simd`, and `ascii_tolower_inplace_simd` to `perno.bytes` portable SIMD, while `find_cr_or_lf` and `scan_header_name_end` use `pack_bits` + `count_trailing_zeros` with nibble/range masks.
 - **RFC 9110 & RFC 6265 Wire Helpers (`perno_http.spi`):** `parse_http_date` (all 3 RFC 9110 date formats), `format_imf_fixdate` / `IMF_FIXDATE_LEN`, `ByteRangeSpec` / `parse_byte_range` / `format_content_range`, `etag_strong_eq` / `etag_weak_eq` / `if_match_matches` / `if_none_match_matches` / `if_range_matches`, `parse_accept_encoding` / `select_accept_encoding` / `parse_content_encoding_tokens`, `parse_media_type`, `Cookie` / `SameSite` / `parse_cookie_header`, `percent_decode_span` / `QueryPairIter`, `trim_ows`, `ascii_eq_ignore_case`, and `validate_header_name` / `validate_header_value`.
 - **HPACK (`HpackDecoder`, `HpackEncoder`):** Implements RFC 7541 static table (`61` entries), dynamic table ring buffer with dynamic `Date` caching, RFC 7541 §4.2 min+final dynamic table size updates, RFC 7541 Appendix B Huffman coding (validating EOS padding per §5.2), and RFC 9113 leading/trailing SP/HTAB rejection. `HpackDecoder` recycles an internal `BytesMut` scratch buffer for zero-alloc steady-state decoding.
-- **HTTP/2 (`H2Codec`, `H2FrameHeader`):** Implements strict RFC 9113 frame encoding/decoding, O(1) `H2StreamIndexMap` stream lookup, `_was_recently_reset` post-reset tracking, `conn_recv_window` refunding, `0x7FFF_FFFF` stream-ID exhaustion cap, `:path`/`:authority == host` validation, `Content-Length` sum verification, and CVE-2023-44487 / CVE-2024-27316 flood caps.
+- **HTTP/2 (`H2Codec`, `H2FrameHeader`):** Implements strict RFC 9113 frame encoding/decoding plus RFC 8441 Extended CONNECT (`H2SettingId.ENABLE_CONNECT_PROTOCOL = 0x8`, `:protocol` pseudo-header validation, `H2ExtendedConnectProtocol`, `H2StreamIo`), O(1) `H2StreamIndexMap` stream lookup, `_was_recently_reset` post-reset tracking, `conn_recv_window` refunding, `0x7FFF_FFFF` stream-ID exhaustion cap, `:path`/`:authority == host` validation, `Content-Length` sum verification, and CVE-2023-44487 / CVE-2024-27316 flood caps.
 
 ---
 
 ## 6. `DateCache` (Zero Global / Zero `libc` IMF-Fixdate)
 
 `DateCache` is shard/server-owned (`!Sync`) and uses Howard Hinnant's pure-integer `civil_from_days` algorithm (`format_imf_fixdate`) to format exact 29-byte RFC 9110 §5.6.7 IMF-fixdate timestamps (`"Day, DD Mon YYYY HH:MM:SS GMT"`), recomputing at most once per Unix second directly from `io.io_wall_now_ns() // 1_000_000_000` (virtual under `SimProactor`, zero proactor bitcasts).
+
+---
+
+## 7. v0.2.0 Core Protocol Extensions & Zero-Leakage Sibling Boundary
+
+- **RFC 8441 Extended CONNECT (`H2ExtendedConnectProtocol`, `H2StreamIo`):** `H2SettingsConfig.enable_connect_protocol` advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1` (monotonic `0 -> 1`, rejecting values `> 1` with `PROTOCOL_ERROR`). Incoming Extended CONNECT streams attach `H2ExtendedConnectProtocol(Bytes)` to `req.extensions` (keeping `size_of[Request]() == 1016 B <= 1152 B`) and expose bidirectional `H2StreamIo` (`into_split`, `close_with`, `abort`) without leaking internal H2 driver frames.
+- **RFC 6265 `CookieJar` (`perno_http.spi`):** Per-shard cookie store bounded by `CookieJarConfig` (`max_total_cookies = 4096`, `max_cookies_per_domain = 50`, `max_cookie_bytes = 4096`) with LRU eviction, `io.io_wall_now_ns()` expiration (`Cookie.expires` via `parse_http_date` & `Max-Age`), IP-literal / bare-TLD `Domain=` rejection, and `Secure` / `__Host-` / `__Secure-` enforcement.
+- **Shared Sans-I/O Multipart (`perno_http.spi`):** `MultipartParser` parses arbitrary chunk boundaries using `perno.bytes.find_subslice` under `MultipartLimits`; `MultipartForm` / `MultipartPart` encode RFC 7578 uploads with `io.io_fill_random` boundaries into either replayable `Bytes` or backpressured `BodyChannel` streams.
+- **Zero-Leakage Sibling Split:** [`perno_compress`](../perno_compress/README.md) (`zstd`, `libbrotli*`, pure-Mojo DEFLATE) and [`perno_ws`](../perno_ws/README.md) (RFC 6455/7692/8441) live as opt-in subdirectory packages in this repository. Core `perno_http` keeps its Tier-1 prelude strictly at `55/55` symbols and is gated in CI (`test-zero-leakage`, `.conda` `info/index.json`, and consumer `pixi.lock`) to never pull `zstd`, `libbrotli*`, `perno_compress`, or `perno_ws`.
