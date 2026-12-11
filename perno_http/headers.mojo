@@ -61,7 +61,6 @@ def _eq_ascii_ignore_case(a: Span[UInt8, _], b: Span[UInt8, _]) -> Bool:
     return ascii_eq_ignore_case_simd(a, b)
 
 
-@inline(.always)
 def _eq_ascii_lower_static(span: Span[UInt8, _], lower: StaticString) -> Bool:
     var lb = lower.as_bytes()
     var n = len(span)

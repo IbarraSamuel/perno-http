@@ -306,6 +306,9 @@ struct _H2StreamSlot(Deinitable, not Movable):
     var extended_protocol: Optional[Bytes]
     var pending_overflow: List[BodyEvent]
     var pool_next: Optional[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
+    var alloc_prev: Optional[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
+    var alloc_next: Optional[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
+    var detached_from_core: Bool
     var reader_open: Bool
     var abort_req_after_resp: Bool
 
@@ -327,6 +330,9 @@ struct _H2StreamSlot(Deinitable, not Movable):
         self.extended_protocol = None
         self.pending_overflow = List[BodyEvent]()
         self.pool_next = None
+        self.alloc_prev = None
+        self.alloc_next = None
+        self.detached_from_core = False
         self.reader_open = False
         self.abort_req_after_resp = False
 
@@ -382,6 +388,7 @@ struct _H2ConnCore(Deinitable, not Movable):
     var active_streams: List[_H2ActiveStream]
     var active_index: H2StreamIndexMap
     var slot_free_list: Optional[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
+    var alloc_head: Optional[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
     var tearing_down: Bool
     var teardown_stop: StopSource
     var stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]]
@@ -408,14 +415,29 @@ struct _H2ConnCore(Deinitable, not Movable):
         self.active_streams = List[_H2ActiveStream](capacity=64)
         self.active_index = H2StreamIndexMap(initial_buckets=256)
         self.slot_free_list = None
+        self.alloc_head = None
         self.tearing_down = False
         self.teardown_stop = StopSource()
         self.stats = stats
+
+    def _unlink_alloc(
+        mut self, sp: MutPointer[_H2StreamSlot, MutUntrackedOrigin]
+    ):
+        if case .some(prev) = sp[].alloc_prev:
+            prev[].alloc_next = sp[].alloc_next
+        else:
+            self.alloc_head = sp[].alloc_next
+        if case .some(nxt) = sp[].alloc_next:
+            nxt[].alloc_prev = sp[].alloc_prev
+        sp[].alloc_prev = None
+        sp[].alloc_next = None
 
     def __deinit__(deinit self):
         while self.slot_free_list:
             var sp = self.slot_free_list.unsafe_take()
             self.slot_free_list = sp[].pool_next
+            sp[].pool_next = None
+            self._unlink_alloc(sp)
             sp.unsafe_deinit_pointee()
             dealloc(
                 Allocation[_H2StreamSlot](
@@ -423,6 +445,19 @@ struct _H2ConnCore(Deinitable, not Movable):
                     layout=Layout[_H2StreamSlot].single(),
                 )
             )
+        # Detach any slots still referenced externally (e.g. an RFC 8441
+        # WebSocket fiber holding `BodyStream` after the H2 connection exits)
+        # so its callbacks/release never touch this destroyed stack core and
+        # `_h2_slot_free` deallocates the slot cleanly when its last ref drops.
+        while self.alloc_head:
+            var sp = self.alloc_head.unsafe_take()
+            self.alloc_head = sp[].alloc_next
+            sp[].alloc_prev = None
+            sp[].alloc_next = None
+            sp[].conn_ptr = MutOpaquePointer[
+                MutUntrackedOrigin
+            ].unsafe_dangling()
+            sp[].detached_from_core = True
 
     @inline(.always)
     def flush_ctrl(mut self):
@@ -454,6 +489,10 @@ struct _H2ConnCore(Deinitable, not Movable):
 
             sp.unsafe_write(init_with=_mk_slot)
             sp[].bind_self_ctx()
+            sp[].alloc_next = self.alloc_head
+            if case .some(old_head) = self.alloc_head:
+                old_head[].alloc_prev = Optional(sp)
+            self.alloc_head = Optional(sp)
 
         sp[].stream_id = stream_id
         sp[].body_slot.refcount = 1
@@ -500,6 +539,8 @@ def _h2_slot_on_consume(
 ):
     var sp = ctx.unsafe_bitcast[_H2StreamSlot]()
     sp[].drain_overflow_into_channel()
+    if sp[].detached_from_core:
+        return
     if sp[].conn_ptr.unsafe_bitcast[_H2ConnCore]()[].tearing_down:
         return
     var core = sp[].conn_ptr.unsafe_bitcast[_H2ConnCore]()
@@ -536,6 +577,11 @@ def _h2_drain_slot_buffered(
 
 def _h2_slot_on_abort(ctx: MutOpaquePointer[MutUntrackedOrigin]):
     var sp = ctx.unsafe_bitcast[_H2StreamSlot]()
+    if sp[].detached_from_core:
+        while case .some(_) = sp[].body_slot.channel.try_recv():
+            pass
+        sp[].pending_overflow.clear()
+        return
     var core = sp[].conn_ptr.unsafe_bitcast[_H2ConnCore]()
 
     _h2_drain_slot_buffered(sp, core)
@@ -560,7 +606,6 @@ def _h2_slot_on_abort(ctx: MutOpaquePointer[MutUntrackedOrigin]):
 
 def _h2_slot_free(slot_opaque: MutOpaquePointer[MutUntrackedOrigin]):
     var sp = slot_opaque.unsafe_bitcast[_H2StreamSlot]()
-    var core = sp[].conn_ptr.unsafe_bitcast[_H2ConnCore]()
     while case .some(_) = sp[].body_slot.channel.try_recv():
         pass
     sp[].pending_overflow.clear()
@@ -571,7 +616,19 @@ def _h2_slot_free(slot_opaque: MutOpaquePointer[MutUntrackedOrigin]):
     sp[].abort_req_after_resp = False
     sp[].stream_id = 0
 
+    if sp[].detached_from_core:
+        sp.unsafe_deinit_pointee()
+        dealloc(
+            Allocation[_H2StreamSlot](
+                unsafe_owned_ptr=sp,
+                layout=Layout[_H2StreamSlot].single(),
+            )
+        )
+        return
+
+    var core = sp[].conn_ptr.unsafe_bitcast[_H2ConnCore]()
     if core[].tearing_down:
+        core[]._unlink_alloc(sp)
         sp.unsafe_deinit_pointee()
         dealloc(
             Allocation[_H2StreamSlot](
