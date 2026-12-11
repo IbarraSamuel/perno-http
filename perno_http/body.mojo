@@ -810,18 +810,22 @@ struct BodyStream(not Copyable, Deinitable, Movable):
         mut io: I,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
+        abort_on_timeout: Bool = True,
     ) raises HttpError -> Optional[Bytes]:
         """Reads the next non-empty data chunk, capturing trailers before returning `None` on EOF.
 
         Honors optional per-read `timeout` and `stop_token` across both H1 and
-        H2/`BodyChannel` backends. For HTTP/1.1 requests carrying
-        `Expect: 100-continue`, lazily emits `HTTP/1.1 100 Continue` on first
-        body read.
+        H2/`BodyChannel` backends. When `abort_on_timeout=False`, a read timeout
+        or per-call `stop_token` raises `HttpErrorCode.TIMEOUT`/`STOPPED` without
+        aborting the underlying stream (required by long-lived `H2StreamIo`
+        heartbeat reads). For HTTP/1.1 requests carrying `Expect: 100-continue`,
+        lazily emits `HTTP/1.1 100 Continue` on first body read.
         """
         if self._eof or self._aborted:
             return None
         if stop_token.stop_requested():
-            self.abort()
+            if abort_on_timeout:
+                self.abort()
             raise HttpError.simple(
                 HttpErrorCode.STOPPED, "body stream read stopped"
             )
@@ -856,7 +860,8 @@ struct BodyStream(not Copyable, Deinitable, Movable):
                 if has_dl:
                     rem_ns = dl.remaining_ns(io)
                     if rem_ns == 0:
-                        self.abort()
+                        if abort_on_timeout:
+                            self.abort()
                         raise HttpError.simple(
                             HttpErrorCode.TIMEOUT,
                             "body stream read timed out",
@@ -887,6 +892,12 @@ struct BodyStream(not Copyable, Deinitable, Movable):
                         if case .some(ref terr) = slot[].terminal_err:
                             raise terr.copy()
                         return None
+                    if not abort_on_timeout and (
+                        err == IoError.TIMED_OUT or err == IoError.STOPPED
+                    ):
+                        raise HttpError.from_io_error(
+                            err, "h2 body recv timed out or stopped"
+                        )
                     self.abort()
                     self._eof = True
                     raise HttpError.from_io_error(err, "h2 body recv failed")

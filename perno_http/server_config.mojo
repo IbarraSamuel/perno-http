@@ -136,6 +136,7 @@ struct H2SettingsConfig(
     var max_empty_data_frames_per_window: Int
     var goaway_grace_ns: UInt64
     var outbound_data_queue_capacity: Int
+    var enable_connect_protocol: Bool
 
     def __init__(out self):
         self.max_concurrent_streams = 128
@@ -153,6 +154,7 @@ struct H2SettingsConfig(
         self.max_empty_data_frames_per_window = 100
         self.goaway_grace_ns = 1_000_000_000
         self.outbound_data_queue_capacity = 64
+        self.enable_connect_protocol = False
 
     @inline(.always)
     def to_h2_config(self) -> H2Config:
@@ -174,6 +176,7 @@ struct H2SettingsConfig(
         )
         cfg.goaway_grace_ns = self.goaway_grace_ns
         cfg.auto_window_update_on_recv = False
+        cfg.enable_connect_protocol = self.enable_connect_protocol
         return cfg
 
 

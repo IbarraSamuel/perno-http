@@ -37,11 +37,13 @@ from perno.spi import (
     WaitNode,
     WithStopToken,
     WithTimeout,
+    WorkerHandle,
 )
 from perno_http._compat import forget_deinit, rebind_var
 from perno_http.body import (
     Body,
     BodyEvent,
+    BodySender,
     BodyStream,
     H2AbortFn,
     H2BodySlot,
@@ -51,6 +53,7 @@ from perno_http.connection_info import ArcConnectionInfo
 from perno_http.error import H2ErrorCode, HttpError, HttpErrorCode
 from perno_http.h1_client import _build_conn_info
 from perno_http.headers import HeaderId, HeaderMap
+from perno_http.method import Method
 from perno_http.request import Request
 from perno_http.response import Response
 from perno_http.slab import ConnReadSlab, ConnWriteBuf
@@ -61,6 +64,7 @@ from perno_http.spi.h2_codec import (
     H2StepEvent,
     H2StepEventKind,
     H2StreamIndexMap,
+    H2StreamState,
 )
 from perno_http.spi.h2_frame import (
     H2_DEFAULT_MAX_FRAME_SIZE,
@@ -69,7 +73,11 @@ from perno_http.spi.h2_frame import (
     encode_goaway,
     encode_headers_and_continuations,
 )
-from perno_http.spi.hpack import HpackPseudoHeaders
+from perno_http.spi.hpack import (
+    H2ExtendedConnectProtocol,
+    HpackPseudoHeaders,
+    _is_valid_h2_tchar_token,
+)
 from perno_http.status import StatusCode
 from perno_http.version import Version
 from perno_tls import (
@@ -510,6 +518,7 @@ struct _H2ClientOutboundQueue(Defaultable, Deinitable, not Movable):
 struct _H2ClientCore(Deinitable, not Movable):
     var supervisor_wait_node: WaitNode
     var refs: Int
+    var owned_by_stream_refs: Int
     var is_https: Bool
     var codec: H2Codec
     var conn_info: ArcConnectionInfo
@@ -545,6 +554,16 @@ struct _H2ClientCore(Deinitable, not Movable):
     var goaway_last_stream_id: UInt32
     var supervisor_exited: Bool
 
+    # Supervisor lifetime: the detached supervisor fiber holds its own core ref
+    # (`supervisor_ref_held`). It is released either by `close`/`abort` after
+    # awaiting `supervisor_wait_node`, or (when the last owned H2 stream half is
+    # dropped without close/abort) by `_h2_supervisor_done_cb` once the
+    # supervisor finishes (`reap_on_supervisor_exit`).
+    var worker: Optional[WorkerHandle]
+    var supervisor_ref_held: Bool
+    var reap_on_supervisor_exit: Bool
+    var owned_conn_abort_requested: Bool
+
     # Pool GOAWAY callback
     var pool_ctx: MutOpaquePointer[MutUntrackedOrigin]
     var on_goaway_fn: Optional[H2GoawayCallbackFn]
@@ -560,6 +579,7 @@ struct _H2ClientCore(Deinitable, not Movable):
     ):
         self.supervisor_wait_node = WaitNode()
         self.refs = 1
+        self.owned_by_stream_refs = 0
         self.is_https = is_https
         var eff_cfg = config
         eff_cfg.auto_window_update_on_recv = False
@@ -598,6 +618,11 @@ struct _H2ClientCore(Deinitable, not Movable):
         self.goaway_received = False
         self.goaway_last_stream_id = 0x7FFF_FFFF
         self.supervisor_exited = False
+
+        self.worker = None
+        self.supervisor_ref_held = False
+        self.reap_on_supervisor_exit = False
+        self.owned_conn_abort_requested = False
 
         self.pool_ctx = MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
         self.on_goaway_fn = None
@@ -1290,6 +1315,11 @@ struct H2ClientConn(
         var wn_ptr = Pointer(to=core[].supervisor_wait_node).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
+        # The detached supervisor holds its own ref; see `_h2_supervisor_done_cb`.
+        core[].worker = Optional(io.worker())
+        core[].retain()
+        core[].supervisor_ref_held = True
+        core[].supervisor_wait_node.resume_fn = _h2_supervisor_done_cb
         try:
             io.io_spawn_raw(
                 _h2_supervisor_entry[I],
@@ -1300,6 +1330,8 @@ struct H2ClientConn(
             if core[].init_stream:
                 var s = core[].init_stream.unsafe_take()
                 s^.abort(io)
+            core[].supervisor_ref_held = False
+            _H2ClientCore.release_ptr(core)
             _H2ClientCore.release_ptr(core)
             raise HttpError.from_io_error(
                 rebind_var[IoError](err),
@@ -1335,6 +1367,46 @@ struct H2ClientConn(
             and not self._core[].goaway_received
             and not self._core[].supervisor_exited
         )
+
+    @inline(.always)
+    def peer_enable_connect_protocol(self) -> Bool:
+        """Returns whether the peer has advertised `SETTINGS_ENABLE_CONNECT_PROTOCOL=1`.
+        """
+        return self._core[].codec.peer_enable_connect_protocol
+
+    def wait_peer_settings[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises HttpError -> Bool:
+        """Waits for the peer's initial `SETTINGS` frame and returns `peer_enable_connect_protocol`.
+        """
+        var core = self._core
+        var deadline_ns: Optional[UInt64] = None
+        if case .some(d) = timeout:
+            var now = io.io_now_ns()
+            var d_ns = d.as_ns()
+            deadline_ns = Optional(
+                now + d_ns if UInt64.max - now > d_ns else UInt64.max
+            )
+        while not core[].codec.peer_settings_received:
+            if stop_token.stop_requested():
+                raise HttpError.simple(
+                    HttpErrorCode.STOPPED, "H2 settings wait stopped"
+                )
+            if core[].closed or core[].supervisor_exited:
+                raise HttpError.simple(
+                    HttpErrorCode.CONNECTION_CLOSED, "H2 connection closed"
+                )
+            if case .some(ref ferr) = core[].fatal_err:
+                raise ferr.copy()
+            _await_notify_with_deadline(
+                io, core[].slot_freed_notify, deadline_ns, stop_token
+            )
+        return core[].codec.peer_enable_connect_protocol
 
     @inline(.always)
     def set_goaway_callback(
@@ -1643,43 +1715,1184 @@ struct H2ClientConn(
             connection_info=Optional(core[].conn_info.copy()),
         )
 
+    def open_extended_connect[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        var req: Request,
+        protocol: StringSpan,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises HttpError -> Tuple[Response, Optional[H2StreamIo]]:
+        """Opens an RFC 8441 HTTP/2 Extended CONNECT stream (`:protocol`).
+
+        Waits for peer initial `SETTINGS` and verifies
+        `SETTINGS_ENABLE_CONNECT_PROTOCOL == 1`, sends `HEADERS(END_STREAM=false)`
+        without draining any request body upfront, awaits response headers, and
+        returns `(Response, Some(H2StreamIo))` on `2xx` or `(Response, None)` on
+        non-2xx rejection.
+        """
+        var core = self._core
+        if stop_token.stop_requested():
+            raise HttpError.simple(
+                HttpErrorCode.STOPPED, "H2 extended CONNECT stopped"
+            )
+        if not _is_valid_h2_tchar_token(protocol.as_bytes()):
+            raise HttpError.simple(
+                HttpErrorCode.PROTOCOL_ERROR,
+                "invalid RFC 8441 :protocol token",
+            )
+
+        var deadline_ns: Optional[UInt64] = None
+        if case .some(d) = timeout:
+            var now = io.io_now_ns()
+            var d_ns = d.as_ns()
+            deadline_ns = Optional(
+                now + d_ns if UInt64.max - now > d_ns else UInt64.max
+            )
+
+        # Wait for peer initial SETTINGS before checking ENABLE_CONNECT_PROTOCOL
+        while not core[].codec.peer_settings_received:
+            if stop_token.stop_requested():
+                raise HttpError.simple(
+                    HttpErrorCode.STOPPED, "H2 extended CONNECT stopped"
+                )
+            if core[].closed or core[].supervisor_exited:
+                raise HttpError.simple(
+                    HttpErrorCode.CONNECTION_CLOSED, "H2 connection closed"
+                )
+            if case .some(ref ferr) = core[].fatal_err:
+                raise ferr.copy()
+            _await_notify_with_deadline(
+                io, core[].slot_freed_notify, deadline_ns, stop_token
+            )
+
+        if not core[].codec.peer_enable_connect_protocol:
+            raise HttpError.simple(
+                HttpErrorCode.PROTOCOL_ERROR,
+                "peer did not advertise SETTINGS_ENABLE_CONNECT_PROTOCOL=1",
+            )
+
+        # Wait for stream concurrency & outbound queue space BEFORE allocating stream_id
+        while True:
+            if stop_token.stop_requested():
+                raise HttpError.simple(
+                    HttpErrorCode.STOPPED, "H2 extended CONNECT stopped"
+                )
+            if core[].closed or core[].supervisor_exited:
+                raise HttpError.simple(
+                    HttpErrorCode.CONNECTION_CLOSED, "H2 connection closed"
+                )
+            if case .some(ref ferr) = core[].fatal_err:
+                raise ferr.copy()
+            if core[].goaway_received:
+                raise HttpError.simple(
+                    HttpErrorCode.REFUSED_STREAM,
+                    "H2 connection received GOAWAY",
+                )
+            if core[].active_stream_count() >= Int(
+                core[].codec.peer_max_concurrent_streams
+            ):
+                _await_notify_with_deadline(
+                    io, core[].slot_freed_notify, deadline_ns, stop_token
+                )
+                continue
+            if core[].outbound.is_data_full():
+                _await_notify_with_deadline(
+                    io, core[].outbound.space_notify, deadline_ns, stop_token
+                )
+                continue
+            break
+
+        req.method = Method.CONNECT
+        _ = req.extensions.insert(
+            H2ExtendedConnectProtocol(Bytes.copy_from(protocol.as_bytes()))
+        )
+
+        # Synchronous stream ID allocation + HPACK encode + HEADERS(END_STREAM=false)
+        var sid = core[].codec.open_client_stream(
+            end_stream=False,
+            is_head=False,
+            is_connect=True,
+        )
+        var slot = core[].acquire_slot(core, sid)
+
+        core[].hpack_scratch.clear()
+        core[].codec.hpack_encoder.encode_request(
+            req,
+            core[].is_https,
+            core[].hpack_scratch,
+            auto_content_length=False,
+        )
+        var hdr_dbuf = core[].outbound.acquire_data_buf()
+        encode_headers_and_continuations(
+            hdr_dbuf,
+            sid,
+            core[].hpack_scratch.as_span(),
+            end_stream=False,
+            max_frame_size=core[].codec.peer_max_frame_size,
+        )
+        core[].push_data_buf(hdr_dbuf^)
+        core[].last_used_ns = io.io_now_ns()
+
+        # Await response headers (WITHOUT draining request body!)
+        while not slot[].headers_ready:
+            if case .some(ref herr) = slot[].headers_err:
+                var e = herr.copy()
+                if slot[].active:
+                    core[].detach_reader_slot(sid)
+                core[].release_caller_slot(slot)
+                raise e^
+            if core[].closed or core[].supervisor_exited:
+                if slot[].active:
+                    core[].detach_reader_slot(sid)
+                core[].release_caller_slot(slot)
+                raise HttpError.simple(
+                    HttpErrorCode.CONNECTION_CLOSED, "H2 connection closed"
+                )
+            try:
+                _await_notify_with_deadline(
+                    io, slot[].headers_notify, deadline_ns, stop_token
+                )
+            except err:
+                var cbuf = core[].outbound.acquire_ctrl_buf()
+                core[].codec.mark_local_rst_stream(
+                    sid, H2ErrorCode.CANCEL, cbuf
+                )
+                core[].push_ctrl_buf(cbuf^)
+                core[].finish_slot_from_abort(sid)
+                core[].release_caller_slot(slot)
+                raise err^
+
+        var status = slot[].response_status
+        var resp_headers = Pointer(
+            to=slot[].response_headers
+        ).unsafe_take_pointee()
+        Pointer(to=slot[].response_headers).unsafe_write(HeaderMap())
+
+        if status == StatusCode.OK:
+            var bstream: BodyStream
+            if slot[].response_end_stream or not Bool(slot[].caller_bslot):
+                bstream = BodyStream.from_chunks(List[Bytes]())
+            else:
+                var bslot = slot[].caller_bslot.unsafe_take()
+                bstream = BodyStream.from_h2_slot(bslot, retain=False)
+            core[].release_caller_slot(slot)
+            core[].retain()
+            var stream_io = H2StreamIo._from_client_parts(
+                core,
+                sid,
+                bstream^,
+                Optional(core[].conn_info.copy()),
+            )
+            var resp = Response(
+                status=status,
+                version=Version.HTTP_2_0,
+                headers=resp_headers^,
+                body=Body.empty(),
+                connection_info=Optional(core[].conn_info.copy()),
+            )
+            return (resp^, Optional(stream_io^))
+
+        # Non-2xx rejection: close client's half-open write side cleanly and return error response
+        var cur_st = core[].codec.get_stream_state(sid)
+        if (
+            cur_st == H2StreamState.OPEN
+            or cur_st == H2StreamState.HALF_CLOSED_REMOTE
+        ):
+            var end_dbuf = core[].outbound.acquire_data_buf()
+            encode_data_frame_header(end_dbuf, sid, 0, end_stream=True)
+            core[].push_data_buf(end_dbuf^)
+            core[].codec.mark_local_end_stream(sid)
+
+        var err_body: Body
+        if slot[].response_end_stream:
+            err_body = Body.empty()
+        elif slot[].caller_bslot:
+            var bslot = slot[].caller_bslot.unsafe_take()
+            err_body = Body.stream(BodyStream.from_h2_slot(bslot, retain=False))
+        else:
+            err_body = Body.empty()
+        core[].release_caller_slot(slot)
+
+        var rej_resp = Response(
+            status=status,
+            version=Version.HTTP_2_0,
+            headers=resp_headers^,
+            body=err_body^,
+            connection_info=Optional(core[].conn_info.copy()),
+        )
+        return (rej_resp^, None)
+
+    def into_extended_connect[
+        I: Io
+    ](
+        deinit self,
+        mut io: I,
+        var req: Request,
+        protocol: StringSpan,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises HttpError -> Tuple[Response, Optional[H2StreamIo]]:
+        """Consumes `H2ClientConn` and opens an RFC 8441 Extended CONNECT stream owning the connection lifetime.
+
+        On `2xx`, returns `(resp, Some(stream_io))` where closing/aborting `stream_io`
+        (or both halves after `into_split`) gracefully closes the underlying H2 connection.
+        On non-`2xx`, materializes the response body, closes the H2 connection, and returns `(resp, None)`.
+        """
+        var core = self._core
+        var resp: Response
+        var stream_opt: Optional[H2StreamIo]
+        try:
+            resp, stream_opt = self.open_extended_connect(
+                io, req^, protocol, timeout=timeout, stop_token=stop_token
+            )
+        except err:
+            self^.abort(io)
+            raise err^
+        if stream_opt:
+            var stream_io = stream_opt.unsafe_take()
+            forget_deinit(self^)
+            core[].owned_by_stream_refs = 2
+            stream_io._read._owned_conn_core = Optional(core)
+            stream_io._write._owns_conn = True
+            return (resp^, Optional(stream_io^))
+        # Non-2xx: materialize body before closing connection
+        if resp.body.is_stream():
+            var b = resp.take_body().collect(
+                io, max_bytes=core[].max_unread_body_drain_bytes
+            )
+            resp.body = Body.full(b^)
+        self^.close(io)
+        return (resp^, None)
+
     def close[I: Io](deinit self, mut io: I):
         var core = self._core
         forget_deinit(self^)
-        if not core[].closed:
-            core[].closed = True
-            if not core[].supervisor_exited:
-                var ga_cbuf = core[].outbound.acquire_ctrl_buf()
-                encode_goaway(
-                    ga_cbuf,
-                    core[].codec.last_peer_stream_id,
-                    H2ErrorCode.NO_ERROR,
-                )
-                core[].push_ctrl_buf(ga_cbuf^)
-                core[].outbound.close()
-                _ = core[].stop_src.request_stop(io.worker())
-            try:
-                var wn_ptr = Pointer(
-                    to=core[].supervisor_wait_node
-                ).unsafe_origin_cast[MutUntrackedOrigin]()
-                io.io_await_wait_node(wn_ptr)
-            except:
-                pass
+        _h2_close_core(io, core)
         _H2ClientCore.release_ptr(core)
 
     def abort[I: Io](deinit self, mut io: I):
         var core = self._core
         forget_deinit(self^)
-        if not core[].closed:
-            core[].closed = True
+        _h2_abort_core(io, core)
+        _H2ClientCore.release_ptr(core)
+
+
+def _h2_close_core[
+    I: Io
+](mut io: I, core: MutPointer[_H2ClientCore, MutUntrackedOrigin]):
+    if not core[].closed:
+        core[].closed = True
+        if not core[].supervisor_exited:
+            var ga_cbuf = core[].outbound.acquire_ctrl_buf()
+            encode_goaway(
+                ga_cbuf,
+                core[].codec.last_peer_stream_id,
+                H2ErrorCode.NO_ERROR,
+            )
+            core[].push_ctrl_buf(ga_cbuf^)
             core[].outbound.close()
             _ = core[].stop_src.request_stop(io.worker())
-            _ = core[].writer_abort_src.request_stop(io.worker())
+        try:
+            var wn_ptr = Pointer(
+                to=core[].supervisor_wait_node
+            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            io.io_await_wait_node(wn_ptr)
+        except:
+            pass
+    _h2_release_supervisor_ref(core)
+
+
+def _h2_abort_core[
+    I: Io
+](mut io: I, core: MutPointer[_H2ClientCore, MutUntrackedOrigin]):
+    if not core[].closed:
+        core[].closed = True
+        core[].outbound.close()
+        _ = core[].stop_src.request_stop(io.worker())
+        _ = core[].writer_abort_src.request_stop(io.worker())
+        try:
+            var wn_ptr = Pointer(
+                to=core[].supervisor_wait_node
+            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            io.io_await_wait_node(wn_ptr)
+        except:
+            pass
+    _h2_release_supervisor_ref(core)
+
+
+def _h2_supervisor_done_cb(
+    node: MutPointer[WaitNode, MutUntrackedOrigin], mut worker: WorkerHandle
+):
+    """Supervisor completion hook (runs as the trampoline's final `notify_done`).
+
+    `supervisor_wait_node` is the first field of `_H2ClientCore`, so the node
+    address is the core address. Only releases the supervisor's ref when the
+    last owned stream half was dropped without `close`/`abort` (no awaiter).
+    This may free the core, which is safe because the trampoline never touches
+    the node again after invoking `resume_fn`.
+    """
+    _ = worker
+    var core = node.unsafe_bitcast[_H2ClientCore]()
+    if core[].reap_on_supervisor_exit and core[].supervisor_ref_held:
+        core[].supervisor_ref_held = False
+        _H2ClientCore.release_ptr(core)
+
+
+def _h2_release_supervisor_ref(
+    core: MutPointer[_H2ClientCore, MutUntrackedOrigin]
+):
+    """Releases the supervisor's ref once it has finished, else defers to the reap hook.
+
+    Callers always hold their own ref, so this never frees the core.
+    """
+    if not core[].supervisor_ref_held:
+        return
+    if core[].supervisor_wait_node.is_done():
+        core[].supervisor_ref_held = False
+        _H2ClientCore.release_ptr(core)
+    else:
+        # Awaiting failed before the supervisor finished: restore the reap hook
+        # (the await may have replaced `resume_fn`) and let it release the ref.
+        core[].supervisor_wait_node.resume_fn = _h2_supervisor_done_cb
+        core[].supervisor_wait_node.fiber_ctx = None
+        core[].reap_on_supervisor_exit = True
+
+
+def _h2_drop_shutdown_core(core: MutPointer[_H2ClientCore, MutUntrackedOrigin]):
+    """Non-blocking abortive shutdown used when the last owned stream half is dropped.
+
+    Requests the supervisor/reader/writer fibers to stop without awaiting them;
+    the supervisor's own ref keeps the core alive until it exits. The caller
+    must still hold (and afterwards release) its own ref.
+    """
+    if not core[].closed:
+        core[].closed = True
+        core[].outbound.close()
+        if case .some(w) = core[].worker:
+            var wh = w
+            _ = core[].stop_src.request_stop(wh)
+            _ = core[].writer_abort_src.request_stop(wh)
+        core[].slot_freed_notify.notify_all()
+        core[].window_notify.notify_all()
+    if not core[].supervisor_ref_held:
+        return
+    if core[].supervisor_wait_node.is_done():
+        core[].supervisor_ref_held = False
+        _H2ClientCore.release_ptr(core)
+    else:
+        core[].reap_on_supervisor_exit = True
+
+
+def _drop_owned_h2_conn_ref(
+    core: MutPointer[_H2ClientCore, MutUntrackedOrigin]
+):
+    """Implicit-drop counterpart of `_release_owned_h2_conn` (no `Io` available).
+    """
+    if core[].owned_by_stream_refs <= 0:
+        return
+    core[].owned_by_stream_refs -= 1
+    if core[].owned_by_stream_refs == 0:
+        _h2_drop_shutdown_core(core)
+
+
+def _release_owned_h2_conn[
+    I: Io
+](mut io: I, core: MutPointer[_H2ClientCore, MutUntrackedOrigin], abort: Bool):
+    if abort:
+        core[].owned_conn_abort_requested = True
+    if core[].owned_by_stream_refs <= 0:
+        return
+    core[].owned_by_stream_refs -= 1
+    if core[].owned_by_stream_refs == 0:
+        if abort or core[].owned_conn_abort_requested:
+            _h2_abort_core(io, core)
+        else:
+            _h2_close_core(io, core)
+
+
+# ===-----------------------------------------------------------------------===#
+# Bidirectional HTTP/2 Stream Transport (`H2StreamIo` + Split Halves)
+# ===-----------------------------------------------------------------------===#
+
+
+@inline(.always)
+def _http_err_to_io_err(err: HttpError) -> IoError:
+    if case .some(ioe) = err.io_error:
+        return ioe
+    if err.code == HttpErrorCode.TIMEOUT:
+        return IoError.TIMED_OUT
+    if err.code == HttpErrorCode.STOPPED:
+        return IoError.STOPPED
+    if err.code == HttpErrorCode.CANCEL:
+        return IoError.CANCELED
+    if (
+        err.code == HttpErrorCode.CONNECTION_CLOSED
+        or err.code == HttpErrorCode.STREAM_CLOSED
+    ):
+        return IoError.CONNRESET
+    return IoError.INVAL
+
+
+def _h2_client_send_stream_data[
+    I: Io
+](
+    mut io: I,
+    core: MutPointer[_H2ClientCore, MutUntrackedOrigin],
+    sid: UInt32,
+    var data: Bytes,
+    end_stream: Bool,
+    timeout: Optional[Duration],
+    stop_token: StopToken,
+) raises IoError:
+    var deadline_ns: Optional[UInt64] = None
+    if case .some(d) = timeout:
+        var now = io.io_now_ns()
+        var d_ns = d.as_ns()
+        deadline_ns = Optional(
+            now + d_ns if UInt64.max - now > d_ns else UInt64.max
+        )
+
+    var total = len(data)
+    var off = 0
+    while off < total or (total == 0 and end_stream):
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if core[].closed or Bool(core[].fatal_err) or core[].supervisor_exited:
+            raise IoError.CONNRESET
+        var st = core[].codec.get_stream_state(sid)
+        if st != H2StreamState.OPEN and st != H2StreamState.HALF_CLOSED_REMOTE:
+            raise IoError.PIPE
+        var sidx = core[].find_active_slot_idx(sid)
+        if sidx >= 0:
+            if core[].active_slots[sidx][].locally_aborted:
+                raise IoError.CANCELED
+            if Bool(core[].active_slots[sidx][].headers_err):
+                raise _http_err_to_io_err(
+                    core[].active_slots[sidx][].headers_err.value()
+                )
+
+        while core[].outbound.is_data_full():
             try:
-                var wn_ptr = Pointer(
-                    to=core[].supervisor_wait_node
-                ).unsafe_origin_cast[MutUntrackedOrigin]()
-                io.io_await_wait_node(wn_ptr)
+                _await_notify_with_deadline(
+                    io, core[].outbound.space_notify, deadline_ns, stop_token
+                )
+            except err:
+                raise _http_err_to_io_err(err)
+            if (
+                core[].closed
+                or Bool(core[].fatal_err)
+                or core[].supervisor_exited
+            ):
+                raise IoError.CONNRESET
+
+        var rem = total - off
+        if rem == 0:
+            var dbuf = core[].outbound.acquire_data_buf()
+            encode_data_frame_header(dbuf, sid, 0, end_stream=True)
+            core[].push_data_buf(dbuf^)
+            core[].codec.mark_local_end_stream(sid)
+            return
+
+        var mfs = core[].codec.peer_max_frame_size
+        if mfs < H2_DEFAULT_MAX_FRAME_SIZE:
+            mfs = H2_DEFAULT_MAX_FRAME_SIZE
+        var stream_win = core[].codec.get_stream_send_window(sid).or_else(0)
+        var conn_win = core[].codec.conn_send_window
+        var avail = Int(stream_win if stream_win < conn_win else conn_win)
+        if avail <= 0:
+            try:
+                _await_notify_with_deadline(
+                    io, core[].window_notify, deadline_ns, stop_token
+                )
+            except err:
+                raise _http_err_to_io_err(err)
+            continue
+
+        var chunk_len = rem if rem < avail else avail
+        if chunk_len > mfs:
+            chunk_len = mfs
+        if not core[].codec.consume_send_window(sid, chunk_len):
+            try:
+                _await_notify_with_deadline(
+                    io, core[].window_notify, deadline_ns, stop_token
+                )
+            except err:
+                raise _http_err_to_io_err(err)
+            continue
+
+        var is_last = end_stream and (off + chunk_len == total)
+        var dbuf = core[].outbound.acquire_data_buf()
+        dbuf.reserve(9)
+        encode_data_frame_header(dbuf, sid, chunk_len, end_stream=is_last)
+        if off == 0 and chunk_len == total:
+            core[].push_data_segment(dbuf^, data^)
+            if is_last:
+                core[].codec.mark_local_end_stream(sid)
+            return
+        var seg = data.slice(off, off + chunk_len)
+        core[].push_data_segment(dbuf^, seg^)
+        off += chunk_len
+        if is_last:
+            core[].codec.mark_local_end_stream(sid)
+            return
+
+
+struct H2StreamReadHalf(Deinitable, Movable):
+    """Read half of a full-duplex HTTP/2 Extended CONNECT stream (`H2StreamIo`).
+    """
+
+    var _stream: BodyStream
+    var _prebuf: Bytes
+    var _eof: Bool
+    var _owned_conn_core: Optional[
+        MutPointer[_H2ClientCore, MutUntrackedOrigin]
+    ]
+
+    def __init__(out self, var stream: BodyStream):
+        self._stream = stream^
+        self._prebuf = Bytes()
+        self._eof = False
+        self._owned_conn_core = None
+
+    def __init__(out self, *, deinit move: Self):
+        self._stream = move._stream^
+        self._prebuf = move._prebuf^
+        self._eof = move._eof
+        self._owned_conn_core = move._owned_conn_core
+
+    def __deinit__(deinit self):
+        _ = self._stream^
+        _ = self._prebuf^
+        if case .some(core) = self._owned_conn_core:
+            _drop_owned_h2_conn_ref(core)
+            _H2ClientCore.release_ptr(core)
+
+    @inline(.always)
+    def is_read_eof(self) -> Bool:
+        return len(self._prebuf) == 0 and (self._eof or self._stream.is_eof())
+
+    @inline(.always)
+    def prebuffered_len(self) -> Int:
+        return len(self._prebuf)
+
+    def read[
+        I: Io
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
+        return self.read_with(io, buf)
+
+    def read_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        """Reads bytes from peer `DATA` frames with non-aborting timeout support.
+        """
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        var dst_len = len(buf)
+        if dst_len == 0:
+            return 0
+        var pre_len = len(self._prebuf)
+        if pre_len > 0:
+            var take = pre_len if pre_len <= dst_len else dst_len
+            buf.unsafe_subspan(offset=0, length=take).copy_from(
+                self._prebuf.as_span().unsafe_subspan(offset=0, length=take)
+            )
+            self._prebuf.advance(take)
+            return take
+        if self._eof:
+            return 0
+        while True:
+            var chunk_opt: Optional[Bytes]
+            try:
+                chunk_opt = self._stream.next_chunk(
+                    io,
+                    timeout=timeout,
+                    stop_token=stop_token,
+                    abort_on_timeout=False,
+                )
+            except err:
+                raise _http_err_to_io_err(err)
+            if not chunk_opt:
+                self._eof = True
+                return 0
+            var chunk = chunk_opt.unsafe_take()
+            var clen = len(chunk)
+            if clen == 0:
+                continue
+            if clen <= dst_len:
+                buf.unsafe_subspan(offset=0, length=clen).copy_from(
+                    chunk.as_span()
+                )
+                return clen
+            buf.unsafe_subspan(offset=0, length=dst_len).copy_from(
+                chunk.as_span().unsafe_subspan(offset=0, length=dst_len)
+            )
+            chunk.advance(dst_len)
+            self._prebuf = chunk^
+            return dst_len
+
+    def close[I: Io](deinit self, mut io: I) raises IoError:
+        """Closes the read side immediately (`RST_STREAM(CANCEL)` if peer `END_STREAM` not yet seen).
+
+        Use `close_with(io, timeout)` for a graceful bounded close.
+        """
+        self._stream.abort()
+        if self._owned_conn_core:
+            var core = self._owned_conn_core.unsafe_take()
+            _release_owned_h2_conn(io, core, abort=False)
+            _H2ClientCore.release_ptr(core)
+
+    def close_with[
+        I: Io
+    ](
+        deinit self,
+        mut io: I,
+        timeout: Optional[Duration],
+        stop_token: StopToken = StopToken(),
+    ) raises IoError:
+        """Gracefully closes the read side: waits (bounded by `timeout`) for peer `END_STREAM`.
+
+        Unread `DATA` is discarded. Only if `END_STREAM` does not arrive before
+        the deadline (or `stop_token` fires) is the stream reset with
+        `RST_STREAM(CANCEL)`, and an owned connection is then aborted instead
+        of gracefully closed.
+        """
+        var graceful = self._wait_end_stream(io, timeout, stop_token)
+        self._stream.abort()
+        if self._owned_conn_core:
+            var core = self._owned_conn_core.unsafe_take()
+            _release_owned_h2_conn(io, core, abort=not graceful)
+            _H2ClientCore.release_ptr(core)
+
+    def _wait_end_stream[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        timeout: Optional[Duration],
+        stop_token: StopToken,
+    ) -> Bool:
+        self._prebuf = Bytes()
+        if self._eof or self._stream.is_eof():
+            return True
+        var deadline_ns: Optional[UInt64] = None
+        if case .some(d) = timeout:
+            var now = io.io_now_ns()
+            var d_ns = d.as_ns()
+            deadline_ns = Optional(
+                now + d_ns if UInt64.max - now > d_ns else UInt64.max
+            )
+        while True:
+            if stop_token.stop_requested():
+                return False
+            var rem: Optional[Duration] = None
+            if case .some(dl) = deadline_ns:
+                var now = io.io_now_ns()
+                if now >= dl:
+                    return False
+                rem = Optional(Duration.ns(dl - now))
+            try:
+                var chunk_opt = self._stream.next_chunk(
+                    io,
+                    timeout=rem,
+                    stop_token=stop_token,
+                    abort_on_timeout=False,
+                )
+                if not chunk_opt:
+                    self._eof = True
+                    return True
+            except:
+                return self._stream.is_eof()
+
+    def abort[I: Io](deinit self, mut io: I):
+        self._stream.abort()
+        if self._owned_conn_core:
+            var core = self._owned_conn_core.unsafe_take()
+            _release_owned_h2_conn(io, core, abort=True)
+            _H2ClientCore.release_ptr(core)
+
+
+struct H2StreamWriteHalf(Deinitable, Movable):
+    """Write half of a full-duplex HTTP/2 Extended CONNECT stream (`H2StreamIo`).
+    """
+
+    var _is_client: Bool
+    var _sender: Optional[BodySender]
+    var _client_core: Optional[MutPointer[_H2ClientCore, MutUntrackedOrigin]]
+    var _stream_id: UInt32
+    var _closed: Bool
+    var _owns_conn: Bool
+
+    @doc_hidden
+    def __init__(out self, var sender: BodySender):
+        self._is_client = False
+        self._sender = Optional(sender^)
+        self._client_core = None
+        self._stream_id = 0
+        self._closed = False
+        self._owns_conn = False
+
+    @doc_hidden
+    def __init__(
+        out self,
+        core: MutPointer[_H2ClientCore, MutUntrackedOrigin],
+        stream_id: UInt32,
+    ):
+        self._is_client = True
+        self._sender = None
+        self._client_core = Optional(core)
+        self._stream_id = stream_id
+        self._closed = False
+        self._owns_conn = False
+
+    def __init__(out self, *, deinit move: Self):
+        self._is_client = move._is_client
+        self._sender = move._sender^
+        self._client_core = move._client_core
+        self._stream_id = move._stream_id
+        self._closed = move._closed
+        self._owns_conn = move._owns_conn
+
+    def __deinit__(deinit self):
+        if case .some(core) = self._client_core:
+            if (
+                not self._closed
+                and not core[].closed
+                and not Bool(core[].fatal_err)
+            ):
+                var st = core[].codec.get_stream_state(self._stream_id)
+                if (
+                    st == H2StreamState.OPEN
+                    or st == H2StreamState.HALF_CLOSED_REMOTE
+                ):
+                    var cbuf = core[].outbound.acquire_ctrl_buf()
+                    core[].codec.mark_local_rst_stream(
+                        self._stream_id, H2ErrorCode.CANCEL, cbuf
+                    )
+                    core[].push_ctrl_buf(cbuf^)
+            if self._owns_conn:
+                _drop_owned_h2_conn_ref(core)
+            _H2ClientCore.release_ptr(core)
+
+    @inline(.always)
+    def is_closed(self) -> Bool:
+        return self._closed
+
+    def write_bytes[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        var data: Bytes,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError:
+        """Writes an owned `Bytes` chunk as HTTP/2 `DATA` frame(s) with zero copy.
+        """
+        if self._closed:
+            raise IoError.PIPE
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if len(data) == 0:
+            return
+        if self._is_client:
+            guard case .some(core) = self._client_core else:
+                raise IoError.PIPE
+            _h2_client_send_stream_data(
+                io, core, self._stream_id, data^, False, timeout, stop_token
+            )
+            return
+        if not self._sender:
+            raise IoError.PIPE
+        try:
+            self._sender.value().send_data(
+                io, data^, timeout=timeout, stop_token=stop_token
+            )
+        except err:
+            raise _http_err_to_io_err(err)
+
+    def write[
+        I: Io
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        return self.write_with(io, data)
+
+    def write_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        var n = len(data)
+        if n == 0:
+            if stop_token.stop_requested():
+                raise IoError.STOPPED
+            return 0
+        self.write_bytes(
+            io,
+            Bytes.copy_from(data),
+            timeout=timeout,
+            stop_token=stop_token,
+        )
+        return n
+
+    def write_all[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError:
+        _ = self.write_with(io, data, timeout=timeout, stop_token=stop_token)
+
+    @inline(.always)
+    def flush[I: Io](mut self, mut io: I) raises IoError:
+        _ = io
+
+    def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
+        """Sends HTTP/2 `DATA(END_STREAM=true)` (client) or closes `BodySender` (server).
+        """
+        self.shutdown_write_with(io, None, StopToken())
+
+    def shutdown_write_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        timeout: Optional[Duration],
+        stop_token: StopToken = StopToken(),
+    ) raises IoError:
+        """`shutdown_write` bounded by `timeout` / `stop_token` (waits for outbound queue space).
+        """
+        if self._closed:
+            return
+        self._closed = True
+        if self._is_client:
+            if case .some(core) = self._client_core:
+                if not core[].closed and not Bool(core[].fatal_err):
+                    var st = core[].codec.get_stream_state(self._stream_id)
+                    if (
+                        st == H2StreamState.OPEN
+                        or st == H2StreamState.HALF_CLOSED_REMOTE
+                    ):
+                        _h2_client_send_stream_data(
+                            io,
+                            core,
+                            self._stream_id,
+                            Bytes(),
+                            True,
+                            timeout,
+                            stop_token,
+                        )
+            return
+        if self._sender:
+            self._sender.value().close()
+
+    def close[I: Io](deinit self, mut io: I) raises IoError:
+        try:
+            self.shutdown_write(io)
+        except:
+            pass
+        if self._client_core:
+            var core = self._client_core.unsafe_take()
+            if self._owns_conn:
+                _release_owned_h2_conn(io, core, abort=False)
+            _H2ClientCore.release_ptr(core)
+
+    def close_with[
+        I: Io
+    ](
+        deinit self,
+        mut io: I,
+        timeout: Optional[Duration],
+        stop_token: StopToken = StopToken(),
+    ) raises IoError:
+        """Bounded `close`: `END_STREAM` within `timeout`, else abort (owned conn aborted too).
+        """
+        var graceful = True
+        try:
+            self.shutdown_write_with(io, timeout, stop_token)
+        except:
+            graceful = False
+        if self._client_core:
+            var core = self._client_core.unsafe_take()
+            if self._owns_conn:
+                _release_owned_h2_conn(io, core, abort=not graceful)
+            _H2ClientCore.release_ptr(core)
+
+    def abort[I: Io](deinit self, mut io: I):
+        if self._is_client:
+            if self._client_core:
+                var core = self._client_core.unsafe_take()
+                if not core[].closed and not Bool(core[].fatal_err):
+                    var st = core[].codec.get_stream_state(self._stream_id)
+                    if (
+                        st == H2StreamState.OPEN
+                        or st == H2StreamState.HALF_CLOSED_REMOTE
+                    ):
+                        var cbuf = core[].outbound.acquire_ctrl_buf()
+                        core[].codec.mark_local_rst_stream(
+                            self._stream_id, H2ErrorCode.CANCEL, cbuf
+                        )
+                        core[].push_ctrl_buf(cbuf^)
+                if self._owns_conn:
+                    _release_owned_h2_conn(io, core, abort=True)
+                _H2ClientCore.release_ptr(core)
+        elif self._sender:
+            self._sender.value().fail(
+                HttpError.simple(HttpErrorCode.CANCEL, "H2 stream aborted")
+            )
+
+
+struct H2StreamIo(Deinitable, Movable):
+    """Full-duplex bidirectional byte stream over an RFC 8441 HTTP/2 Extended CONNECT stream.
+
+    Supports both client streams (returned by `H2ClientConn.open_extended_connect`)
+    and server streams (constructed via `H2StreamIo.from_server_parts`), plus
+    zero-vtable `into_split(io)` into independent `(H2StreamReadHalf, H2StreamWriteHalf)`.
+    """
+
+    var _write: H2StreamWriteHalf
+    var _read: H2StreamReadHalf
+    var _conn_info: Optional[ArcConnectionInfo]
+
+    @doc_hidden
+    def __init__(
+        out self,
+        var read_half: H2StreamReadHalf,
+        var write_half: H2StreamWriteHalf,
+        var conn_info: Optional[ArcConnectionInfo] = None,
+    ):
+        self._write = write_half^
+        self._read = read_half^
+        self._conn_info = conn_info^
+
+    def __init__(out self, *, deinit move: Self):
+        self._write = move._write^
+        self._read = move._read^
+        self._conn_info = move._conn_info^
+
+    def __deinit__(deinit self):
+        # Always drop read half (BodyStream) before write half (BodySender) so
+        # server H2BodySlot refcounts release before the response fiber finishes.
+        _ = self._read^
+        _ = self._write^
+        _ = self._conn_info^
+
+    @staticmethod
+    def from_server_parts(
+        var body_stream: BodyStream,
+        var body_sender: BodySender,
+        var conn_info: Optional[ArcConnectionInfo] = None,
+    ) -> Self:
+        """Constructs a server-side `H2StreamIo` from request `BodyStream` and response `BodySender`.
+        """
+        return Self(
+            H2StreamReadHalf(body_stream^),
+            H2StreamWriteHalf(body_sender^),
+            conn_info^,
+        )
+
+    @staticmethod
+    @doc_hidden
+    def _from_client_parts(
+        core: MutPointer[_H2ClientCore, MutUntrackedOrigin],
+        stream_id: UInt32,
+        var body_stream: BodyStream,
+        var conn_info: Optional[ArcConnectionInfo] = None,
+    ) -> Self:
+        return Self(
+            H2StreamReadHalf(body_stream^),
+            H2StreamWriteHalf(core, stream_id),
+            conn_info^,
+        )
+
+    @inline(.always)
+    def is_read_eof(self) -> Bool:
+        return self._read.is_read_eof()
+
+    @inline(.always)
+    def connection_info(self) -> Optional[ArcConnectionInfo]:
+        return self._conn_info.copy()
+
+    @inline(.always)
+    def read[
+        I: Io
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
+        return self._read.read(io, buf)
+
+    @inline(.always)
+    def read_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._read.read_with(
+            io, buf, timeout=timeout, stop_token=stop_token
+        )
+
+    @inline(.always)
+    def write[
+        I: Io
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        return self._write.write(io, data)
+
+    @inline(.always)
+    def write_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._write.write_with(
+            io, data, timeout=timeout, stop_token=stop_token
+        )
+
+    @inline(.always)
+    def write_all[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError:
+        self._write.write_all(io, data, timeout=timeout, stop_token=stop_token)
+
+    @inline(.always)
+    def write_bytes[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        var data: Bytes,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError:
+        self._write.write_bytes(
+            io, data^, timeout=timeout, stop_token=stop_token
+        )
+
+    @inline(.always)
+    def flush[I: Io](mut self, mut io: I) raises IoError:
+        self._write.flush(io)
+
+    @inline(.always)
+    def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
+        self._write.shutdown_write(io)
+
+    @inline(.always)
+    def shutdown_write_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        timeout: Optional[Duration],
+        stop_token: StopToken = StopToken(),
+    ) raises IoError:
+        self._write.shutdown_write_with(io, timeout, stop_token)
+
+    def into_split[
+        I: Io
+    ](deinit self, mut io: I) -> Tuple[H2StreamReadHalf, H2StreamWriteHalf]:
+        """Splits into independent `(H2StreamReadHalf, H2StreamWriteHalf)` for concurrent fibers.
+        """
+        _ = io
+        var r = self._read^
+        var w = self._write^
+        _ = self._conn_info^
+        return (r^, w^)
+
+    def close[I: Io](deinit self, mut io: I) raises IoError:
+        """Cleanly closes the HTTP/2 stream (sending `DATA(END_STREAM)` and releasing slots).
+        """
+        var r = self._read^
+        var w = self._write^
+        _ = self._conn_info^
+        if w._is_client:
+            try:
+                w.shutdown_write(io)
             except:
                 pass
-        _H2ClientCore.release_ptr(core)
+            try:
+                r^.close(io)
+            except:
+                pass
+            w^.close(io)
+        else:
+            try:
+                r^.close(io)
+            except:
+                pass
+            w^.close(io)
+
+    def close_with[
+        I: Io
+    ](
+        deinit self,
+        mut io: I,
+        timeout: Optional[Duration],
+        stop_token: StopToken = StopToken(),
+    ) raises IoError:
+        """Graceful close bounded by `timeout`.
+
+        Sends `DATA(END_STREAM)`, then waits for the peer's `END_STREAM`, both
+        within the deadline. `RST_STREAM(CANCEL)` is only sent if the deadline
+        expires; an owned connection is then aborted instead of closed
+        gracefully.
+        """
+        var r = self._read^
+        var w = self._write^
+        _ = self._conn_info^
+        var deadline_ns: Optional[UInt64] = None
+        if case .some(d) = timeout:
+            var now = io.io_now_ns()
+            var d_ns = d.as_ns()
+            deadline_ns = Optional(
+                now + d_ns if UInt64.max - now > d_ns else UInt64.max
+            )
+        var w_ok = True
+        try:
+            w.shutdown_write_with(io, timeout, stop_token)
+        except:
+            w_ok = False
+        var rem: Optional[Duration] = timeout
+        if case .some(dl) = deadline_ns:
+            var now = io.io_now_ns()
+            rem = Optional(Duration.ns(dl - now if dl > now else 0))
+        if w_ok:
+            try:
+                r^.close_with(io, rem, stop_token)
+            except:
+                pass
+            w^.close_with(io, rem, stop_token)
+        else:
+            r^.abort(io)
+            w^.abort(io)
+
+    def abort[I: Io](deinit self, mut io: I):
+        var r = self._read^
+        var w = self._write^
+        _ = self._conn_info^
+        r^.abort(io)
+        w^.abort(io)

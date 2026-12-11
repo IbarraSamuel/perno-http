@@ -183,6 +183,9 @@ struct HeaderId(
     comptime ACCESS_CONTROL_REQUEST_METHOD = Self(70)
     comptime ACCESS_CONTROL_REQUEST_HEADERS = Self(71)
     comptime X_ACCEL_BUFFERING = Self(72)
+    comptime SEC_FETCH_SITE = Self(73)
+    comptime X_CSRF_TOKEN = Self(74)
+    comptime SEC_WEBSOCKET_EXTENSIONS = Self(75)
 
     @inline(.always)
     def __init__(out self):
@@ -339,6 +342,12 @@ struct HeaderId(
                 return "access-control-request-headers"
             case 72:
                 return "x-accel-buffering"
+            case 73:
+                return "sec-fetch-site"
+            case 74:
+                return "x-csrf-token"
+            case 75:
+                return "sec-websocket-extensions"
             case _:
                 return ""
 
@@ -488,6 +497,10 @@ struct HeaderId(
                     name, "x-request-id"
                 ):
                     return Self.X_REQUEST_ID
+                if c0 == UInt8(ord("x")) and _eq_ascii_lower_static(
+                    name, "x-csrf-token"
+                ):
+                    return Self.X_CSRF_TOKEN
             case 13:
                 if c0 == UInt8(ord("a")) and _eq_ascii_lower_static(
                     name, "accept-ranges"
@@ -522,6 +535,10 @@ struct HeaderId(
                     name, "content-length"
                 ):
                     return Self.CONTENT_LENGTH
+                if c0 == UInt8(ord("s")) and _eq_ascii_lower_static(
+                    name, "sec-fetch-site"
+                ):
+                    return Self.SEC_FETCH_SITE
             case 15:
                 if c0 == UInt8(ord("a")) and _eq_ascii_lower_static(
                     name, "accept-encoding"
@@ -630,6 +647,11 @@ struct HeaderId(
                     name, "x-content-type-options"
                 ):
                     return Self.X_CONTENT_TYPE_OPTIONS
+            case 24:
+                if c0 == UInt8(ord("s")) and _eq_ascii_lower_static(
+                    name, "sec-websocket-extensions"
+                ):
+                    return Self.SEC_WEBSOCKET_EXTENSIONS
             case 25:
                 if c0 == UInt8(ord("s")) and _eq_ascii_lower_static(
                     name, "strict-transport-security"

@@ -63,10 +63,19 @@ from perno_http.experimental import HttpRuntimeStats
 from perno_http.spi import (
     HTTP_DEFAULT_FIBER_STACK_BYTES,
     Cookie,
+    CookieJar,
+    CookieJarConfig,
     H1Parser,
     H2Codec,
+    H2ExtendedConnectProtocol,
     H2Role,
+    H2SettingId,
     HpackDecoder,
+    MultipartEvent,
+    MultipartForm,
+    MultipartLimits,
+    MultipartParser,
+    MultipartPart,
     parse_byte_range,
     parse_http_date,
 )
@@ -184,6 +193,46 @@ def test_consumer_tiers_primitives_and_extensions() raises:
     _ = h2^
     var hd = HpackDecoder()
     _ = hd^
+
+    # Exercise v0.2.0 core APIs across `.mojoc` boundary
+    assert_equal(PERNO_HTTP_VERSION, "0.2.0")
+    assert_equal(H2SettingId.ENABLE_CONNECT_PROTOCOL, UInt16(0x8))
+    var h2_cfg = H2SettingsConfig()
+    h2_cfg.enable_connect_protocol = True
+    assert_true(h2_cfg.enable_connect_protocol)
+    var ext_proto = H2ExtendedConnectProtocol(Bytes.from_static("websocket"))
+    var ext2 = Extensions()
+    _ = ext2.insert(ext_proto^)
+    assert_equal(
+        String(
+            from_utf8_lossy=ext2.get[H2ExtendedConnectProtocol]()
+            .value()[]
+            .value.as_span()
+        ),
+        "websocket",
+    )
+    var cj_cfg = CookieJarConfig()
+    var jar = CookieJar(cj_cfg)
+    assert_equal(len(jar), 0)
+    var cfg_ck = ClientBuilder().no_tls().cookie_store(True).build()
+    assert_true(Bool(cfg_ck.cookie_jar_config))
+    var ck_exp = Cookie(
+        name=String("sid"),
+        value=String("ok"),
+        expires=Optional(UInt64(1893456000)),
+    )
+    assert_true(Bool(ck_exp.expires))
+    var mp_form = MultipartForm.with_boundary("mojocb").text(
+        String("a"), String("1")
+    )
+    var mp_hdrs = HeaderMap()
+    mp_hdrs.append(HeaderId.SEC_WEBSOCKET_EXTENSIONS, "permessage-deflate")
+    assert_equal(len(mp_hdrs), 1)
+    var mp_ct = mp_form.content_type_header()
+    assert_true(len(mp_ct) > 0)
+    var mp_parser = MultipartParser("mojocb", MultipartLimits())
+    _ = mp_parser^
+    _ = mp_form^
 
 
 struct _ConsumerSrvArg(Deinitable, Movable):

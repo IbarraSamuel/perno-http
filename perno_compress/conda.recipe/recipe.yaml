@@ -1,0 +1,70 @@
+context:
+  version: "0.2.0"
+
+package:
+  name: perno-compress
+  version: ${{ version }}
+
+source:
+  # Local checkout build from repo root:
+  #   `rattler-build build --recipe perno_compress/conda.recipe/recipe.yaml`
+  - path: ../..
+
+build:
+  number: 0
+  script:
+    - mkdir -p ${{ PREFIX }}/lib/mojo
+    - export MODULAR_HOME=${{ PREFIX }}/share/max
+    - ${{ PREFIX }}/bin/mojo precompile --Werror -I ${{ PREFIX }}/lib/mojo perno_compress/perno_compress -o ${{ PREFIX }}/lib/mojo/perno_compress.mojoc
+
+requirements:
+  host:
+    - mojo-compiler ==1.3.0.dev2026120805
+    - perno-http ==${{ version }}
+  run:
+    # `.mojoc` packages require an exact Mojo compiler version match
+    # (see Mojo packaging docs).
+    - ${{ pin_compatible('mojo-compiler', exact=true) }}
+    - perno-http ==${{ version }}
+    - zstd >=1.5,<2
+    - libbrotlidec >=1.0,<2
+    - libbrotlienc >=1.0,<2
+
+tests:
+  - script:
+      - if: unix
+        then:
+          - test -f "$PREFIX/lib/mojo/perno_compress.mojoc"
+          - test -f "$PREFIX/lib/mojo/perno_http.mojoc"
+          - test -f "$PREFIX/lib/mojo/perno_tls.mojoc"
+          - test -f "$PREFIX/lib/mojo/perno.mojoc"
+          - |
+            if [ "$(uname -s)" = "Darwin" ]; then
+              test -f "$PREFIX/lib/libzstd.1.dylib"
+              test -f "$PREFIX/lib/libbrotlicommon.1.dylib"
+              test -f "$PREFIX/lib/libbrotlidec.1.dylib"
+              test -f "$PREFIX/lib/libbrotlienc.1.dylib"
+            else
+              test -f "$PREFIX/lib/libzstd.so.1"
+              test -f "$PREFIX/lib/libbrotlicommon.so.1"
+              test -f "$PREFIX/lib/libbrotlidec.so.1"
+              test -f "$PREFIX/lib/libbrotlienc.so.1"
+            fi
+          - export MODULAR_HOME=$PREFIX/share/max
+          - $PREFIX/bin/mojo run --Werror perno_compress/tests/test_mojoc_consumer.mojo
+          - $PREFIX/bin/mojo build --Werror -O3 perno_compress/tests/test_mojoc_consumer.mojo -o test_mojoc_consumer
+          - ./test_mojoc_consumer
+    files:
+      source:
+        - perno_compress/tests/test_mojoc_consumer.mojo
+
+about:
+  homepage: https://github.com/IbarraSamuel/perno-http
+  repository: https://github.com/IbarraSamuel/perno-http
+  license: Apache-2.0
+  license_file: LICENSE
+  summary: Optional HTTP & WebSocket compression package for Perno-HTTP (DEFLATE/gzip/zlib, RFC 7692 sync-flush, Zstd, Brotli, DecompressionClientLayer).
+
+extra:
+  maintainers:
+    - IbarraSamuel

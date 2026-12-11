@@ -95,6 +95,7 @@ struct H2Config(Copyable, Defaultable, Movable, TrivialRegisterPassable):
     var max_empty_data_frames_per_window: Int
     var goaway_grace_ns: UInt64
     var auto_window_update_on_recv: Bool
+    var enable_connect_protocol: Bool
 
     def __init__(out self):
         self.max_concurrent_streams = 128
@@ -112,6 +113,7 @@ struct H2Config(Copyable, Defaultable, Movable, TrivialRegisterPassable):
         self.max_empty_data_frames_per_window = 100
         self.goaway_grace_ns = 1_000_000_000
         self.auto_window_update_on_recv = True
+        self.enable_connect_protocol = False
 
 
 @fieldwise_init
@@ -213,6 +215,7 @@ struct H2StepEvent(Defaultable, Deinitable, Movable):
     var end_stream: Bool
     var is_trailers: Bool
     var is_connect: Bool
+    var is_extended_connect: Bool
     var is_informational: Bool
     var error_code: H2ErrorCode
     var ping_opaque: UInt64
@@ -225,6 +228,7 @@ struct H2StepEvent(Defaultable, Deinitable, Movable):
         self.end_stream = False
         self.is_trailers = False
         self.is_connect = False
+        self.is_extended_connect = False
         self.is_informational = False
         self.error_code = H2ErrorCode.NO_ERROR
         self.ping_opaque = 0
@@ -237,6 +241,7 @@ struct H2StepEvent(Defaultable, Deinitable, Movable):
         self.end_stream = False
         self.is_trailers = False
         self.is_connect = False
+        self.is_extended_connect = False
         self.is_informational = False
         self.error_code = H2ErrorCode.NO_ERROR
         self.ping_opaque = 0
@@ -489,6 +494,8 @@ struct H2Codec(Deinitable, Movable):
     var peer_initial_window_size: Int64
     var peer_max_concurrent_streams: UInt32
     var peer_max_header_list_size: UInt32
+    var peer_enable_connect_protocol: Bool
+    var peer_settings_received: Bool
 
     # Connection-level flow control
     var conn_send_window: Int64
@@ -553,6 +560,8 @@ struct H2Codec(Deinitable, Movable):
         self.peer_initial_window_size = Int64(H2_DEFAULT_INITIAL_WINDOW_SIZE)
         self.peer_max_concurrent_streams = 100
         self.peer_max_header_list_size = UInt32(0x7FFF_FFFF)
+        self.peer_enable_connect_protocol = False
+        self.peer_settings_received = False
 
         self.conn_send_window = Int64(H2_DEFAULT_INITIAL_WINDOW_SIZE)
         self.conn_recv_window = Int64(config.connection_window_size)
@@ -664,26 +673,56 @@ struct H2Codec(Deinitable, Movable):
         """
         if include_client_preface or self.role == H2Role.CLIENT:
             dst.extend(H2_CLIENT_PREFACE)
-        var settings: Array[H2Setting, 6] = [
-            H2Setting(
-                H2SettingId.HEADER_TABLE_SIZE, self.config.header_table_size
-            ),
-            H2Setting(H2SettingId.ENABLE_PUSH, UInt32(0)),
-            H2Setting(
-                H2SettingId.MAX_CONCURRENT_STREAMS,
-                self.config.max_concurrent_streams,
-            ),
-            H2Setting(
-                H2SettingId.INITIAL_WINDOW_SIZE,
-                self.config.initial_window_size,
-            ),
-            H2Setting(H2SettingId.MAX_FRAME_SIZE, self.config.max_frame_size),
-            H2Setting(
-                H2SettingId.MAX_HEADER_LIST_SIZE,
-                self.config.max_header_list_size,
-            ),
-        ]
-        encode_settings_frame(dst, Span(settings))
+        if self.config.enable_connect_protocol:
+            var settings_ext: Array[H2Setting, 7] = [
+                H2Setting(
+                    H2SettingId.HEADER_TABLE_SIZE, self.config.header_table_size
+                ),
+                H2Setting(H2SettingId.ENABLE_PUSH, UInt32(0)),
+                H2Setting(
+                    H2SettingId.MAX_CONCURRENT_STREAMS,
+                    self.config.max_concurrent_streams,
+                ),
+                H2Setting(
+                    H2SettingId.INITIAL_WINDOW_SIZE,
+                    self.config.initial_window_size,
+                ),
+                H2Setting(
+                    H2SettingId.MAX_FRAME_SIZE, self.config.max_frame_size
+                ),
+                H2Setting(
+                    H2SettingId.MAX_HEADER_LIST_SIZE,
+                    self.config.max_header_list_size,
+                ),
+                H2Setting(
+                    H2SettingId.ENABLE_CONNECT_PROTOCOL,
+                    UInt32(1),
+                ),
+            ]
+            encode_settings_frame(dst, Span(settings_ext))
+        else:
+            var settings: Array[H2Setting, 6] = [
+                H2Setting(
+                    H2SettingId.HEADER_TABLE_SIZE, self.config.header_table_size
+                ),
+                H2Setting(H2SettingId.ENABLE_PUSH, UInt32(0)),
+                H2Setting(
+                    H2SettingId.MAX_CONCURRENT_STREAMS,
+                    self.config.max_concurrent_streams,
+                ),
+                H2Setting(
+                    H2SettingId.INITIAL_WINDOW_SIZE,
+                    self.config.initial_window_size,
+                ),
+                H2Setting(
+                    H2SettingId.MAX_FRAME_SIZE, self.config.max_frame_size
+                ),
+                H2Setting(
+                    H2SettingId.MAX_HEADER_LIST_SIZE,
+                    self.config.max_header_list_size,
+                ),
+            ]
+            encode_settings_frame(dst, Span(settings))
         if self.config.connection_window_size > UInt32(
             H2_DEFAULT_INITIAL_WINDOW_SIZE
         ):
@@ -951,6 +990,7 @@ struct H2Codec(Deinitable, Movable):
             return True
 
         var is_connect = False
+        var is_extended_connect = False
         var is_informational = False
 
         if self.role == H2Role.SERVER:
@@ -987,29 +1027,158 @@ struct H2Codec(Deinitable, Movable):
                 and m_sp[6] == UInt8(ord("T"))
             )
             if is_connect:
-                # RFC 9113 §8.5: CONNECT requires :authority and forbids :scheme/:path
-                if Bool(pseudo.scheme) or Bool(pseudo.path):
-                    return self._emit_stream_error(
-                        stream_id,
-                        H2ErrorCode.PROTOCOL_ERROR,
-                        out_event,
-                        out_ctrl,
-                    )
-                guard case .some(ref auth_b) = pseudo.authority else:
-                    return self._emit_stream_error(
-                        stream_id,
-                        H2ErrorCode.PROTOCOL_ERROR,
-                        out_event,
-                        out_ctrl,
-                    )
-                if len(auth_b) == 0:
-                    return self._emit_stream_error(
-                        stream_id,
-                        H2ErrorCode.PROTOCOL_ERROR,
-                        out_event,
-                        out_ctrl,
-                    )
+                if case .some(ref proto_b) = pseudo.protocol:
+                    # RFC 8441 Extended CONNECT: requires SETTINGS_ENABLE_CONNECT_PROTOCOL=1,
+                    # valid 1*tchar :protocol, plus non-empty :scheme, :path, and :authority.
+                    if not self.config.enable_connect_protocol:
+                        return self._emit_stream_error(
+                            stream_id,
+                            H2ErrorCode.PROTOCOL_ERROR,
+                            out_event,
+                            out_ctrl,
+                        )
+                    var pr_sp = proto_b.as_span()
+                    if len(pr_sp) == 0:
+                        return self._emit_stream_error(
+                            stream_id,
+                            H2ErrorCode.PROTOCOL_ERROR,
+                            out_event,
+                            out_ctrl,
+                        )
+                    for k in range(len(pr_sp)):
+                        if not _is_tchar(pr_sp[k]):
+                            return self._emit_stream_error(
+                                stream_id,
+                                H2ErrorCode.PROTOCOL_ERROR,
+                                out_event,
+                                out_ctrl,
+                            )
+                    guard case .some(ref sch_b) = pseudo.scheme else:
+                        return self._emit_stream_error(
+                            stream_id,
+                            H2ErrorCode.PROTOCOL_ERROR,
+                            out_event,
+                            out_ctrl,
+                        )
+                    if len(sch_b) == 0:
+                        return self._emit_stream_error(
+                            stream_id,
+                            H2ErrorCode.PROTOCOL_ERROR,
+                            out_event,
+                            out_ctrl,
+                        )
+                    guard case .some(ref path_b) = pseudo.path else:
+                        return self._emit_stream_error(
+                            stream_id,
+                            H2ErrorCode.PROTOCOL_ERROR,
+                            out_event,
+                            out_ctrl,
+                        )
+                    var p_sp = path_b.as_span()
+                    if len(p_sp) == 0:
+                        return self._emit_stream_error(
+                            stream_id,
+                            H2ErrorCode.PROTOCOL_ERROR,
+                            out_event,
+                            out_ctrl,
+                        )
+                    if ascii_eq_ignore_case_simd(
+                        sch_b.as_span(), StringSpan("http").as_bytes()
+                    ) or ascii_eq_ignore_case_simd(
+                        sch_b.as_span(), StringSpan("https").as_bytes()
+                    ):
+                        if p_sp[0] != UInt8(ord("/")):
+                            return self._emit_stream_error(
+                                stream_id,
+                                H2ErrorCode.PROTOCOL_ERROR,
+                                out_event,
+                                out_ctrl,
+                            )
+                    guard case .some(ref auth_b) = pseudo.authority else:
+                        return self._emit_stream_error(
+                            stream_id,
+                            H2ErrorCode.PROTOCOL_ERROR,
+                            out_event,
+                            out_ctrl,
+                        )
+                    var a_sp = auth_b.as_span()
+                    if len(a_sp) == 0:
+                        return self._emit_stream_error(
+                            stream_id,
+                            H2ErrorCode.PROTOCOL_ERROR,
+                            out_event,
+                            out_ctrl,
+                        )
+                    for k in range(len(a_sp)):
+                        var ab = a_sp[k]
+                        if (
+                            ab == UInt8(ord("@"))
+                            or ab <= 0x20
+                            or ab >= 0x7F
+                            or ab == UInt8(ord("/"))
+                            or ab == UInt8(ord("?"))
+                            or ab == UInt8(ord("#"))
+                        ):
+                            return self._emit_stream_error(
+                                stream_id,
+                                H2ErrorCode.PROTOCOL_ERROR,
+                                out_event,
+                                out_ctrl,
+                            )
+                    var host_count = 0
+                    var host_idx = -1
+                    for hi in range(len(headers)):
+                        if headers[hi].id == HeaderId.HOST:
+                            host_count += 1
+                            host_idx = hi
+                            if host_count > 1:
+                                return self._emit_stream_error(
+                                    stream_id,
+                                    H2ErrorCode.PROTOCOL_ERROR,
+                                    out_event,
+                                    out_ctrl,
+                                )
+                    if host_idx >= 0:
+                        var h_sp = headers[host_idx].value.as_span()
+                        if not ascii_eq_ignore_case_simd(a_sp, h_sp):
+                            return self._emit_stream_error(
+                                stream_id,
+                                H2ErrorCode.PROTOCOL_ERROR,
+                                out_event,
+                                out_ctrl,
+                            )
+                    is_extended_connect = True
+                else:
+                    # RFC 9113 §8.5: Classic CONNECT requires :authority and forbids :scheme/:path
+                    if Bool(pseudo.scheme) or Bool(pseudo.path):
+                        return self._emit_stream_error(
+                            stream_id,
+                            H2ErrorCode.PROTOCOL_ERROR,
+                            out_event,
+                            out_ctrl,
+                        )
+                    guard case .some(ref auth_b) = pseudo.authority else:
+                        return self._emit_stream_error(
+                            stream_id,
+                            H2ErrorCode.PROTOCOL_ERROR,
+                            out_event,
+                            out_ctrl,
+                        )
+                    if len(auth_b) == 0:
+                        return self._emit_stream_error(
+                            stream_id,
+                            H2ErrorCode.PROTOCOL_ERROR,
+                            out_event,
+                            out_ctrl,
+                        )
             else:
+                if Bool(pseudo.protocol):
+                    return self._emit_stream_error(
+                        stream_id,
+                        H2ErrorCode.PROTOCOL_ERROR,
+                        out_event,
+                        out_ctrl,
+                    )
                 guard case .some(ref sch_b) = pseudo.scheme else:
                     return self._emit_stream_error(
                         stream_id,
@@ -1141,6 +1310,7 @@ struct H2Codec(Deinitable, Movable):
                 or Bool(pseudo.scheme)
                 or Bool(pseudo.authority)
                 or Bool(pseudo.path)
+                or Bool(pseudo.protocol)
             ):
                 return self._emit_stream_error(
                     stream_id, H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
@@ -1246,6 +1416,7 @@ struct H2Codec(Deinitable, Movable):
         out_event.end_stream = end_stream
         out_event.is_trailers = False
         out_event.is_connect = is_connect
+        out_event.is_extended_connect = is_extended_connect
         out_event.is_informational = is_informational
         return True
 
@@ -1407,6 +1578,8 @@ struct H2Codec(Deinitable, Movable):
             out_event.kind = H2StepEventKind.SETTINGS_ACK
             return True
 
+        self.peer_settings_received = True
+
         if not is_initial:
             self._settings_count += 1
             if self._settings_count > self.config.max_settings_per_window:
@@ -1449,6 +1622,17 @@ struct H2Codec(Deinitable, Movable):
                 self.peer_max_frame_size = Int(s.value)
             elif s.id == H2SettingId.MAX_HEADER_LIST_SIZE:
                 self.peer_max_header_list_size = s.value
+            elif s.id == H2SettingId.ENABLE_CONNECT_PROTOCOL:
+                if s.value != UInt32(0) and s.value != UInt32(1):
+                    return self._emit_conn_error(
+                        H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                    )
+                if s.value == UInt32(0) and self.peer_enable_connect_protocol:
+                    return self._emit_conn_error(
+                        H2ErrorCode.PROTOCOL_ERROR, out_event, out_ctrl
+                    )
+                if s.value == UInt32(1):
+                    self.peer_enable_connect_protocol = True
 
         encode_settings_ack(out_ctrl)
         out_event.kind = H2StepEventKind.SETTINGS_RECEIVED

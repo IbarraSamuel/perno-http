@@ -1,5 +1,7 @@
-# Pixi environments
+# Pixi environments & sibling local lockfiles (root pixi.lock is tracked)
 .pixi/
+perno_compress/pixi.lock
+perno_ws/pixi.lock
 
 # Compiled binaries, libraries, packages, and intermediate outputs
 *.o

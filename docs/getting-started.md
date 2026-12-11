@@ -1,6 +1,6 @@
 # Getting Started with Perno-HTTP
 
-**Perno-HTTP** (`perno_http`) provides zero-allocation HTTP/1.1 and HTTP/2 protocol engines (Sans-I/O SIMD codecs, RFC 9110/6265 wire helpers, `HttpServer`, and pooled `HttpClient`) on top of [`perno`](https://github.com/IbarraSamuel/perno) (`6a7602876f91839944de0cf213e66b7d03b66d2f`) and [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`120513f343a4ad521a07f4e10907510b23179f83`).
+**Perno-HTTP** (`perno_http`) provides zero-allocation HTTP/1.1 and HTTP/2 protocol engines (Sans-I/O SIMD codecs, RFC 8441 Extended CONNECT, RFC 6265 `CookieJar`, Sans-I/O Multipart, RFC 9110/6265 wire helpers, `HttpServer`, and pooled `HttpClient`) on top of [`perno`](https://github.com/IbarraSamuel/perno) (`f5f8a81c06da0c534202d2e49bf2502c3ac63f48`) and [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`f2f3fe24c94242913fb7079f05be439078c155a5`).
 
 > **Related Guides:** [README](../README.md) · [Architecture](architecture.md) · [Server](server.md) · [Client](client.md) · [Security](security-and-smuggling.md) · [Testing & DST](testing-dst-and-sanitizers.md) · [Compatibility](compatibility.md)
 
@@ -13,7 +13,7 @@ Pin Mojo to the exact tested nightly **`==1.3.0.dev2026120805`** (no version ran
 ```toml
 [workspace]
 name = "my-http-service"
-version = "0.1.0"
+version = "0.2.0"
 channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
@@ -29,7 +29,7 @@ perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "<commi
 
 ## 2. Core Primitives: `Request`, `Response`, `HeaderMap`, `Body`, `Uri` Spans & `Extensions`
 
-Use `req.uri.path_span()` and `req.uri.query_span()` on hot routing paths to borrow zero-copy spans with zero atomic refcount operations, and prefer interned `HeaderId` tags (`72` common headers, including web security/CORS/WebSocket/SSE tags):
+Use `req.uri.path_span()` and `req.uri.query_span()` on hot routing paths to borrow zero-copy spans with zero atomic refcount operations, and prefer interned `HeaderId` tags (`75` common headers, including web security/CORS/WebSocket/SSE/CSRF tags):
 
 ```mojo
 from std.testing import assert_equal, assert_true

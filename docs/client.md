@@ -77,6 +77,14 @@ Redirects are **disabled by default** (`RedirectPolicy.NONE`). When enabled:
 
 ---
 
-## 4. Direct Single-Connection Handle (`ClientConnection`)
+## 4. RFC 6265 `CookieJar` & Multipart Uploads (`perno_http.spi`)
+
+Enable an automatic per-shard RFC 6265 cookie jar via `ClientBuilder().cookie_store(True)` or `.cookie_jar(CookieJarConfig(...))` (enforcing `max_total_cookies=4096`, `max_cookies_per_domain=50`, `max_cookie_bytes=4096`, `io.io_wall_now_ns()` expiration, `Secure`, `__Host-`, `__Secure-`, IP-literal/bare-TLD rejection, and cross-origin redirect cookie isolation). Build RFC 7578 `multipart/form-data` uploads (in-memory or streaming via `BodyChannel`) using `MultipartForm` / `MultipartPart` from `perno_http.spi`.
+
+---
+
+## 5. Direct Single-Connection Handle (`ClientConnection`), Upgrades & RFC 8441 Extended CONNECT
 
 Use `ClientConnection.handshake(io, stream^)` (`ClosingClientConnection`) when you already hold a `MaybeTlsStream[TcpStream]` and want zero DNS/pool overhead (see [`examples/h1_server.mojo`](../examples/h1_server.mojo) and [`examples/h2_tls_server.mojo`](../examples/h2_tls_server.mojo)).
+- For HTTP/1.1 `101 Switching Protocols` upgrades (e.g., WebSockets), call `conn^.send_upgrade(io, req^, ...)` to receive `(Response, Optional[UpgradedIo])` with parser-buffered trailing bytes preserved in `UpgradedIo.prebuf`.
+- For RFC 8441 HTTP/2 Extended CONNECT (`:protocol`), check `conn.wait_peer_settings(io)` / `conn.peer_enable_connect_protocol()` and call `conn.open_extended_connect(io, req^, protocol, ...)` (or `conn^.into_extended_connect(io, req^, protocol, ...)` to transfer H2 connection ownership into the returned `H2StreamIo`) to obtain `(Response, Optional[H2StreamIo])`.

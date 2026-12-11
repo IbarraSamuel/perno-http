@@ -12,6 +12,7 @@ from std.collections import Array, List, Span
 from std.memory import Pointer
 
 from perno.bytes import Bytes, BytesMut
+from perno.spi import Send
 from perno_http.error import H2ErrorCode, HttpError, HttpErrorCode
 from perno_http.headers import HeaderId, HeaderMap, validate_header_value
 from perno_http.request import Request
@@ -240,8 +241,34 @@ struct HpackDynamicTable(Defaultable, Deinitable, Movable, Sized):
 # ===-----------------------------------------------------------------------===#
 
 
+@fieldwise_init
+struct H2ExtendedConnectProtocol(
+    Copyable, Defaultable, Deinitable, Equatable, Movable, Send, Writable
+):
+    """RFC 8441 HTTP/2 Extended CONNECT `:protocol` token carried in `req.extensions`.
+    """
+
+    var value: Bytes
+
+    @inline(.always)
+    def __init__(out self):
+        self.value = Bytes()
+
+    @staticmethod
+    @inline(.always)
+    def from_static(s: StaticString) -> Self:
+        return Self(Bytes.from_static(s))
+
+    @inline(.always)
+    def as_span(self) -> Span[UInt8, origin_of(self)]:
+        return self.value.as_span().unsafe_origin_cast[origin_of(self)]()
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(StringSpan(unsafe_from_utf8=self.value.as_span()))
+
+
 struct HpackPseudoHeaders(Defaultable, Deinitable, Movable):
-    """Decoded HTTP/2 pseudo-headers (`:method`, `:scheme`, `:authority`, `:path`, `:status`).
+    """Decoded HTTP/2 pseudo-headers (`:method`, `:scheme`, `:authority`, `:path`, `:status`, `:protocol`).
     """
 
     var method: Optional[Bytes]
@@ -249,6 +276,7 @@ struct HpackPseudoHeaders(Defaultable, Deinitable, Movable):
     var authority: Optional[Bytes]
     var path: Optional[Bytes]
     var status: Optional[Bytes]
+    var protocol: Optional[Bytes]
 
     def __init__(out self):
         self.method = None
@@ -256,6 +284,7 @@ struct HpackPseudoHeaders(Defaultable, Deinitable, Movable):
         self.authority = None
         self.path = None
         self.status = None
+        self.protocol = None
 
     def clear(mut self):
         self.method = None
@@ -263,6 +292,7 @@ struct HpackPseudoHeaders(Defaultable, Deinitable, Movable):
         self.authority = None
         self.path = None
         self.status = None
+        self.protocol = None
 
     @inline(.always)
     def has_any(self) -> Bool:
@@ -272,6 +302,7 @@ struct HpackPseudoHeaders(Defaultable, Deinitable, Movable):
             or Bool(self.authority)
             or Bool(self.path)
             or Bool(self.status)
+            or Bool(self.protocol)
         )
 
 
@@ -346,6 +377,43 @@ def _is_valid_h2_regular_name(name: Span[UInt8, _]) -> Bool:
         if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
             return False
         if b >= UInt8(ord("a")) and b <= UInt8(ord("z")):
+            continue
+        if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
+            continue
+        if (
+            b == UInt8(ord("!"))
+            or b == UInt8(ord("#"))
+            or b == UInt8(ord("$"))
+            or b == UInt8(ord("%"))
+            or b == UInt8(ord("&"))
+            or b == UInt8(ord("'"))
+            or b == UInt8(ord("*"))
+            or b == UInt8(ord("+"))
+            or b == UInt8(ord("-"))
+            or b == UInt8(ord("."))
+            or b == UInt8(ord("^"))
+            or b == UInt8(ord("_"))
+            or b == UInt8(ord("`"))
+            or b == UInt8(ord("|"))
+            or b == UInt8(ord("~"))
+        ):
+            continue
+        return False
+    return True
+
+
+@inline(.always)
+def _is_valid_h2_tchar_token(tok: Span[UInt8, _]) -> Bool:
+    """RFC 9110 §5.6.2 `1*tchar` token validator (used for RFC 8441 `:protocol`).
+    """
+    var n = len(tok)
+    if n == 0:
+        return False
+    for i in range(n):
+        var b = tok[i]
+        if b >= UInt8(ord("a")) and b <= UInt8(ord("z")):
+            continue
+        if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
             continue
         if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
             continue
@@ -596,6 +664,18 @@ struct HpackDecoder(Defaultable, Deinitable, Movable):
                         HttpErrorCode.PROTOCOL_ERROR, "duplicate :status"
                     )
                 out_pseudo.status = Optional(val^)
+                return
+            if _bytes_eq_static(n_sp, ":protocol"):
+                if Bool(out_pseudo.protocol):
+                    raise HttpError.simple(
+                        HttpErrorCode.PROTOCOL_ERROR, "duplicate :protocol"
+                    )
+                if validate_h2_rules and not _is_valid_h2_tchar_token(v_sp):
+                    raise HttpError.simple(
+                        HttpErrorCode.PROTOCOL_ERROR,
+                        "invalid :protocol pseudo-header token",
+                    )
+                out_pseudo.protocol = Optional(val^)
                 return
             raise HttpError.simple(
                 HttpErrorCode.PROTOCOL_ERROR, "unknown HTTP/2 pseudo-header"
@@ -1090,11 +1170,37 @@ struct HpackEncoder(Defaultable, Deinitable, Movable):
         dst.reserve(256)
         self.encode_pseudo_span(":method", req.method.as_span(), dst)
         if req.method.is_connect():
-            var auth = req.uri.authority()
-            if len(auth) > 0:
-                self.encode_pseudo_span(":authority", auth.as_span(), dst)
+            if case .some(proto_ptr) = req.extensions.get[
+                H2ExtendedConnectProtocol
+            ]():
+                # RFC 8441 Extended CONNECT: :method, :protocol, :scheme, :path, :authority
+                self.encode_pseudo_span(":protocol", proto_ptr[].as_span(), dst)
+                var scheme_sp = req.uri.scheme_span()
+                if len(scheme_sp) > 0:
+                    self.encode_pseudo_span(":scheme", scheme_sp, dst)
+                elif is_https:
+                    self.encode_pseudo_span(
+                        ":scheme", StringSpan("https").as_bytes(), dst
+                    )
+                else:
+                    self.encode_pseudo_span(
+                        ":scheme", StringSpan("http").as_bytes(), dst
+                    )
+                var pq = req.uri.path_and_query()
+                self.encode_pseudo_span(":path", pq.as_span(), dst)
+                var auth = req.uri.authority()
+                if len(auth) > 0:
+                    self.encode_pseudo_span(":authority", auth.as_span(), dst)
+                elif case .some(host_sp) = req.headers.get_span(HeaderId.HOST):
+                    self.encode_pseudo_span(":authority", host_sp, dst)
             else:
-                self.encode_pseudo_span(":authority", req.uri.raw_span(), dst)
+                var auth = req.uri.authority()
+                if len(auth) > 0:
+                    self.encode_pseudo_span(":authority", auth.as_span(), dst)
+                else:
+                    self.encode_pseudo_span(
+                        ":authority", req.uri.raw_span(), dst
+                    )
         else:
             var scheme_sp = req.uri.scheme_span()
             if len(scheme_sp) > 0:
@@ -1130,8 +1236,10 @@ struct HpackEncoder(Defaultable, Deinitable, Movable):
                 lowercase_name=(e.id == HeaderId.CUSTOM),
             )
 
-        if auto_content_length and not req.headers.contains(
-            HeaderId.CONTENT_LENGTH
+        if (
+            auto_content_length
+            and not req.method.is_connect()
+            and not req.headers.contains(HeaderId.CONTENT_LENGTH)
         ):
             if case .some(known) = req.body.known_len():
                 if known > 0 or req.method.may_have_body():

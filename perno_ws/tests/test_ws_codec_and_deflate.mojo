@@ -1,0 +1,734 @@
+"""Unit tests for `perno_ws` RFC 6455 codec, crypto, and RFC 7692 `permessage-deflate`."""
+
+from std.collections import Array, List, Span
+from std.testing import (
+    TestSuite,
+    assert_equal,
+    assert_false,
+    assert_true,
+)
+
+from perno.bytes import Bytes, BytesMut
+from perno_http import Extensions, HeaderId, HeaderMap, Method, Version
+from perno_http.spi import H2ExtendedConnectProtocol
+from perno_ws import (
+    PERNO_WS_VERSION,
+    NegotiatedPerMessageDeflate,
+    PerMessageDeflateConfig,
+    WsCloseCode,
+    WsConfig,
+    WsErrorCode,
+    WsMessage,
+)
+from perno_ws.spi import (
+    WS_OPCODE_BINARY,
+    WS_OPCODE_CLOSE,
+    WS_OPCODE_CONTINUATION,
+    WS_OPCODE_PING,
+    WS_OPCODE_TEXT,
+    WsCodecError,
+    WsFrameCodec,
+    base64_decode,
+    base64_encode,
+    compute_ws_accept,
+    format_client_permessage_deflate_offer,
+    format_server_permessage_deflate_response,
+    negotiate_server_permessage_deflate,
+    parse_server_permessage_deflate_response,
+    sha1,
+    validate_h1_ws_upgrade,
+    validate_h2_ws_connect,
+)
+from perno_compress.spi import RawDeflateStreamEncoder
+
+
+def _hex_of(data: Span[UInt8, _]) -> String:
+    var hex = "0123456789abcdef".as_bytes()
+    var out = List[UInt8](capacity=len(data) * 2)
+    for i in range(len(data)):
+        var b = Int(data[i])
+        out.append(hex[(b >> 4) & 0xF])
+        out.append(hex[b & 0xF])
+    return String(unsafe_from_utf8=Span(out))
+
+
+def test_version_sha1_base64_and_rfc6455_accept() raises:
+    assert_equal(PERNO_WS_VERSION, "0.2.0")
+
+    # FIPS 180-4 SHA-1("abc")
+    var d_abc = sha1("abc".as_bytes())
+    assert_equal(
+        _hex_of(Span(d_abc)), "a9993e364706816aba3e25717850c26c9cd0d89d"
+    )
+
+    # RFC 6455 §1.3 official Sec-WebSocket-Accept test vector
+    var key = "dGhlIHNhbXBsZSBub25jZQ=="
+    assert_equal(
+        compute_ws_accept(key.as_bytes()), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    )
+
+    var dec = base64_decode(key.as_bytes())
+    assert_equal(len(dec), 16)
+    assert_equal(base64_encode(Span(dec)), key)
+
+    # Reject non-canonical padding bits
+    var bad_pad_rejected = False
+    try:
+        _ = base64_decode("AB==".as_bytes())
+    except err:
+        assert_equal(err.code, WsErrorCode.HANDSHAKE_FAILED)
+        bad_pad_rejected = True
+    assert_true(bad_pad_rejected)
+
+
+def test_frame_codec_masking_fragmentation_and_validation() raises:
+    var codec = WsFrameCodec(config=WsConfig(), is_server=True)
+    var mk: Array[UInt8, 4] = [0x37, 0xFA, 0x21, 0x3D]
+
+    # Fragmented TEXT with interleaved PING + 16-byte SIMD masking + tail
+    var wire = BytesMut(capacity=256)
+    WsFrameCodec.encode_frame(
+        wire,
+        fin=False,
+        opcode=WS_OPCODE_TEXT,
+        payload="Hello, fragmented ".as_bytes(),
+        mask_key=Optional(mk.copy()),
+    )
+    WsFrameCodec.encode_frame(
+        wire,
+        fin=True,
+        opcode=WS_OPCODE_PING,
+        payload="ping-mid".as_bytes(),
+        mask_key=Optional(mk.copy()),
+    )
+    WsFrameCodec.encode_frame(
+        wire,
+        fin=True,
+        opcode=WS_OPCODE_CONTINUATION,
+        payload="WebSocket world 0123456789abcdef!".as_bytes(),
+        mask_key=Optional(mk.copy()),
+    )
+
+    codec.feed(wire.as_span())
+    var m1 = codec.next_message().value().copy()
+    assert_true(m1.is_ping())
+    assert_equal(String(from_utf8_lossy=m1.data.as_span()), "ping-mid")
+
+    var m2 = codec.next_message().value().copy()
+    assert_true(m2.is_text())
+    assert_equal(
+        m2.as_text(), "Hello, fragmented WebSocket world 0123456789abcdef!"
+    )
+    assert_false(Bool(codec.next_message()))
+
+    # Reject RSV1=1 when permessage-deflate is NOT negotiated (close 1002)
+    var rsv_wire = BytesMut(capacity=32)
+    WsFrameCodec.encode_frame(
+        rsv_wire,
+        fin=True,
+        opcode=WS_OPCODE_TEXT,
+        payload="abc".as_bytes(),
+        mask_key=Optional(mk.copy()),
+        rsv1=True,
+    )
+    var c_no_ext = WsFrameCodec(config=WsConfig(), is_server=True)
+    c_no_ext.feed(rsv_wire.as_span())
+    var rsv_err = False
+    try:
+        _ = c_no_ext.next_message()
+    except err:
+        assert_equal(err.close_code, WsCloseCode.PROTOCOL_ERROR)
+        rsv_err = True
+    assert_true(rsv_err)
+
+    # Reject unmasked client frame on server
+    var unmasked_wire = BytesMut(capacity=16)
+    WsFrameCodec.encode_frame(
+        unmasked_wire, True, WS_OPCODE_TEXT, "hi".as_bytes(), None
+    )
+    var c_srv = WsFrameCodec(config=WsConfig(), is_server=True)
+    c_srv.feed(unmasked_wire.as_span())
+    var mask_err = False
+    try:
+        _ = c_srv.next_message()
+    except err:
+        assert_equal(err.close_code, WsCloseCode.PROTOCOL_ERROR)
+        mask_err = True
+    assert_true(mask_err)
+
+    # Reject invalid UTF-8 text frame (close 1007)
+    var bad_utf8: Array[UInt8, 3] = [0xC3, 0x28, 0xFF]
+    var utf_wire = BytesMut(capacity=16)
+    WsFrameCodec.encode_frame(
+        utf_wire, True, WS_OPCODE_TEXT, Span(bad_utf8), Optional(mk.copy())
+    )
+    var c_utf = WsFrameCodec(config=WsConfig(), is_server=True)
+    c_utf.feed(utf_wire.as_span())
+    var utf_err = False
+    try:
+        _ = c_utf.next_message()
+    except err:
+        assert_equal(err.close_code, WsCloseCode.INVALID_PAYLOAD)
+        utf_err = True
+    assert_true(utf_err)
+
+    # Reject invalid close code 1005 on wire (close 1002)
+    var bad_close: Array[UInt8, 2] = [0x03, 0xED]  # 1005
+    var cl_wire = BytesMut(capacity=16)
+    WsFrameCodec.encode_frame(
+        cl_wire, True, WS_OPCODE_CLOSE, Span(bad_close), Optional(mk.copy())
+    )
+    var c_cl = WsFrameCodec(config=WsConfig(), is_server=True)
+    c_cl.feed(cl_wire.as_span())
+    var cl_err = False
+    try:
+        _ = c_cl.next_message()
+    except err:
+        assert_equal(err.close_code, WsCloseCode.PROTOCOL_ERROR)
+        cl_err = True
+    assert_true(cl_err)
+
+
+def test_rfc7692_extension_negotiation_and_handshake_helpers() raises:
+    var cfg = PerMessageDeflateConfig.default_enabled()
+    var offer = format_client_permessage_deflate_offer(cfg)
+    assert_true("permessage-deflate" in offer)
+    assert_true("client_no_context_takeover" in offer)
+    assert_true("server_no_context_takeover" in offer)
+
+    var req_hdrs = HeaderMap()
+    req_hdrs.append(HeaderId.UPGRADE, "websocket")
+    req_hdrs.append(HeaderId.CONNECTION, "keep-alive, Upgrade")
+    req_hdrs.append(HeaderId.SEC_WEBSOCKET_VERSION, "13")
+    req_hdrs.append(HeaderId.SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+    req_hdrs.append(HeaderId.SEC_WEBSOCKET_PROTOCOL, "graphql-ws, chat.v1")
+    req_hdrs.append(
+        HeaderId.SEC_WEBSOCKET_EXTENSIONS,
+        Bytes.copy_from(offer.as_bytes()),
+    )
+
+    var hs1 = validate_h1_ws_upgrade(
+        Method.GET, Version.HTTP_1_1, req_hdrs, cfg
+    )
+    assert_false(hs1.is_h2)
+    assert_equal(hs1.accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert_true(Bool(hs1.negotiated_deflate))
+    var allow: Array[StaticString, 2] = ["chat.v1", "other"]
+    var sel = hs1.select_protocol(Span(allow))
+    assert_equal(sel.value(), "chat.v1")
+
+    var resp_hdrs = hs1.build_response_headers()
+    var parsed = parse_server_permessage_deflate_response(resp_hdrs, cfg)
+    assert_true(Bool(parsed))
+    assert_true(parsed.value().server_no_context_takeover)
+    assert_true(parsed.value().client_no_context_takeover)
+
+    # RFC 8441 H2 handshake helper
+    var h2_hdrs = HeaderMap()
+    h2_hdrs.append(HeaderId.SEC_WEBSOCKET_VERSION, "13")
+    h2_hdrs.append(
+        HeaderId.SEC_WEBSOCKET_EXTENSIONS,
+        "permessage-deflate; client_no_context_takeover",
+    )
+    var h2_ext = Extensions()
+    _ = h2_ext.insert(H2ExtendedConnectProtocol(Bytes.from_static("websocket")))
+    var hs2 = validate_h2_ws_connect(
+        Method.CONNECT, Version.HTTP_2_0, h2_hdrs, h2_ext, cfg
+    )
+    assert_true(hs2.is_h2)
+    assert_true(Bool(hs2.negotiated_deflate))
+
+    # Reject unrequested Sec-WebSocket-Extensions in server response
+    var bad_unreq = False
+    try:
+        _ = parse_server_permessage_deflate_response(
+            resp_hdrs, PerMessageDeflateConfig(enabled=False)
+        )
+    except err:
+        assert_equal(err.code, WsErrorCode.HANDSHAKE_FAILED)
+        bad_unreq = True
+    assert_true(bad_unreq)
+
+
+def test_rfc7692_permessage_deflate_fragmented_context_takeover_and_bombs() raises:
+    var mk: Array[UInt8, 4] = [0x12, 0x34, 0x56, 0x78]
+
+    # 1. Context takeover ON (no_context_takeover=False) + fragmented compressed message
+    var neg_ct = NegotiatedPerMessageDeflate(
+        server_no_context_takeover=False,
+        client_no_context_takeover=False,
+    )
+    var cfg = WsConfig(
+        max_frame_bytes=65536,
+        max_message_bytes=65536,
+        permessage_deflate=PerMessageDeflateConfig(
+            enabled=True,
+            server_no_context_takeover=False,
+            client_no_context_takeover=False,
+            min_compress_bytes=0,
+        ),
+    )
+    var enc = RawDeflateStreamEncoder(level=6)
+    var dec_codec = WsFrameCodec(
+        config=cfg, is_server=True, negotiated_deflate=Optional(neg_ct)
+    )
+
+    var payload = String()
+    for _ in range(32):
+        payload += "The quick brown fox jumps over the lazy dog in RFC 7692! "
+
+    var comp1 = BytesMut(capacity=1024)
+    enc.compress_message_sync_flush(
+        payload.as_bytes(), comp1, no_context_takeover=False
+    )
+    var comp2 = BytesMut(capacity=1024)
+    enc.compress_message_sync_flush(
+        payload.as_bytes(), comp2, no_context_takeover=False
+    )
+    # Second identical message should compress even tighter with context takeover!
+    assert_true(len(comp2) < len(comp1))
+
+    # Fragment comp1 into 2 frames: RSV1=1 on first, RSV1=0 on continuation
+    var split_at = len(comp1) // 2
+    var wire = BytesMut(capacity=1024)
+    WsFrameCodec.encode_frame(
+        wire,
+        fin=False,
+        opcode=WS_OPCODE_TEXT,
+        payload=comp1.as_span().unsafe_subspan(offset=0, length=split_at),
+        mask_key=Optional(mk.copy()),
+        rsv1=True,
+    )
+    WsFrameCodec.encode_frame(
+        wire,
+        fin=True,
+        opcode=WS_OPCODE_CONTINUATION,
+        payload=comp1.as_span().unsafe_subspan(
+            offset=split_at, length=len(comp1) - split_at
+        ),
+        mask_key=Optional(mk.copy()),
+        rsv1=False,
+    )
+    # Second message as single compressed frame
+    WsFrameCodec.encode_frame(
+        wire,
+        fin=True,
+        opcode=WS_OPCODE_TEXT,
+        payload=comp2.as_span(),
+        mask_key=Optional(mk.copy()),
+        rsv1=True,
+    )
+
+    dec_codec.feed(wire.as_span())
+    var out1 = dec_codec.next_message().value().copy()
+    assert_true(out1.is_text())
+    assert_equal(out1.as_text(), payload)
+    var out2 = dec_codec.next_message().value().copy()
+    assert_true(out2.is_text())
+    assert_equal(out2.as_text(), payload)
+
+    # 2. Reject RSV1=1 on continuation frame even when deflate is enabled
+    var bad_cont = BytesMut(capacity=64)
+    WsFrameCodec.encode_frame(
+        bad_cont,
+        fin=False,
+        opcode=WS_OPCODE_TEXT,
+        payload=comp1.as_span().unsafe_subspan(offset=0, length=split_at),
+        mask_key=Optional(mk.copy()),
+        rsv1=True,
+    )
+    WsFrameCodec.encode_frame(
+        bad_cont,
+        fin=True,
+        opcode=WS_OPCODE_CONTINUATION,
+        payload=comp1.as_span().unsafe_subspan(
+            offset=split_at, length=len(comp1) - split_at
+        ),
+        mask_key=Optional(mk.copy()),
+        rsv1=True,
+    )
+    var c_bad_cont = WsFrameCodec(
+        config=cfg, is_server=True, negotiated_deflate=Optional(neg_ct)
+    )
+    c_bad_cont.feed(bad_cont.as_span())
+    var cont_err = False
+    try:
+        _ = c_bad_cont.next_message()
+    except err:
+        assert_equal(err.close_code, WsCloseCode.PROTOCOL_ERROR)
+        cont_err = True
+    assert_true(cont_err)
+
+    # 3. Decompression bomb cap: 128 KiB of 'A' compresses tiny, exceeds 8 KiB max_message_bytes -> 1009!
+    var bomb_raw = List[UInt8](capacity=128 * 1024)
+    bomb_raw.resize(128 * 1024, UInt8(ord("A")))
+    var bomb_enc = RawDeflateStreamEncoder(level=6)
+    var bomb_comp = BytesMut(capacity=4096)
+    bomb_enc.compress_message_sync_flush(
+        Span(bomb_raw), bomb_comp, no_context_takeover=True
+    )
+    assert_true(len(bomb_comp) < 2048)
+
+    var neg_nct = NegotiatedPerMessageDeflate(
+        server_no_context_takeover=True, client_no_context_takeover=True
+    )
+    var small_cfg = WsConfig(
+        max_frame_bytes=4096,
+        max_message_bytes=8192,
+        permessage_deflate=PerMessageDeflateConfig.default_enabled(),
+    )
+    var bomb_wire = BytesMut(capacity=4096)
+    WsFrameCodec.encode_frame(
+        bomb_wire,
+        fin=True,
+        opcode=WS_OPCODE_BINARY,
+        payload=bomb_comp.as_span(),
+        mask_key=Optional(mk.copy()),
+        rsv1=True,
+    )
+    var c_bomb = WsFrameCodec(
+        config=small_cfg, is_server=True, negotiated_deflate=Optional(neg_nct)
+    )
+    c_bomb.feed(bomb_wire.as_span())
+    var bomb_rejected = False
+    try:
+        _ = c_bomb.next_message()
+    except err:
+        assert_equal(err.close_code, WsCloseCode.MESSAGE_TOO_BIG)
+        assert_equal(err.ws_code, WsErrorCode.MESSAGE_TOO_BIG)
+        bomb_rejected = True
+    assert_true(bomb_rejected)
+
+
+def test_rfc6455_and_rfc7692_negative_guards() raises:
+    var mk: Array[UInt8, 4] = [0x11, 0x22, 0x33, 0x44]
+
+    # 1. RFC 6455 §7.4.2 close code validation (reject 1016-2999 & reserved)
+    assert_true(WsCloseCode.is_valid_wire_code(1000))
+    assert_true(WsCloseCode.is_valid_wire_code(1003))
+    assert_true(WsCloseCode.is_valid_wire_code(1007))
+    assert_true(WsCloseCode.is_valid_wire_code(1014))
+    assert_true(WsCloseCode.is_valid_wire_code(3000))
+    assert_true(WsCloseCode.is_valid_wire_code(4999))
+    assert_false(WsCloseCode.is_valid_wire_code(999))
+    assert_false(WsCloseCode.is_valid_wire_code(1004))
+    assert_false(WsCloseCode.is_valid_wire_code(1005))
+    assert_false(WsCloseCode.is_valid_wire_code(1006))
+    assert_false(WsCloseCode.is_valid_wire_code(1015))
+    assert_false(WsCloseCode.is_valid_wire_code(1016))
+    assert_false(WsCloseCode.is_valid_wire_code(1500))
+    assert_false(WsCloseCode.is_valid_wire_code(2999))
+    assert_false(WsCloseCode.is_valid_wire_code(5000))
+
+    # Reserved close codes 1016 and 2999 on the wire -> 1002 PROTOCOL_ERROR
+    var reserved_codes: Array[UInt16, 2] = [1016, 2999]
+    for ci in range(2):
+        var code = reserved_codes[ci]
+        var payload: Array[UInt8, 2] = [
+            UInt8((code >> 8) & 0xFF),
+            UInt8(code & 0xFF),
+        ]
+        var w = BytesMut(capacity=16)
+        WsFrameCodec.encode_frame(
+            w, True, WS_OPCODE_CLOSE, Span(payload), Optional(mk.copy())
+        )
+        var c = WsFrameCodec(config=WsConfig(), is_server=True)
+        c.feed(w.as_span())
+        var rejected = False
+        try:
+            _ = c.next_message()
+        except err:
+            assert_equal(err.close_code, WsCloseCode.PROTOCOL_ERROR)
+            rejected = True
+        assert_true(rejected)
+
+    # 2. RSV1 on a control frame (PING) even when permessage-deflate is active -> 1002
+    var neg_def = NegotiatedPerMessageDeflate()
+    var def_cfg = WsConfig(
+        permessage_deflate=PerMessageDeflateConfig.default_enabled()
+    )
+    var raw_rsv_ctrl: Array[UInt8, 8] = [
+        0xC9,  # FIN | RSV1 | PING
+        0x82,  # MASK | len=2
+        0x11,
+        0x22,
+        0x33,
+        0x44,
+        UInt8(ord("h")) ^ 0x11,
+        UInt8(ord("i")) ^ 0x22,
+    ]
+    var c_rsv_ctrl = WsFrameCodec(
+        config=def_cfg,
+        is_server=True,
+        negotiated_deflate=Optional(neg_def),
+    )
+    c_rsv_ctrl.feed(Span(raw_rsv_ctrl))
+    var rsv_ctrl_err = False
+    try:
+        _ = c_rsv_ctrl.next_message()
+    except err:
+        assert_equal(err.close_code, WsCloseCode.PROTOCOL_ERROR)
+        rsv_ctrl_err = True
+    assert_true(rsv_ctrl_err)
+
+    # 3. Reserved opcodes (0x3 data, 0xB control) -> 1002
+    var bad_ops: Array[UInt8, 2] = [0x03, 0x0B]
+    for oi in range(2):
+        var raw_op: Array[UInt8, 6] = [
+            UInt8(0x80 | bad_ops[oi]),
+            UInt8(0x80),
+            0x01,
+            0x02,
+            0x03,
+            0x04,
+        ]
+        var c_op = WsFrameCodec(config=WsConfig(), is_server=True)
+        c_op.feed(Span(raw_op))
+        var op_err = False
+        try:
+            _ = c_op.next_message()
+        except err:
+            assert_equal(err.close_code, WsCloseCode.PROTOCOL_ERROR)
+            op_err = True
+        assert_true(op_err)
+
+    # 4. 64-bit extended payload length with MSB set -> 1002
+    var raw_msb: Array[UInt8, 14] = [
+        0x82,  # FIN | BINARY
+        0xFF,  # MASK | 127
+        0x80,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        0x00,  # MSB set!
+        0x01,
+        0x02,
+        0x03,
+        0x04,
+    ]
+    var c_msb = WsFrameCodec(config=WsConfig(), is_server=True)
+    c_msb.feed(Span(raw_msb))
+    var msb_err = False
+    try:
+        _ = c_msb.next_message()
+    except err:
+        assert_equal(err.close_code, WsCloseCode.PROTOCOL_ERROR)
+        msb_err = True
+    assert_true(msb_err)
+
+    # 5. Control frame > 125 bytes AND fragmented control frame -> 1002
+    # Craft raw wire frames directly since encode_frame itself rejects invalid control frames.
+    var raw_big_ctrl = List[UInt8](capacity=134)
+    raw_big_ctrl.append(0x89)  # FIN | PING
+    raw_big_ctrl.append(0xFE)  # MASK | 126 (extended 16-bit length)
+    raw_big_ctrl.append(0x00)
+    raw_big_ctrl.append(0x7E)  # 126 bytes (> 125!)
+    for i in range(4):
+        raw_big_ctrl.append(mk[i])
+    for _ in range(126):
+        raw_big_ctrl.append(UInt8(ord("x")))
+    var c_big_ctrl = WsFrameCodec(config=WsConfig(), is_server=True)
+    c_big_ctrl.feed(Span(raw_big_ctrl))
+    var big_ctrl_err = False
+    try:
+        _ = c_big_ctrl.next_message()
+    except err:
+        assert_equal(err.close_code, WsCloseCode.PROTOCOL_ERROR)
+        big_ctrl_err = True
+    assert_true(big_ctrl_err)
+
+    var raw_frag_ctrl: Array[UInt8, 7] = [
+        0x09,  # FIN=0 | PING (fragmented control frame!)
+        0x81,  # MASK | len=1
+        0x11,
+        0x22,
+        0x33,
+        0x44,
+        0x70 ^ 0x11,
+    ]
+    var c_frag_ctrl = WsFrameCodec(config=WsConfig(), is_server=True)
+    c_frag_ctrl.feed(Span(raw_frag_ctrl))
+    var frag_ctrl_err = False
+    try:
+        _ = c_frag_ctrl.next_message()
+    except err:
+        assert_equal(err.close_code, WsCloseCode.PROTOCOL_ERROR)
+        frag_ctrl_err = True
+    assert_true(frag_ctrl_err)
+
+    # 6. Invalid UTF-8 split across 2 fragments -> 1007 INVALID_PAYLOAD
+    var frag1: Array[UInt8, 2] = [UInt8(ord("a")), 0xC3]
+    var frag2: Array[UInt8, 2] = [0x28, UInt8(ord("b"))]  # invalid 2nd byte
+    var w_bad_utf = BytesMut(capacity=32)
+    WsFrameCodec.encode_frame(
+        w_bad_utf, False, WS_OPCODE_TEXT, Span(frag1), Optional(mk.copy())
+    )
+    WsFrameCodec.encode_frame(
+        w_bad_utf,
+        True,
+        WS_OPCODE_CONTINUATION,
+        Span(frag2),
+        Optional(mk.copy()),
+    )
+    var c_bad_utf = WsFrameCodec(config=WsConfig(), is_server=True)
+    c_bad_utf.feed(w_bad_utf.as_span())
+    var bad_utf_err = False
+    try:
+        _ = c_bad_utf.next_message()
+    except err:
+        assert_equal(err.close_code, WsCloseCode.INVALID_PAYLOAD)
+        bad_utf_err = True
+    assert_true(bad_utf_err)
+
+    # 7. max_message_bytes exceeded across uncompressed fragments -> 1009
+    var small_lim = WsConfig(max_frame_bytes=64, max_message_bytes=100)
+    var chunk60 = List[UInt8](capacity=60)
+    chunk60.resize(60, UInt8(ord("B")))
+    var w_big_msg = BytesMut(capacity=160)
+    WsFrameCodec.encode_frame(
+        w_big_msg, False, WS_OPCODE_BINARY, Span(chunk60), Optional(mk.copy())
+    )
+    WsFrameCodec.encode_frame(
+        w_big_msg,
+        True,
+        WS_OPCODE_CONTINUATION,
+        Span(chunk60),
+        Optional(mk.copy()),
+    )
+    var c_big_msg = WsFrameCodec(config=small_lim, is_server=True)
+    c_big_msg.feed(w_big_msg.as_span())
+    var big_msg_err = False
+    try:
+        _ = c_big_msg.next_message()
+    except err:
+        assert_equal(err.close_code, WsCloseCode.MESSAGE_TOO_BIG)
+        big_msg_err = True
+    assert_true(big_msg_err)
+
+    # 8. Client codec MUST reject a masked server frame -> 1002
+    var w_masked_srv = BytesMut(capacity=32)
+    WsFrameCodec.encode_frame(
+        w_masked_srv,
+        True,
+        WS_OPCODE_TEXT,
+        "srv".as_bytes(),
+        Optional(mk.copy()),
+    )
+    var c_cli = WsFrameCodec(config=WsConfig(), is_server=False)
+    c_cli.feed(w_masked_srv.as_span())
+    var cli_mask_err = False
+    try:
+        _ = c_cli.next_message()
+    except err:
+        assert_equal(err.close_code, WsCloseCode.PROTOCOL_ERROR)
+        cli_mask_err = True
+    assert_true(cli_mask_err)
+
+    # 9. RFC 7692 window-bits & negotiation guards
+    # 9a. Client MUST reject client_max_window_bits < 15 when formatting offer
+    var bad_offer_cfg = PerMessageDeflateConfig(
+        enabled=True, client_max_window_bits=12
+    )
+    var offer_rejected = False
+    try:
+        _ = format_client_permessage_deflate_offer(bad_offer_cfg)
+    except err:
+        assert_equal(err.code, WsErrorCode.INVALID_CONFIG)
+        offer_rejected = True
+    assert_true(offer_rejected)
+
+    # Default offer omits client_max_window_bits so server cannot lower it < 15
+    var def_offer = format_client_permessage_deflate_offer(
+        PerMessageDeflateConfig.default_enabled()
+    )
+    assert_false("client_max_window_bits" in def_offer)
+
+    # 9b. Client MUST reject server response demanding client_max_window_bits < 15
+    var bad_cmwb_hdrs = HeaderMap()
+    bad_cmwb_hdrs.append(
+        HeaderId.SEC_WEBSOCKET_EXTENSIONS,
+        (
+            "permessage-deflate; server_no_context_takeover;"
+            " client_max_window_bits=12"
+        ),
+    )
+    var cmwb_rejected = False
+    try:
+        _ = parse_server_permessage_deflate_response(
+            bad_cmwb_hdrs, PerMessageDeflateConfig.default_enabled()
+        )
+    except err:
+        assert_equal(err.code, WsErrorCode.HANDSHAKE_FAILED)
+        cmwb_rejected = True
+    assert_true(cmwb_rejected)
+
+    # 9c. Server MUST echo server_max_window_bits=15 when offered (RFC 7692 §7.1.2.1)
+    var smwb15_hdrs = HeaderMap()
+    smwb15_hdrs.append(
+        HeaderId.SEC_WEBSOCKET_EXTENSIONS,
+        "permessage-deflate; server_max_window_bits=15",
+    )
+    var neg_smwb15 = negotiate_server_permessage_deflate(
+        smwb15_hdrs, PerMessageDeflateConfig.default_enabled()
+    )
+    assert_true(Bool(neg_smwb15))
+    var smwb15_resp = format_server_permessage_deflate_response(
+        neg_smwb15.value()
+    )
+    assert_true("server_max_window_bits=15" in smwb15_resp)
+
+    # Server MUST decline server_max_window_bits < 15 (15-bit encoder)
+    var smwb12_hdrs = HeaderMap()
+    smwb12_hdrs.append(
+        HeaderId.SEC_WEBSOCKET_EXTENSIONS,
+        "permessage-deflate; server_max_window_bits=12",
+    )
+    assert_false(
+        Bool(
+            negotiate_server_permessage_deflate(
+                smwb12_hdrs, PerMessageDeflateConfig.default_enabled()
+            )
+        )
+    )
+
+    # 9d. Reject missing server_no_context_takeover, duplicate/unknown params, out-of-range bits
+    var bad_resps = List[StaticString]()
+    bad_resps.append("permessage-deflate")  # missing server_no_context_takeover
+    bad_resps.append(
+        "permessage-deflate; server_no_context_takeover;"
+        " server_no_context_takeover"
+    )
+    bad_resps.append(
+        "permessage-deflate; server_no_context_takeover; unknown_param=1"
+    )
+    bad_resps.append(
+        "permessage-deflate; server_no_context_takeover;"
+        " server_max_window_bits=7"
+    )
+    bad_resps.append(
+        "permessage-deflate; server_no_context_takeover;"
+        " server_max_window_bits=16"
+    )
+    bad_resps.append(
+        "permessage-deflate; server_no_context_takeover;"
+        " server_max_window_bits=09"
+    )
+    for bi in range(len(bad_resps)):
+        var bh = HeaderMap()
+        bh.append(HeaderId.SEC_WEBSOCKET_EXTENSIONS, bad_resps[bi])
+        var failed = False
+        try:
+            _ = parse_server_permessage_deflate_response(
+                bh, PerMessageDeflateConfig.default_enabled()
+            )
+        except err:
+            assert_equal(err.code, WsErrorCode.HANDSHAKE_FAILED)
+            failed = True
+        assert_true(failed)
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

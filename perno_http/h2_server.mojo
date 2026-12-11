@@ -75,7 +75,7 @@ from perno_http.spi.h2_frame import (
     encode_goaway,
     encode_headers_and_continuations,
 )
-from perno_http.spi.hpack import HpackPseudoHeaders
+from perno_http.spi.hpack import H2ExtendedConnectProtocol, HpackPseudoHeaders
 from perno_http.status import StatusCode
 from perno_http.uri import Uri
 from perno_http.version import Version
@@ -303,6 +303,7 @@ struct _H2StreamSlot(Deinitable, not Movable):
     var conn_ptr: MutOpaquePointer[MutUntrackedOrigin]
     var hpack_scratch: BytesMut
     var req_headers: HeaderMap
+    var extended_protocol: Optional[Bytes]
     var pending_overflow: List[BodyEvent]
     var pool_next: Optional[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
     var reader_open: Bool
@@ -323,6 +324,7 @@ struct _H2StreamSlot(Deinitable, not Movable):
         self.conn_ptr = conn_ptr
         self.hpack_scratch = BytesMut(capacity=4096)
         self.req_headers = HeaderMap()
+        self.extended_protocol = None
         self.pending_overflow = List[BodyEvent]()
         self.pool_next = None
         self.reader_open = False
@@ -461,6 +463,7 @@ struct _H2ConnCore(Deinitable, not Movable):
         sp[].abort_req_after_resp = False
         sp[].hpack_scratch.clear()
         sp[].req_headers.clear()
+        sp[].extended_protocol = None
         return sp
 
     @inline(.always)
@@ -562,6 +565,7 @@ def _h2_slot_free(slot_opaque: MutOpaquePointer[MutUntrackedOrigin]):
         pass
     sp[].pending_overflow.clear()
     sp[].req_headers.clear()
+    sp[].extended_protocol = None
     sp[].hpack_scratch.clear()
     sp[].reader_open = False
     sp[].abort_req_after_resp = False
@@ -675,6 +679,7 @@ def _send_h2_response[
     stream_id: UInt32,
     var resp: Response,
     is_head_req: Bool,
+    is_connect_req: Bool,
     stop_token: StopToken,
 ):
     var st = core[].codec.get_stream_state(stream_id)
@@ -689,6 +694,9 @@ def _send_h2_response[
 
     var omit_body = is_head_req or resp.status.must_omit_body()
     var is_stream_resp = resp.body.is_stream() and not omit_body
+    var auto_cl = not is_stream_resp and not (
+        is_connect_req and resp.status.is_success()
+    )
 
     var send_end_on_headers: Bool
     var static_or_full_body = Bytes()
@@ -708,14 +716,14 @@ def _send_h2_response[
             slot[].hpack_scratch,
             date_value=Optional(dspan),
             is_head_request=is_head_req,
-            auto_content_length=not is_stream_resp,
+            auto_content_length=auto_cl,
         )
     else:
         core[].codec.hpack_encoder.encode_response(
             resp,
             slot[].hpack_scratch,
             is_head_request=is_head_req,
-            auto_content_length=not is_stream_resp,
+            auto_content_length=auto_cl,
         )
 
     var fbuf = core[].queue.borrow_frame_buf()
@@ -889,11 +897,17 @@ def _h2_stream_fiber[
     var slot = arg.slot
     var sid = arg.stream_id
     var is_head = arg.is_head
+    var is_connect = arg.is_connect
     var has_body = arg.has_body
     var req_method, req_uri, mut_svc, req_stop = arg^.into_parts()
 
     var req_hdrs = HeaderMap()
     swap(req_hdrs, slot[].req_headers)
+
+    var req_ext = Extensions()
+    if slot[].extended_protocol:
+        var proto = slot[].extended_protocol.unsafe_take()
+        _ = req_ext.insert(H2ExtendedConnectProtocol(proto^))
 
     var body: Body
     if has_body:
@@ -913,7 +927,7 @@ def _h2_stream_fiber[
         version=Version.HTTP_2_0,
         headers=req_hdrs^,
         body=body^,
-        extensions=Extensions(),
+        extensions=req_ext^,
         connection_info=Optional(core[].conn_info.copy()),
     )
 
@@ -936,7 +950,9 @@ def _h2_stream_fiber[
 
     _ = call_failed
     var resp_stop = core[].teardown_stop.token()
-    _send_h2_response(io, core, slot, sid, resp^, is_head, resp_stop)
+    _send_h2_response(
+        io, core, slot, sid, resp^, is_head, is_connect, resp_stop
+    )
 
     # Ensure unread remote request body triggers RST_STREAM(NO_ERROR) ONLY
     # after the response (`END_STREAM`) has been emitted.
@@ -1225,11 +1241,25 @@ def serve_h2_connection_with_slab[
                 elif not ev.is_informational:
                     var method: Method
                     var uri: Uri
+                    var extended_proto: Optional[Bytes] = None
                     var parse_ok = True
                     try:
                         var m_b = pseudo.method.unsafe_take()
                         method = Method.from_bytes(m_b^)
-                        if ev.is_connect:
+                        if ev.is_connect and ev.is_extended_connect:
+                            var path_b = pseudo.path.unsafe_take()
+                            uri = Uri.parse(path_b^, allow_fragment=False)
+                            if uri.is_absolute() or uri.is_authority():
+                                parse_ok = False
+                            if case .some(ref auth_b) = pseudo.authority:
+                                if not headers.contains(HeaderId.HOST):
+                                    headers.append_validated(
+                                        HeaderId.HOST, Bytes(), auth_b.copy()
+                                    )
+                            extended_proto = Optional(
+                                pseudo.protocol.unsafe_take()
+                            )
+                        elif ev.is_connect:
                             var auth_b = pseudo.authority.unsafe_take()
                             uri = Uri.parse(auth_b^, allow_fragment=False)
                         else:
@@ -1245,6 +1275,7 @@ def serve_h2_connection_with_slab[
                     except:
                         method = Method.GET
                         uri = Uri()
+                        extended_proto = None
                         parse_ok = False
                     pseudo.clear()
 
@@ -1265,6 +1296,7 @@ def serve_h2_connection_with_slab[
 
                     var sp = core.acquire_slot(ev.stream_id)
                     sp[].req_headers = headers^
+                    sp[].extended_protocol = extended_proto^
                     headers = HeaderMap()
                     var has_body = not ev.end_stream
                     if has_body:

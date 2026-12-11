@@ -76,6 +76,7 @@ struct H2SettingId:
     comptime INITIAL_WINDOW_SIZE: UInt16 = 0x4
     comptime MAX_FRAME_SIZE: UInt16 = 0x5
     comptime MAX_HEADER_LIST_SIZE: UInt16 = 0x6
+    comptime ENABLE_CONNECT_PROTOCOL: UInt16 = 0x8
 
 
 @fieldwise_init
@@ -331,6 +332,12 @@ def parse_settings_frame(
                 raise HttpError.from_h2_error(
                     H2ErrorCode.PROTOCOL_ERROR,
                     "SETTINGS_MAX_FRAME_SIZE out of range [16384, 16777215]",
+                )
+        elif id == H2SettingId.ENABLE_CONNECT_PROTOCOL:
+            if val != 0 and val != 1:
+                raise HttpError.from_h2_error(
+                    H2ErrorCode.PROTOCOL_ERROR,
+                    "SETTINGS_ENABLE_CONNECT_PROTOCOL must be 0 or 1",
                 )
         out_settings.append(H2Setting(id=id, value=val))
     return False

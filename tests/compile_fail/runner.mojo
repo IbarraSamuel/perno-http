@@ -167,5 +167,14 @@ def test_fail_copy_body_sender() raises:
     )
 
 
+def test_fail_cookie_jar_non_send() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_cookie_jar_non_send.mojo",
+        "/tmp/perno_http_cf_cookie_jar_non_send",
+        "CookieJar",
+        "Send",
+    )
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

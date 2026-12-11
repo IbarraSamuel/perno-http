@@ -9,11 +9,15 @@ clients/servers and upper web layers (`perno-web`):
 - RFC 6265 / 6265bis `Cookie` & `SameSite` wire parsing & serialization
 """
 
-from std.collections import List, Span
+from std.collections import Array, List, Span
 
 from perno.bytes import Bytes, BytesMut
 from perno.spi import Send
-from perno_http.date_cache import parse_http_date
+from perno_http.date_cache import (
+    IMF_FIXDATE_LEN,
+    format_imf_fixdate,
+    parse_http_date,
+)
 from perno_http.error import HttpError, HttpErrorCode
 from perno_http.headers import HeaderId, HeaderMap
 from perno_http.spi.simd_scan import (
@@ -912,6 +916,7 @@ struct Cookie(Copyable, Deinitable, Equatable, Movable, Send, Writable):
     var path: Optional[String]
     var domain: Optional[String]
     var max_age: Optional[Int64]
+    var expires: Optional[UInt64]
 
     def __init__(
         out self,
@@ -923,6 +928,7 @@ struct Cookie(Copyable, Deinitable, Equatable, Movable, Send, Writable):
         var path: Optional[String] = Optional(String("/")),
         var domain: Optional[String] = None,
         max_age: Optional[Int64] = None,
+        expires: Optional[UInt64] = None,
     ):
         self.name = name^
         self.value = value^
@@ -932,6 +938,7 @@ struct Cookie(Copyable, Deinitable, Equatable, Movable, Send, Writable):
         self.path = path^
         self.domain = domain^
         self.max_age = max_age
+        self.expires = expires
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
@@ -942,6 +949,7 @@ struct Cookie(Copyable, Deinitable, Equatable, Movable, Send, Writable):
         self.path = copy.path.copy()
         self.domain = copy.domain.copy()
         self.max_age = copy.max_age
+        self.expires = copy.expires
 
     def validate(self) raises HttpError:
         """Enforces RFC 6265 syntax, `__Host-`/`__Secure-` prefixes, and `SameSite=None` -> `Secure`.
@@ -1003,6 +1011,11 @@ struct Cookie(Copyable, Deinitable, Equatable, Movable, Send, Writable):
             bm.extend("; Max-Age=".as_bytes())
             var ma_s = String(ma)
             bm.extend(ma_s.as_bytes())
+        if case .some(exp) = self.expires:
+            bm.extend("; Expires=".as_bytes())
+            var dbuf = Array[UInt8, IMF_FIXDATE_LEN](fill=UInt8(0))
+            format_imf_fixdate(exp, dbuf)
+            bm.extend(Span(dbuf))
         if self.http_only:
             bm.extend("; HttpOnly".as_bytes())
         if self.secure:
@@ -1048,6 +1061,7 @@ struct Cookie(Copyable, Deinitable, Equatable, Movable, Send, Writable):
             path=None,
             domain=None,
             max_age=None,
+            expires=None,
         )
         var pos = semi + 1
         while pos < n:
@@ -1085,6 +1099,9 @@ struct Cookie(Copyable, Deinitable, Equatable, Movable, Send, Writable):
                         out.domain = Optional(String(from_utf8_lossy=av))
                 elif ascii_eq_ignore_case(ak, "max-age"):
                     out.max_age = _parse_signed_i64(av)
+                elif ascii_eq_ignore_case(ak, "expires"):
+                    if case .some(exp_secs) = parse_http_date(av):
+                        out.expires = Optional(exp_secs)
                 elif ascii_eq_ignore_case(ak, "samesite"):
                     if ascii_eq_ignore_case(av, "strict"):
                         out.same_site = Optional(SameSite.Strict)
@@ -1104,6 +1121,7 @@ struct Cookie(Copyable, Deinitable, Equatable, Movable, Send, Writable):
             and self.path == other.path
             and self.domain == other.domain
             and self.max_age == other.max_age
+            and self.expires == other.expires
         )
 
     def write_to(self, mut writer: Some[Writer]):

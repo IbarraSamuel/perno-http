@@ -8,18 +8,19 @@ Provides:
     without DNS resolution or pooling, with `ClosingClientConnection` linear guard.
 """
 
-from std.memory import MutPointer, Pointer
+from std.memory import ImmPointer, MutPointer, Pointer
 
 from perno import Duration, StopToken, TcpStream
-from perno.bytes import Bytes
+from perno.bytes import Bytes, BytesMut
 from perno.service import Service
 from perno.spi import Io
 from perno_http._compat import forget_deinit
 from perno_http.body import Body
 from perno_http.client_pool import ClientPool, PoolKey, RedirectPolicy
+from perno_http.cookie_jar import CookieJar
 from perno_http.error import HttpError, HttpErrorCode
 from perno_http.h1_client import H1ClientConn, _H1ClientBox
-from perno_http.h2_client import H2ClientConn, _H2ClientCore
+from perno_http.h2_client import H2ClientConn, H2StreamIo, _H2ClientCore
 from perno_http.headers import HeaderId, HeaderMap
 from perno_http.method import Method
 from perno_http.request import Request
@@ -27,6 +28,7 @@ from perno_http.response import Response
 from perno_http.spi.h1_codec import H1Limits
 from perno_http.spi.h2_codec import H2Config
 from perno_http.status import StatusCode
+from perno_http.upgrade import UpgradedIo
 from perno_http.uri import Uri
 from perno_tls import MaybeTlsStream
 
@@ -52,6 +54,28 @@ def _strip_body_headers(mut headers: HeaderMap):
     _ = headers.remove(HeaderId.CONTENT_LENGTH)
     _ = headers.remove(HeaderId.CONTENT_TYPE)
     _ = headers.remove(HeaderId.TRANSFER_ENCODING)
+
+
+def _attach_cookie_header(mut headers: HeaderMap, var jar_cookie: Bytes):
+    """Attaches `jar_cookie`, merging with any existing manual `Cookie` header per RFC 6265 §5.4.
+    """
+    if not headers.contains(HeaderId.COOKIE):
+        headers.append_validated(HeaderId.COOKIE, Bytes(), jar_cookie^)
+        return
+    var merged = BytesMut(capacity=len(jar_cookie) + 64)
+    var first = True
+    for i in range(len(headers)):
+        ref e = headers[i]
+        if e.id == HeaderId.COOKIE and len(e.value) > 0:
+            if not first:
+                merged.extend("; ".as_bytes())
+            merged.extend(e.value_span())
+            first = False
+    if not first:
+        merged.extend("; ".as_bytes())
+    merged.extend(jar_cookie.as_span())
+    _ = headers.remove(HeaderId.COOKIE)
+    headers.append_validated(HeaderId.COOKIE, Bytes(), merged^.freeze())
 
 
 def _drain_redirect_response[
@@ -89,14 +113,45 @@ struct HttpClient(
 
     var _pool: ClientPool
     var redirect_policy: RedirectPolicy
+    var _cookie_jar: Optional[CookieJar]
 
     def __init__(
         out self,
         var pool: ClientPool,
         redirect_policy: RedirectPolicy = RedirectPolicy.NONE,
+        var cookie_jar: Optional[CookieJar] = None,
     ):
         self._pool = pool^
         self.redirect_policy = redirect_policy
+        self._cookie_jar = cookie_jar^
+
+    @inline(.always)
+    def has_cookie_jar(self) -> Bool:
+        return Bool(self._cookie_jar)
+
+    @inline(.always)
+    def cookie_jar(
+        ref self,
+    ) -> Optional[ImmPointer[CookieJar, ImmOrigin(origin_of(self))]]:
+        if self._cookie_jar:
+            return Optional(
+                Pointer(to=self._cookie_jar.value())
+                .unsafe_mut_cast[False]()
+                .unsafe_origin_cast[ImmOrigin(origin_of(self))]()
+            )
+        return None
+
+    @inline(.always)
+    def cookie_jar_mut(
+        mut self,
+    ) -> Optional[MutPointer[CookieJar, origin_of(self)]]:
+        if self._cookie_jar:
+            return Optional(
+                Pointer(to=self._cookie_jar.value()).unsafe_origin_cast[
+                    origin_of(self)
+                ]()
+            )
+        return None
 
     @inline(.always)
     def total_conns(self) -> Int:
@@ -122,10 +177,22 @@ struct HttpClient(
         var req: Request,
         stop_token: StopToken = StopToken(),
     ) raises HttpError -> Response:
-        """Dispatches an HTTP request through the pool, optionally following redirects.
+        """Dispatches an HTTP request through the pool, applying optional `CookieJar` and redirects.
         """
         if not self.redirect_policy.is_follow():
-            return self._pool.send(io, req^, stop_token)
+            if not self._cookie_jar:
+                return self._pool.send(io, req^, stop_token)
+            var req_uri = req.uri.copy()
+            var now_ns = io.io_wall_now_ns()
+            if case .some(var jar_hdr) = (
+                self._cookie_jar.value().cookie_header_for(req_uri, now_ns)
+            ):
+                _attach_cookie_header(req.headers, jar_hdr^)
+            var resp = self._pool.send(io, req^, stop_token)
+            _ = self._cookie_jar.value().store_from_headers(
+                req_uri, resp.headers, io.io_wall_now_ns()
+            )
+            return resp^
 
         var redirects_followed = 0
         var cur_req = req^
@@ -143,7 +210,18 @@ struct HttpClient(
             var prev_headers = cur_req.headers.copy()
             var prev_body_opt = cur_req.body.try_clone()
 
+            if self._cookie_jar:
+                var now_ns = io.io_wall_now_ns()
+                if case .some(var jar_hdr) = (
+                    self._cookie_jar.value().cookie_header_for(prev_uri, now_ns)
+                ):
+                    _attach_cookie_header(cur_req.headers, jar_hdr^)
+
             var resp = self._pool.send(io, cur_req^, stop_token)
+            if self._cookie_jar:
+                _ = self._cookie_jar.value().store_from_headers(
+                    prev_uri, resp.headers, io.io_wall_now_ns()
+                )
             if not _is_redirect_status(resp.status):
                 return resp^
 
@@ -344,6 +422,22 @@ struct ClientHandle[origin: MutOrigin](TrivialRegisterPassable):
     def reap_expired[I: Io](self, mut io: I):
         self._ptr[].reap_expired(io)
 
+    @inline(.always)
+    def has_cookie_jar(self) -> Bool __accesses(imm Self.origin):
+        return self._ptr[].has_cookie_jar()
+
+    @inline(.always)
+    def cookie_jar_mut(
+        self,
+    ) -> Optional[MutPointer[CookieJar, Self.origin]]:
+        if self._ptr[]._cookie_jar:
+            return Optional(
+                Pointer(to=self._ptr[]._cookie_jar.value()).unsafe_origin_cast[
+                    Self.origin
+                ]()
+            )
+        return None
+
 
 struct ClosingClient[I: Io, io_origin: MutOrigin](
     not Deinitable else (
@@ -534,6 +628,123 @@ struct ClientConnection(
             forget_deinit(h1^)
             raise err^
 
+    def send_upgrade[
+        I: Io
+    ](
+        deinit self,
+        mut io: I,
+        var req: Request,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises HttpError -> Tuple[Response, Optional[UpgradedIo]]:
+        """Performs an HTTP/1.1 `101 Switching Protocols` or `CONNECT` upgrade, preserving buffered prebuf.
+        """
+        var is_h2 = self._is_h2
+        var h1_box = self._h1_box
+        var h2_core = self._h2_core
+        forget_deinit(self^)
+        if is_h2:
+            var h2 = H2ClientConn(_core=h2_core.value())
+            h2^.close(io)
+            raise HttpError.simple(
+                HttpErrorCode.PROTOCOL_ERROR,
+                (
+                    "send_upgrade requires HTTP/1.1; use open_extended_connect"
+                    " on HTTP/2"
+                ),
+            )
+        var h1 = H1ClientConn(_box=h1_box.value())
+        return h1^.send_upgrade(
+            io, req^, timeout=timeout, stop_token=stop_token
+        )
+
+    @inline(.always)
+    def peer_enable_connect_protocol(self) -> Bool:
+        """Returns whether an HTTP/2 peer advertised `SETTINGS_ENABLE_CONNECT_PROTOCOL=1`.
+        """
+        if not self._is_h2:
+            return False
+        var h2 = H2ClientConn(_core=self._h2_core.value())
+        var ok = h2.peer_enable_connect_protocol()
+        forget_deinit(h2^)
+        return ok
+
+    def wait_peer_settings[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises HttpError -> Bool:
+        """Waits for HTTP/2 peer initial `SETTINGS` and returns `peer_enable_connect_protocol`.
+        """
+        if not self._is_h2:
+            return False
+        var h2 = H2ClientConn(_core=self._h2_core.value())
+        try:
+            var ok = h2.wait_peer_settings(
+                io, timeout=timeout, stop_token=stop_token
+            )
+            forget_deinit(h2^)
+            return ok
+        except err:
+            forget_deinit(h2^)
+            raise err^
+
+    def open_extended_connect[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        var req: Request,
+        protocol: StringSpan,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises HttpError -> Tuple[Response, Optional[H2StreamIo]]:
+        """Opens an RFC 8441 HTTP/2 Extended CONNECT stream (`:protocol`) on this connection.
+        """
+        if not self._is_h2:
+            raise HttpError.simple(
+                HttpErrorCode.PROTOCOL_ERROR,
+                "open_extended_connect requires an HTTP/2 connection",
+            )
+        var h2 = H2ClientConn(_core=self._h2_core.value())
+        try:
+            var out = h2.open_extended_connect(
+                io, req^, protocol, timeout=timeout, stop_token=stop_token
+            )
+            forget_deinit(h2^)
+            return out^
+        except err:
+            forget_deinit(h2^)
+            raise err^
+
+    def into_extended_connect[
+        I: Io
+    ](
+        deinit self,
+        mut io: I,
+        var req: Request,
+        protocol: StringSpan,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises HttpError -> Tuple[Response, Optional[H2StreamIo]]:
+        """Consumes `ClientConnection` and opens an RFC 8441 Extended CONNECT stream owning the H2 connection.
+        """
+        if not self._is_h2:
+            self^.abort(io)
+            raise HttpError.simple(
+                HttpErrorCode.PROTOCOL_ERROR,
+                "into_extended_connect requires an HTTP/2 connection",
+            )
+        var core = self._h2_core.value()
+        forget_deinit(self^)
+        var h2 = H2ClientConn(_core=core)
+        return h2^.into_extended_connect(
+            io, req^, protocol, timeout=timeout, stop_token=stop_token
+        )
+
     @inline(.always)
     def call[
         I: Io
@@ -680,6 +891,38 @@ struct ClientConnectionHandle[origin: MutOrigin](TrivialRegisterPassable):
             io, uri, body^, timeout=timeout, stop_token=stop_token
         )
 
+    @inline(.always)
+    def peer_enable_connect_protocol(self) -> Bool __accesses(imm Self.origin):
+        return self._ptr[].peer_enable_connect_protocol()
+
+    @inline(.always)
+    def wait_peer_settings[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises HttpError -> Bool:
+        return self._ptr[].wait_peer_settings(
+            io, timeout=timeout, stop_token=stop_token
+        )
+
+    @inline(.always)
+    def open_extended_connect[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        var req: Request,
+        protocol: StringSpan,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises HttpError -> Tuple[Response, Optional[H2StreamIo]]:
+        return self._ptr[].open_extended_connect(
+            io, req^, protocol, timeout=timeout, stop_token=stop_token
+        )
+
 
 struct ClosingClientConnection[I: Io, io_origin: MutOrigin](
     not Deinitable else (
@@ -707,6 +950,10 @@ struct ClosingClientConnection[I: Io, io_origin: MutOrigin](
         none Self.io_origin
     ):
         return ClientConnectionHandle(Pointer(to=self.conn))
+
+    @inline(.always)
+    def into_inner(deinit self) -> ClientConnection:
+        return self.conn^
 
     @inline(.always)
     def __exit__(deinit self):

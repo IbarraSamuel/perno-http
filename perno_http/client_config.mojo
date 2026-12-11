@@ -18,6 +18,7 @@ from perno_http.client_pool import (
     RedirectPolicy,
     TimeoutConfig,
 )
+from perno_http.cookie_jar import CookieJar, CookieJarConfig
 from perno_http.error import HttpError, HttpErrorCode
 from perno_http.server_config import H2SettingsConfig, LimitsConfig
 from perno_tls import (
@@ -70,6 +71,7 @@ struct ClientConfig(Copyable, Defaultable, Movable, Send):
     var dns_nameserver: Optional[SockAddr]
     var h2_settings: H2SettingsConfig
     var h1_limits: LimitsConfig
+    var cookie_jar_config: Optional[CookieJarConfig]
 
     def __init__(out self):
         self.tls_connector = None
@@ -88,6 +90,7 @@ struct ClientConfig(Copyable, Defaultable, Movable, Send):
         self.dns_nameserver = None
         self.h2_settings = H2SettingsConfig()
         self.h1_limits = LimitsConfig()
+        self.cookie_jar_config = None
 
     @staticmethod
     @inline(.always)
@@ -187,7 +190,12 @@ struct ClientConfig(Copyable, Defaultable, Movable, Send):
             h2_settings=self.h2_settings.to_h2_config(),
             h1_limits=self.h1_limits.to_h1_limits(),
         )
-        return HttpClient(pool^, redirect_policy=self.redirect_policy)
+        var jar: Optional[CookieJar] = None
+        if case .some(jcfg) = self.cookie_jar_config:
+            jar = Optional(CookieJar(jcfg))
+        return HttpClient(
+            pool^, redirect_policy=self.redirect_policy, cookie_jar=jar^
+        )
 
 
 struct ClientBuilder(Copyable, Defaultable, Movable, Send):
@@ -304,6 +312,23 @@ struct ClientBuilder(Copyable, Defaultable, Movable, Send):
     @inline(.always)
     def h1_limits(var self, limits: LimitsConfig) -> Self:
         self._cfg.h1_limits = limits
+        return self^
+
+    @inline(.always)
+    def cookie_store(var self, enabled: Bool) -> Self:
+        """Enables or disables the shard-local RFC 6265 `CookieJar` with default limits.
+        """
+        if enabled:
+            self._cfg.cookie_jar_config = Optional(CookieJarConfig())
+        else:
+            self._cfg.cookie_jar_config = None
+        return self^
+
+    @inline(.always)
+    def cookie_jar(var self, config: CookieJarConfig) -> Self:
+        """Enables the shard-local RFC 6265 `CookieJar` with explicit `CookieJarConfig` bounds.
+        """
+        self._cfg.cookie_jar_config = Optional(config)
         return self^
 
     def build(self) raises HttpError -> ClientConfig:

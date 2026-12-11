@@ -44,6 +44,7 @@ from perno_http.response import Response
 from perno_http.slab import ConnReadSlab, ConnWriteBuf
 from perno_http.spi.h1_codec import H1Encoder, H1Head, H1Limits, H1Parser
 from perno_http.status import StatusCode
+from perno_http.upgrade import UpgradedIo
 from perno_tls import MaybeTlsStream, TlsConnectionInfo
 
 
@@ -835,6 +836,73 @@ struct H1ClientConn(
             body=Body.stream(bstream^),
             connection_info=Optional(box[].conn_info.copy()),
         )
+
+    def send_upgrade[
+        I: Io
+    ](
+        deinit self,
+        mut io: I,
+        var req: Request,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises HttpError -> Tuple[Response, Optional[UpgradedIo]]:
+        """Sends an HTTP/1.1 `Upgrade` or `CONNECT` request and hands off `UpgradedIo` on `101` / `2xx CONNECT`.
+
+        Preserves any already-buffered bytes in `ConnReadSlab` (`prebuf`) on
+        upgrade so immediately-pipelined protocol frames (e.g. WebSocket) are
+        never lost. On non-upgrade rejection, materializes the rejection body
+        and closes the connection cleanly before returning `(Response, None)`.
+        """
+        var is_connect = req.method.is_connect()
+        var box = self._box
+        forget_deinit(self^)
+        var conn = H1ClientConn(_box=box)
+
+        var resp: Response
+        try:
+            resp = conn._send_mut(
+                io, req, timeout=timeout, stop_token=stop_token
+            )
+        except err:
+            conn^.abort(io)
+            raise err^
+
+        var upgraded_ok = (resp.status == StatusCode.SWITCHING_PROTOCOLS) or (
+            is_connect and resp.status.is_success()
+        )
+        if upgraded_ok:
+            if not box[].stream:
+                conn^.abort(io)
+                raise HttpError.simple(
+                    HttpErrorCode.CONNECTION_CLOSED,
+                    "H1.1 upgraded stream missing",
+                )
+            var raw_stream = box[].stream.unsafe_take()
+            var pre_len = box[].slab.readable_len()
+            var prebuf = (
+                box[].slab.split_to(pre_len) if pre_len > 0 else Bytes()
+            )
+            box[].closed = True
+            forget_deinit(conn^)
+            _H1ClientBox.free_box(box)
+            return (resp^, Optional(UpgradedIo(raw_stream^, prebuf^)))
+
+        # Non-upgrade response: materialize any streaming error body before closing box
+        if resp.body.is_stream():
+            var raw_body = resp.take_body()
+            var err_bytes = Bytes()
+            try:
+                err_bytes = raw_body^.collect(
+                    io,
+                    max_bytes=box[].max_unread_body_drain_bytes,
+                    timeout=timeout,
+                    stop_token=stop_token,
+                )
+            except:
+                pass
+            resp.body = Body.full(err_bytes^)
+        conn^.close(io)
+        return (resp^, None)
 
     def close[I: Io](deinit self, mut io: I):
         var box = self._box

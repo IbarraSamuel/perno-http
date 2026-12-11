@@ -1,0 +1,54 @@
+# Changelog
+
+All notable changes to Perno-HTTP (`perno-http`, plus optional sibling packages `perno-compress` and `perno-ws`) are documented in this file.
+Perno-HTTP follows semantic versioning across lockstep `0.x` ecosystem releases (`perno`, `perno-tls`, `perno-http`, `perno-compress`, `perno-ws`, `perno-web`).
+
+## [0.2.0] - 2026-12-11
+
+100% source-additive core release (`0` breaking changes to Tier-1 `perno_http` or Tier-2 `perno_http.spi`; Tier-1 prelude remains locked at **55 / 55** symbols; `size_of[Request]() <= 1152 B`; core `perno-http` remains 100% free of `zstd`, `libbrotli*`, `perno-compress`, and `perno-ws`).
+
+### Added — Core `perno-http` `0.2.0`
+
+- **RFC 8441 HTTP/2 Extended CONNECT (`perno_http`, `perno_http.spi`)**:
+  - `H2SettingId.ENABLE_CONNECT_PROTOCOL = 0x8` and additive `H2SettingsConfig.enable_connect_protocol: Bool = False` (strict monotonic `0 -> 1` transitions; rejects values `> 1` or `1 -> 0` with `PROTOCOL_ERROR`).
+  - `HpackPseudoHeaders.protocol: Optional[Bytes]` (validates `1*tchar`, rejects duplicates, non-`CONNECT`, and response `:protocol`) and `H2ExtendedConnectProtocol(Bytes)` (`Send`) attached in `req.extensions` (zero growth to `Request` size).
+  - Server routing of Extended CONNECT `:path` -> `req.uri`, `:authority` -> `Host`, and suppression of automatic `Content-Length` on `2xx CONNECT` responses.
+  - Bidirectional `H2StreamIo` + split `(H2StreamReadHalf, H2StreamWriteHalf)` in `perno_http.spi` (supporting both server `H2StreamIo.from_server_parts(...)` and client streams, with non-aborting `read_with(timeout=...)` and deterministic drop order).
+  - `H2ClientConn` / `ClientConnection`: `peer_enable_connect_protocol()`, `wait_peer_settings(...)`, `open_extended_connect(...)`, and `into_extended_connect(...)`.
+  - `ClientConnection.send_upgrade(...)` & `H1ClientConn.send_upgrade(...)` for HTTP/1.1 `101 Switching Protocols` upgrades, preserving parser-buffered trailing bytes in `UpgradedIo.prebuf`.
+- **RFC 6265 `CookieJar` (`perno_http`, `perno_http.spi`)**:
+  - Added `Cookie.expires: Optional[UInt64]` parsed via `parse_http_date` and formatted via `format_imf_fixdate` in `perno_http.spi`.
+  - Added shard-local (`!Send`) `CookieJar` and `Send` `CookieJarConfig` (`max_total_cookies=4096`, `max_cookies_per_domain=50`, `max_cookie_bytes=4096`, virtual-clock `io.io_wall_now_ns()`, LRU eviction, IP-literal and bare-TLD `Domain=` rejection, `Secure`, `__Host-`, and `__Secure-` prefix enforcement, `Max-Age` precedence over `Expires`, RFC 6265 §5.4 sorting).
+  - Added `.cookie_store(Bool)` and `.cookie_jar(CookieJarConfig)` to Tier-1 `ClientBuilder`, wired into `HttpClient.send` and redirect loops (stripping manual `Cookie` headers on cross-origin redirects).
+- **Shared Sans-I/O Multipart (`perno_http.spi`)**:
+  - `MultipartParser`, `MultipartLimits`, `PartHeader`, `MultipartPartMeta`, `MultipartEvent`, `validate_multipart_boundary`, and `parse_multipart_boundary` powered by `perno.bytes.find_subslice`.
+  - Streaming `MultipartForm` / `MultipartPart` upload encoder with 128-bit `io.io_fill_random` boundaries, RFC 7578 parameter escaping, in-memory `Body.full` fast path, and `BodyChannel` streaming producer support for `HttpClient`.
+- **Additional Interned `HeaderId` Tags**:
+  - Added `HeaderId.SEC_FETCH_SITE`, `HeaderId.X_CSRF_TOKEN`, and `HeaderId.SEC_WEBSOCKET_EXTENSIONS`.
+
+### Added — Optional Sibling Package `perno-compress` `0.2.0` (`perno_compress/`)
+
+- Pure-Mojo `Crc32`, `Adler32`, pooled `DeflateEncoder`/`DeflateDecoder` (`alloc_spy == 0`), `GzipEncoder`/`GzipDecoder`, `ZlibEncoder`/`ZlibDecoder`, plus RFC 7692 sync-flush `RawDeflateStreamEncoder`/`RawDeflateStreamDecoder` in `perno_compress.spi` (zero `zstd`/`brotli` `dlopen` cost).
+- Lazy `OwnedDLHandle` `ZstdLib` (`libzstd.1`, `10500 <= ZSTD_versionNumber() < 20000`, web-tier default level `3`, `ZSTD_d_windowLogMax = 23` 8 MiB cap, pooled `ZSTD_CCtx`/`ZSTD_DCtx`, `alloc_spy == 0`) and `BrotliLib` (`libbrotlicommon.1` opened first with `RTLD.NOW | RTLD.GLOBAL` and closed last, `(Brotli*Version() >> 24) == 1`, web-tier default quality `4`, shard-local `brotli_alloc_func`/`brotli_free_func` arena achieving `alloc_spy == 0` at quality 4 with transparent `malloc`/`free` fallback for large windows).
+- Incremental `DecompressionLimits` (`16 MiB` output cap, `100:1` ratio cap after `64 KiB` floor, max 2 layers), `has_no_transform(headers)`, unified `StreamEncoder`/`StreamDecoder`, and `DecompressionClientLayer` for transparent `HttpClient` response decompression over `BodyChannel`.
+
+### Added — Optional Sibling Package `perno-ws` `0.2.0` (`perno_ws/`)
+
+- RFC 6455 WebSocket engine (`WsFrameCodec`, `WebSocket`, `WsReadHalf`/`WsWriteHalf` via zero-vtable `WsTransport` supporting both HTTP/1.1 `UpgradedIo` and RFC 8441 HTTP/2 `H2StreamIo`, SIMD 16-byte XOR masking, bounded `close()` timeout, colocated `sha1`/`base64`).
+- RFC 7692 `permessage-deflate` over `perno_compress.spi`'s pure-Mojo pooled DEFLATE (default `no_context_takeover=True`, `max_decompressed_message_bytes = WsConfig.max_message_bytes` across fragments, `1002` rejection of `RSV1=1` when unnegotiated, `1009` rejection on decompression bombs, extension negotiation parser/formatter).
+- DST-deterministic `WsHeartbeat` / `WsHeartbeatConfig` automatic ping/pong keepalive loop (`io.io_now_ns()`).
+- `WsClient` / `ws_connect` supporting both HTTP/1.1 `101 Switching Protocols` and RFC 8441 HTTP/2 Extended CONNECT (including live TLS 1.3 `h2` ALPN, multiplexed streams via `connect_h2_on`, and `H2_THEN_H1` fallback).
+
+### Changed
+
+- Pinned upstream `perno` `0.2.0` (`f5f8a81c06da0c534202d2e49bf2502c3ac63f48`) and `perno-tls` `0.2.0` (`f2f3fe24c94242913fb7079f05be439078c155a5`); tightened `conda.recipe/recipe.yaml` to `perno >=0.2.0,<0.3` and `perno-tls >=0.2.0,<0.3`.
+- Added strict core `perno-http` zero-leakage CI checks verifying `.conda` `info/index.json`, `pixi.lock`, `conda.recipe/recipe.yaml`, and consumer `$PREFIX` remain free of `zstd`/`libbrotli*`/`perno-compress`/`perno-ws`.
+
+### Migration Notes (`0.1.0 -> 0.2.0`)
+
+- No breaking API changes: all `0.1.0` Tier-1 `perno_http` and Tier-2 `perno_http.spi` imports compile unchanged.
+- Precompiled `.mojoc` artifacts remain exact-pinned to `mojo-compiler ==1.3.0.dev2026120805`.
+
+## [0.1.0] - 2026-12-10
+
+- Initial public release of Perno-HTTP: zero-alloc (`alloc_spy == 0`) HTTP/1.1 and HTTP/2 Sans-I/O SIMD codecs, `HttpServer` (`serve_all_shards`, `MakeService`/`LayeredMakeService`, `UpgradedIo`, `BodyChannel`, `DateCache`, two-phase `GOAWAY` linger), shard-local pooled `HttpClient` & `ClientConnection` (`no_tls()`, `probe_idle_healthy`, H2 single-flight coalescing, redirects), RFC 9110/6265 wire helpers, security/smuggling defenses, and `SimProactor` DST.

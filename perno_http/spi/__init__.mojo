@@ -5,10 +5,24 @@ HPACK encoder/decoder & tables, and RFC 9113 HTTP/2 frame & state codecs.
 """
 
 from perno_http.body import BodySender
+from perno_http.cookie_jar import (
+    COOKIE_JAR_DEFAULT_MAX_COOKIE_BYTES,
+    COOKIE_JAR_DEFAULT_MAX_PER_DOMAIN,
+    COOKIE_JAR_DEFAULT_MAX_TOTAL,
+    CookieJar,
+    CookieJarConfig,
+)
 from perno_http.date_cache import (
     IMF_FIXDATE_LEN,
     format_imf_fixdate,
     parse_http_date,
+)
+from perno_http.h1_client import H1ClientConn
+from perno_http.h2_client import (
+    H2ClientConn,
+    H2StreamIo,
+    H2StreamReadHalf,
+    H2StreamWriteHalf,
 )
 from perno_http.headers import validate_header_name, validate_header_value
 from perno_http.server import HTTP_DEFAULT_FIBER_STACK_BYTES
@@ -45,6 +59,7 @@ from perno_http.spi.h2_frame import (
     encode_window_update,
 )
 from perno_http.spi.hpack import (
+    H2ExtendedConnectProtocol,
     HpackDecoder,
     HpackDynamicTable,
     HpackEncoder,
@@ -59,6 +74,22 @@ from perno_http.spi.hpack_tables import (
     hpack_static_header_id,
     hpack_static_name,
     hpack_static_value,
+)
+from perno_http.spi.multipart import (
+    MULTIPART_DEFAULT_MAX_BYTES,
+    MULTIPART_DEFAULT_MAX_FIELD_BYTES,
+    MULTIPART_DEFAULT_MAX_PART_HEADER_BYTES,
+    MULTIPART_DEFAULT_MAX_PART_HEADERS,
+    MULTIPART_DEFAULT_MAX_PARTS,
+    MultipartEvent,
+    MultipartForm,
+    MultipartLimits,
+    MultipartPart,
+    MultipartPartMeta,
+    MultipartParser,
+    PartHeader,
+    parse_multipart_boundary,
+    validate_multipart_boundary,
 )
 from perno_http.spi.simd_scan import (
     H2_CLIENT_PREFACE,

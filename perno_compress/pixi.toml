@@ -1,0 +1,169 @@
+[workspace]
+name = "perno-compress"
+version = "0.2.0"
+description = "Optional HTTP & WebSocket compression package for Perno-HTTP (pure-Mojo DEFLATE/gzip/zlib + RFC 7692 sync-flush + lazy versioned libzstd & libbrotli FFI + DecompressionClientLayer)."
+channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+preview = ["pixi-build"]
+
+[package]
+name = "perno-compress"
+version = "0.2.0"
+description = "Optional HTTP & WebSocket compression package for Perno-HTTP (pure-Mojo DEFLATE/gzip/zlib + RFC 7692 sync-flush + lazy versioned libzstd & libbrotli FFI + DecompressionClientLayer)."
+license = "Apache-2.0"
+homepage = "https://github.com/IbarraSamuel/perno-http"
+repository = "https://github.com/IbarraSamuel/perno-http"
+
+[package.build]
+backend = { name = "pixi-build-mojo", version = ">=0.2.10,<1" }
+
+[package.build.config.pkg]
+name = "perno_compress"
+path = "perno_compress"
+extra-args = ["--Werror"]
+
+[package.host-dependencies]
+mojo-compiler = "==1.3.0.dev2026120805"
+perno-http = { path = ".." }
+
+[package.run-dependencies]
+perno-http = { path = ".." }
+zstd = ">=1.5,<2"
+libbrotlidec = ">=1.0,<2"
+libbrotlienc = ">=1.0,<2"
+
+[dependencies]
+mojo = "==1.3.0.dev2026120805"
+perno-http = { path = ".." }
+zstd = ">=1.5,<2"
+libbrotlidec = ">=1.0,<2"
+libbrotlienc = ">=1.0,<2"
+
+[tasks]
+format = "sh -c 'set -e; dirs=\"\"; for d in perno_compress tests; do if [ -d \"$d\" ]; then dirs=\"$dirs $d\"; fi; done; mojo format $dirs'"
+build-alloc-spy = "sh -c 'set -e; if [ \"$(uname -s)\" = \"Darwin\" ]; then clang -O2 -Wall -Wextra -Werror -shared -undefined dynamic_lookup tests/support/alloc_spy.c -o /tmp/libperno_compress_alloc_spy.dylib; else clang -O2 -Wall -Wextra -Werror -shared -fPIC tests/support/alloc_spy.c -o /tmp/libperno_compress_alloc_spy.so -ldl; fi'"
+build-package = "sh -c 'mkdir -p package && mojo precompile --Werror perno_compress -o package/perno_compress.mojoc'"
+test-prelude = """sh -eu -c '
+if awk "/^from / { f=1 } f { if (\\$0 !~ / as _/) print } /\\)/ { f=0 }" perno_compress/__init__.mojo | grep -qE "\\b(ZstdLib|BrotliLib|RawDeflateStreamEncoder|RawDeflateStreamDecoder|OwnedDLHandle|crc32_update|adler32_update|_DeflateEncoderState|_BrotliArena)\\b"; then
+  echo "FAIL: disallowed Tier-2/private symbol leaked into perno_compress Tier-1 prelude" >&2
+  exit 1
+fi
+if grep -rnE "^[[:space:]]*(from|import)[[:space:]]+(perno_http\\._|perno\\.core\\.)" perno_compress/ tests/; then
+  echo "FAIL: private perno_http._ or perno.core. import found in perno_compress" >&2
+  exit 1
+fi
+count=$(awk "
+  /^from / { in_from=1 }
+  in_from {
+    line=\\$0
+    sub(/#.*/, \\"\\", line)
+    if (index(line, \\"(\\") > 0) { in_paren=1; sub(/.*\\(/, \\"\\", line) }
+    if (in_paren) {
+      if (index(line, \\")\\") > 0) { sub(/\\).*/, \\"\\", line); in_paren=0; in_from=0 }
+    } else if (index(line, \\"import \\") > 0) {
+      sub(/.*import /, \\"\\", line); in_from=0
+    }
+    n=split(line, parts, /,/)
+    for (i=1; i<=n; i++) {
+      sym=parts[i]
+      gsub(/^[[:space:]]+|[[:space:]]+$/, \\"\\", sym)
+      if (sym == \\"\\" || sym ~ / as _/) continue
+      if (sym ~ / as /) sub(/.* as /, \\"\\", sym)
+      if (sym !~ /^_/ && !(sym in seen)) { seen[sym]=1; c++ }
+    }
+  }
+  /^(struct|def|comptime) [^_]/ {
+    name=\\$2
+    sub(/[\\[( :=].*/, \\"\\", name)
+    if (!(name in seen)) { seen[name]=1; c++ }
+  }
+  END { print c+0 }
+" perno_compress/__init__.mojo)
+echo "perno_compress Tier-1 prelude export count=$count"
+test "$count" -le 35
+'"""
+test-deflate = "mojo run --Werror -I . tests/test_deflate_rfc7692.mojo"
+test-zstd-brotli = "mojo run --Werror -I . tests/test_zstd_brotli.mojo"
+test-client-layer = "mojo run --Werror -I . tests/test_client_layer_dst.mojo"
+test-sanitizers-lifecycle = "mojo run --Werror -I . tests/test_sanitizers_lifecycle.mojo"
+test = { depends-on = ["test-prelude", "test-deflate", "test-zstd-brotli", "test-client-layer", "test-sanitizers-lifecycle", "test-alloc-spy"] }
+test-alloc-spy = { cmd = "sh -c 'set -e; mojo build --Werror -O2 -I . tests/test_alloc_spy_compress.mojo -o /tmp/perno_compress_test_alloc_spy && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_compress_alloc_spy.dylib /tmp/perno_compress_test_alloc_spy; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_compress_alloc_spy.so /tmp/perno_compress_test_alloc_spy; fi && rm -f /tmp/perno_compress_test_alloc_spy'", depends-on = ["build-alloc-spy"] }
+test-asan = """sh -c '
+set -e
+ASAN_FLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  ASAN_RT="$(clang -print-file-name=libclang_rt.asan_osx_dynamic.dylib)"
+  ASAN_SYM="$(nm -gU "$ASAN_RT" | awk "/___asan_version_mismatch_check/{print \\$3; exit}")"
+  if [ -n "$ASAN_SYM" ]; then
+    ASAN_FLAGS="-Xlinker -alias -Xlinker $ASAN_SYM -Xlinker ___asan_version_mismatch_check_v8"
+  fi
+fi
+for f in tests/test_deflate_rfc7692.mojo tests/test_zstd_brotli.mojo tests/test_client_layer_dst.mojo tests/test_sanitizers_lifecycle.mojo; do
+  echo "=== ASan: $f ==="
+  mojo build --sanitize address -O1 -I . $ASAN_FLAGS "$f" -o /tmp/perno_compress_asan_bin
+  if [ "$(uname -s)" = "Linux" ]; then
+    ASAN_SO="$(ldd /tmp/perno_compress_asan_bin | grep -oE "/[^[:space:]]*asan[^[:space:]]*" | head -n 1 || true)"
+    DETECT_LEAKS=0
+    if [ "$f" = "tests/test_sanitizers_lifecycle.mojo" ]; then
+      DETECT_LEAKS=1
+    fi
+    if [ -n "$ASAN_SO" ] && [ -f "$ASAN_SO" ]; then
+      LD_PRELOAD="$ASAN_SO" ASAN_OPTIONS="detect_leaks=$DETECT_LEAKS" /tmp/perno_compress_asan_bin
+    else
+      ASAN_OPTIONS="detect_leaks=$DETECT_LEAKS" /tmp/perno_compress_asan_bin
+    fi
+  else
+    ASAN_OPTIONS=detect_leaks=0 /tmp/perno_compress_asan_bin
+  fi
+  rm -f /tmp/perno_compress_asan_bin
+done
+'"""
+test-tsan = """sh -c '
+set -e
+TSAN_FLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  cat << "EOF" > /tmp/perno_compress_tsan_kgen_shim.c
+#include <stdlib.h>
+#include <sys/types.h>
+void *KGEN_CompilerRT_AlignedAlloc(ssize_t alignment, ssize_t size) {
+    size_t align = alignment < (ssize_t)sizeof(void *) ? sizeof(void *) : (size_t)alignment;
+    if ((align & (align - 1)) != 0) {
+        size_t p2 = sizeof(void *);
+        while (p2 < align) p2 <<= 1;
+        align = p2;
+    }
+    void *p = NULL;
+    size_t sz = size <= 0 ? 1 : (size_t)size;
+    if (posix_memalign(&p, align, sz) != 0) return NULL;
+    return p;
+}
+void KGEN_CompilerRT_AlignedFree(void *ptr) {
+    free(ptr);
+}
+EOF
+  clang -c -O1 -fsanitize=thread /tmp/perno_compress_tsan_kgen_shim.c -o /tmp/perno_compress_tsan_kgen_shim.o
+  TSAN_FLAGS="-Xlinker /tmp/perno_compress_tsan_kgen_shim.o"
+fi
+trap "rm -f /tmp/perno_compress_tsan_bin /tmp/perno_compress_tsan_kgen_shim.c /tmp/perno_compress_tsan_kgen_shim.o" EXIT
+for f in tests/test_sanitizers_lifecycle.mojo tests/test_client_layer_dst.mojo; do
+  if [ ! -f "$f" ]; then continue; fi
+  echo "=== TSan: $f ==="
+  mojo build --sanitize thread -O1 -D PERNO_SANITIZE_THREAD=1 -I . $TSAN_FLAGS "$f" -o /tmp/perno_compress_tsan_bin
+  if [ "$(uname -s)" = "Linux" ]; then
+    TSAN_SO="$(ldd /tmp/perno_compress_tsan_bin | grep -oE "/[^[:space:]]*tsan[^[:space:]]*" | head -n 1 || true)"
+    TSAN_PREFIX=""
+    if command -v setarch >/dev/null 2>&1 && setarch "$(uname -m)" -R true 2>/dev/null; then
+      TSAN_PREFIX="setarch $(uname -m) -R"
+    fi
+    if [ -n "$TSAN_SO" ] && [ -f "$TSAN_SO" ]; then
+      LD_PRELOAD="$TSAN_SO" TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" $TSAN_PREFIX /tmp/perno_compress_tsan_bin
+    else
+      TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" $TSAN_PREFIX /tmp/perno_compress_tsan_bin
+    fi
+  else
+    TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" /tmp/perno_compress_tsan_bin
+  fi
+  rm -f /tmp/perno_compress_tsan_bin
+done
+'"""
+test-mojoc = { cmd = "sh -c 'set -e; REPO_DIR=\"$(pwd)\"; TMP_DIR=\"/tmp/perno_compress_mojoc_user_test\"; rm -rf \"$TMP_DIR\"; mkdir -p \"$TMP_DIR/package\"; cp \"$REPO_DIR/package/perno_compress.mojoc\" \"$TMP_DIR/package/perno_compress.mojoc\"; cp \"$REPO_DIR/.pixi/envs/default/lib/mojo/perno_http.mojoc\" \"$TMP_DIR/package/perno_http.mojoc\"; cp \"$REPO_DIR/.pixi/envs/default/lib/mojo/perno_tls.mojoc\" \"$TMP_DIR/package/perno_tls.mojoc\"; cp \"$REPO_DIR/.pixi/envs/default/lib/mojo/perno.mojoc\" \"$TMP_DIR/package/perno.mojoc\"; cp \"$REPO_DIR/tests/test_mojoc_consumer.mojo\" \"$TMP_DIR/consumer.mojo\"; cd \"$TMP_DIR\"; mojo run --Werror -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\"; mojo build --Werror -O3 -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\" -o \"$TMP_DIR/consumer_bin\"; \"$TMP_DIR/consumer_bin\"; rm -rf \"$TMP_DIR\"'", depends-on = ["build-package"] }
