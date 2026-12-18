@@ -48,6 +48,7 @@ tests:
 about:
   homepage: https://github.com/IbarraSamuel/perno-http
   repository: https://github.com/IbarraSamuel/perno-http
+  documentation: https://github.com/IbarraSamuel/perno-http/tree/main/perno_ws
   license: Apache-2.0
   license_file: LICENSE
   summary: RFC 6455, RFC 7692 (permessage-deflate), and RFC 8441 (HTTP/2 Extended CONNECT) WebSocket engine and client for Perno-HTTP.

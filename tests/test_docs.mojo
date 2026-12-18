@@ -1,13 +1,17 @@
 """CI doc-snippet & example compiler (`pixi run test-docs`).
 
-Extracts every fenced `mojo` code block across `README.md` and `docs/*.md` and verifies:
+Extracts every fenced `mojo` code block and verifies:
   - Normal fenced `mojo` blocks compile cleanly via `mojo build --Werror`.
   - Blocks preceded by `<!-- doc-test: compile-fail -->` fail to compile cleanly.
   - Blocks preceded by `<!-- doc-test: fragment -->` are counted as syntax fragments.
-  - All runnable examples in `examples/*.mojo` compile cleanly via `mojo build --Werror`.
+
+Targets controlled via `PERNO_HTTP_DOCS_TARGET`:
+  - `core` (default): `README.md`, `docs/*.md`, and `examples/*.mojo` (`-I .`).
+  - `compress`: `perno_compress/README.md` (`-I . -I perno_compress`, run under `-e compress`).
+  - `ws`: `perno_ws/README.md` (`-I . -I perno_compress -I perno_ws`, run under `-e ws`).
 """
 
-from std.os import listdir, remove
+from std.os import getenv, listdir, remove
 from std.os.path import exists
 from std.subprocess import run
 from std.testing import assert_true
@@ -22,19 +26,21 @@ def _cleanup_file(path: String):
 
 
 def _compile_doc_block(
+    target: String,
+    include_flags: String,
     doc_path: String,
     block_idx: Int,
     code: String,
     expect_fail: Bool,
 ) raises:
-    var src_path = String(t"/tmp/perno_http_doc_{block_idx}.mojo")
-    var out_bin = String(t"/tmp/perno_http_doc_{block_idx}_bin")
+    var src_path = String(t"/tmp/perno_http_doc_{target}_{block_idx}.mojo")
+    var out_bin = String(t"/tmp/perno_http_doc_{target}_{block_idx}_bin")
     var marker = "__PERNO_HTTP_DOC_EXIT__:"
     try:
         with open(src_path, "w") as f:
             f.write(code)
         var cmd = String(
-            t"mojo build --Werror -O1 -I . {src_path} -o {out_bin}"
+            t"mojo build --Werror -O1 {include_flags} {src_path} -o {out_bin}"
             t" 2>&1; echo \"{marker}$?\""
         )
         var output = run(cmd)
@@ -102,16 +108,30 @@ def _compile_example(ex_path: String, ex_idx: Int) raises:
 
 
 def main() raises:
+    var target = getenv("PERNO_HTTP_DOCS_TARGET", "core")
     var md_files = List[String]()
-    if exists("README.md"):
-        md_files.append("README.md")
+    var include_flags = String("-I .")
+    var check_examples = False
 
-    var entries = listdir("docs")
-    for entry in entries:
-        if entry.endswith(".md"):
-            md_files.append(String("docs/", entry))
-
-    assert_true(len(md_files) >= 6, "expected README.md + >= 5 docs/*.md files")
+    if target == "core":
+        if exists("README.md"):
+            md_files.append("README.md")
+        var entries = listdir("docs")
+        for entry in entries:
+            if entry.endswith(".md"):
+                md_files.append(String("docs/", entry))
+        assert_true(
+            len(md_files) >= 6, "expected README.md + >= 5 docs/*.md files"
+        )
+        check_examples = True
+    elif target == "compress":
+        md_files.append("perno_compress/README.md")
+        include_flags = String("-I . -I perno_compress")
+    elif target == "ws":
+        md_files.append("perno_ws/README.md")
+        include_flags = String("-I . -I perno_compress -I perno_ws")
+    else:
+        raise Error(String("unknown PERNO_HTTP_DOCS_TARGET: ", target))
 
     var compiled_ok = 0
     var compile_fail_ok = 0
@@ -159,10 +179,24 @@ def main() raises:
                     if is_fragment:
                         fragments += 1
                     elif is_compile_fail:
-                        _compile_doc_block(doc_path, block_idx, buf, True)
+                        _compile_doc_block(
+                            target,
+                            include_flags,
+                            doc_path,
+                            block_idx,
+                            buf,
+                            True,
+                        )
                         compile_fail_ok += 1
                     else:
-                        _compile_doc_block(doc_path, block_idx, buf, False)
+                        _compile_doc_block(
+                            target,
+                            include_flags,
+                            doc_path,
+                            block_idx,
+                            buf,
+                            False,
+                        )
                         compiled_ok += 1
                 else:
                     buf += line
@@ -173,27 +207,41 @@ def main() raises:
             String(t"unclosed ```mojo fence in {doc_path}"),
         )
 
-    var ex_entries = listdir("examples")
     var examples_ok = 0
-    for entry in ex_entries:
-        if entry.endswith(".mojo"):
-            examples_ok += 1
-            _compile_example(String("examples/", entry), examples_ok)
+    if check_examples:
+        var ex_entries = listdir("examples")
+        for entry in ex_entries:
+            if entry.endswith(".mojo"):
+                examples_ok += 1
+                _compile_example(String("examples/", entry), examples_ok)
 
-    assert_true(
-        compiled_ok >= 7,
-        String(t"expected >= 7 compiled doc blocks, got {compiled_ok}"),
-    )
-    assert_true(
-        compile_fail_ok >= 6,
-        String(t"expected >= 6 compile-fail doc blocks, got {compile_fail_ok}"),
-    )
-    assert_true(
-        examples_ok >= 5,
-        String(t"expected >= 5 examples/*.mojo, got {examples_ok}"),
-    )
+        assert_true(
+            compiled_ok >= 7,
+            String(t"expected >= 7 compiled doc blocks, got {compiled_ok}"),
+        )
+        assert_true(
+            compile_fail_ok >= 6,
+            String(
+                t"expected >= 6 compile-fail doc blocks, got {compile_fail_ok}"
+            ),
+        )
+        assert_true(
+            examples_ok >= 5,
+            String(t"expected >= 5 examples/*.mojo, got {examples_ok}"),
+        )
+    else:
+        assert_true(
+            compiled_ok >= 1,
+            String(
+                t"expected >= 1 compiled doc block for target={target}, got"
+                t" {compiled_ok}"
+            ),
+        )
+
     print(
-        "test_docs OK: compiled=",
+        "test_docs OK: target=",
+        target,
+        "compiled=",
         compiled_ok,
         "compile_fail=",
         compile_fail_ok,

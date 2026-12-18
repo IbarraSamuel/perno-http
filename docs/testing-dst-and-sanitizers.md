@@ -57,14 +57,16 @@ pixi run test-alloc-spy
 ## 3. Sanitizers, Interop & Consumer Gates
 
 ```bash
-pixi run test-asan          # ASan + UBSan (+ LSan leak detection on Linux) across 11 suites
+pixi run test-asan          # ASan + UBSan (+ LSan leak detection on Linux) across 12 suites
 pixi run test-tsan          # TSan multi-shard serve_all_shards, client pools & H2 split fibers
 pixi run test-interop       # Live curl (--http1.1, --http2, --http2-prior-knowledge) & h2spec
-pixi run test-compile-fail  # 12 Linear Closing* / LinearBody / BodySender / Send / Tier-1 guards
+pixi run test-compile-fail  # 13 Linear Closing* / LinearBody / BodySender / CookieJar / Send / Tier-1 guards
 pixi run test-docs          # Compiles README.md, docs/*.md snippets & examples/*.mojo (--Werror)
 pixi run test-cross         # Cross-target LLVM/ASM IR (x86_64 & aarch64)
 pixi run test-mojoc         # Isolated precompiled .mojoc consumer + alloc_spy == 0
 pixi run test-pixi-build    # Fresh temp pixi-build-mojo consumer workspace
+pixi run -e compress test-compress-docs # Compiles perno_compress/README.md snippets (--Werror)
+pixi run -e ws test-ws-docs             # Compiles perno_ws/README.md snippets (--Werror)
 ```
 
 Under Linux Docker seccomp environments where `io_uring_setup` returns `EPERM` (`LD-3`), setting `PERNO_ALLOW_EPOLL_FALLBACK=1` runs the full suite over `EpollProactor`.

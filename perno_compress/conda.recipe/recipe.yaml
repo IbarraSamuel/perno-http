@@ -61,6 +61,7 @@ tests:
 about:
   homepage: https://github.com/IbarraSamuel/perno-http
   repository: https://github.com/IbarraSamuel/perno-http
+  documentation: https://github.com/IbarraSamuel/perno-http/tree/main/perno_compress
   license: Apache-2.0
   license_file: LICENSE
   summary: Optional HTTP & WebSocket compression package for Perno-HTTP (DEFLATE/gzip/zlib, RFC 7692 sync-flush, Zstd, Brotli, DecompressionClientLayer).

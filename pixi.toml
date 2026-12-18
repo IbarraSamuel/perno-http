@@ -8,11 +8,12 @@ preview = ["pixi-build"]
 [package]
 name = "perno-http"
 version = "0.2.0"
-description = "High-performance HTTP/1.1 and HTTP/2 protocol engine (Sans-I/O codecs, Server, and pooled Client) in Mojo built on Perno and Perno-TLS."
+description = "Zero-allocation HTTP/1.1 & HTTP/2 multi-shard server, pooled client & Sans-I/O SIMD protocol engine in Mojo."
 license = "Apache-2.0"
 license-file = "LICENSE"
 homepage = "https://github.com/IbarraSamuel/perno-http"
 repository = "https://github.com/IbarraSamuel/perno-http"
+documentation = "https://github.com/IbarraSamuel/perno-http/tree/main/docs"
 readme = "README.md"
 
 [package.build]
@@ -104,7 +105,8 @@ test-compress-zstd-brotli = { cmd = "mojo run --Werror -I . -I .. tests/test_zst
 test-compress-client-layer = { cmd = "mojo run --Werror -I . -I .. tests/test_client_layer_dst.mojo", cwd = "perno_compress" }
 test-compress-lifecycle = { cmd = "mojo run --Werror -I . -I .. tests/test_sanitizers_lifecycle.mojo", cwd = "perno_compress" }
 test-compress-alloc-spy = { cmd = "sh -c 'set -e; mojo build --Werror -O2 -I . -I .. tests/test_alloc_spy_compress.mojo -o /tmp/perno_compress_test_alloc_spy && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_compress_alloc_spy.dylib /tmp/perno_compress_test_alloc_spy; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_compress_alloc_spy.so /tmp/perno_compress_test_alloc_spy; fi && rm -f /tmp/perno_compress_test_alloc_spy'", cwd = "perno_compress", depends-on = ["build-compress-alloc-spy"] }
-test-compress = { depends-on = ["test-compress-prelude", "test-compress-deflate", "test-compress-zstd-brotli", "test-compress-client-layer", "test-compress-lifecycle", "test-compress-alloc-spy"] }
+test-compress-docs = "sh -c 'PERNO_HTTP_DOCS_TARGET=compress mojo run --Werror -I . tests/test_docs.mojo'"
+test-compress = { depends-on = ["test-compress-prelude", "test-compress-docs", "test-compress-deflate", "test-compress-zstd-brotli", "test-compress-client-layer", "test-compress-lifecycle", "test-compress-alloc-spy"] }
 test-compress-asan = { cmd = """sh -c '
 set -e
 ASAN_FLAGS=""
@@ -279,7 +281,8 @@ test "$count" -le 35
 test-ws-codec = { cmd = "mojo run --Werror -I . -I ../perno_compress -I .. tests/test_ws_codec_and_deflate.mojo", cwd = "perno_ws" }
 test-ws-session = { cmd = "mojo run --Werror -I . -I ../perno_compress -I .. tests/test_ws_session_heartbeat_client.mojo", cwd = "perno_ws" }
 test-ws-alloc-spy = { cmd = "sh -c 'set -e; mojo build --Werror -O2 -I . -I ../perno_compress -I .. tests/test_ws_alloc_spy.mojo -o /tmp/perno_ws_test_alloc_spy && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_ws_alloc_spy.dylib /tmp/perno_ws_test_alloc_spy; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_ws_alloc_spy.so /tmp/perno_ws_test_alloc_spy; fi && rm -f /tmp/perno_ws_test_alloc_spy'", cwd = "perno_ws", depends-on = ["build-ws-alloc-spy"] }
-test-ws = { depends-on = ["test-ws-prelude", "test-ws-codec", "test-ws-session", "test-ws-alloc-spy"] }
+test-ws-docs = "sh -c 'PERNO_HTTP_DOCS_TARGET=ws mojo run --Werror -I . tests/test_docs.mojo'"
+test-ws = { depends-on = ["test-ws-prelude", "test-ws-docs", "test-ws-codec", "test-ws-session", "test-ws-alloc-spy"] }
 test-ws-asan = { cmd = """sh -c '
 set -e
 ASAN_FLAGS=""

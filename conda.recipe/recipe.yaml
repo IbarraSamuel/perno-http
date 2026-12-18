@@ -50,9 +50,10 @@ tests:
 about:
   homepage: https://github.com/IbarraSamuel/perno-http
   repository: https://github.com/IbarraSamuel/perno-http
+  documentation: https://github.com/IbarraSamuel/perno-http/tree/main/docs
   license: Apache-2.0
   license_file: LICENSE
-  summary: High-performance HTTP/1.1 and HTTP/2 protocol engine in Mojo built on Perno and Perno-TLS.
+  summary: Zero-allocation HTTP/1.1 & HTTP/2 multi-shard server, pooled client & Sans-I/O SIMD protocol engine in Mojo.
 
 extra:
   maintainers:

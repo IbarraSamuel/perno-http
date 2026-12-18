@@ -15,7 +15,7 @@
 - **Tier 2 (`perno_http.spi`)**: Sans-I/O SIMD codecs (`H1Parser`, `H1Encoder`,
   `HpackDecoder`, `HpackEncoder`, `H2Codec`, `H2FrameHeader`, SIMD scanners).
 - **Tier 3 (`perno_http.experimental`)**: Evolving runtime/diagnostic previews.
-- **Internal (`perno_http._compat`)**: Isolated Mojo nightly compatibility shims.
+- **Internal (`perno_http._compat`)**: Isolated Mojo 1.3.0 compatibility shims.
 """
 
 from perno_http._compat import PERNO_HTTP_VERSION

@@ -1,8 +1,8 @@
 # Getting Started with Perno-HTTP
 
-**Perno-HTTP** (`perno_http`) provides zero-allocation HTTP/1.1 and HTTP/2 protocol engines (Sans-I/O SIMD codecs, RFC 8441 Extended CONNECT, RFC 6265 `CookieJar`, Sans-I/O Multipart, RFC 9110/6265 wire helpers, `HttpServer`, and pooled `HttpClient`) on top of [`perno`](https://github.com/IbarraSamuel/perno) (`d839428eb5e2684244b9b1ed4fa287af25576ca0`) and [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`cac2fa978261487ae4610eb13d381228838d7d36`).
+**Perno-HTTP** (`perno_http`) provides zero-allocation HTTP/1.1 and HTTP/2 protocol engines (Sans-I/O SIMD codecs, RFC 8441 Extended CONNECT, RFC 6265 `CookieJar`, Sans-I/O Multipart, RFC 9110/6265 wire helpers, `HttpServer`, and pooled `HttpClient`) on top of [`perno`](https://github.com/IbarraSamuel/perno) and [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (see [Compatibility](compatibility.md) for exact upstream pins).
 
-> **Related Guides:** [README](../README.md) · [Architecture](architecture.md) · [Server](server.md) · [Client](client.md) · [Security](security-and-smuggling.md) · [Testing & DST](testing-dst-and-sanitizers.md) · [Compatibility](compatibility.md)
+> **Related Guides:** [README](../README.md) · [Architecture](architecture.md) · [Server](server.md) · [Client](client.md) · [Security](security-and-smuggling.md) · [Testing & DST](testing-dst-and-sanitizers.md) · [Benchmarks](benchmarks.md) · [Compatibility](compatibility.md)
 
 ---
 
@@ -13,17 +13,17 @@ Pin Mojo to the exact tested release **`==1.3.0`** (no version ranges):
 ```toml
 [workspace]
 name = "my-http-service"
-version = "0.2.0"
+version = "0.1.0"
 channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "<commit-sha>" }
+perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0" }
 # Optional opt-in sibling packages (never pulled by core perno-http):
-# perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", rev = "<commit-sha>", subdirectory = "perno_compress" }
-# perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", rev = "<commit-sha>", subdirectory = "perno_ws" }
+# perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0", subdirectory = "perno_compress" }
+# perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0", subdirectory = "perno_ws" }
 ```
 
 `pixi install` compiles `perno_http.mojoc`, `perno_tls.mojoc`, and `perno.mojoc`, and resolves OpenSSL 3.x (`openssl >=3.0,<4`) and `ca-certificates` automatically. Core `perno-http` never pulls `zstd` or `libbrotli*`; see [`perno_compress/README.md`](../perno_compress/README.md) and [`perno_ws/README.md`](../perno_ws/README.md) when opting into compression or WebSockets.

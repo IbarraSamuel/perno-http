@@ -29,7 +29,7 @@
 
 ## 3. Compile-Time Linear & Tier-1 Isolation Guarantees
 
-Every `Closing*` guard and `LinearBody` is `not Deinitable`, `BodySender` is `not Copyable`, and `Extensions.insert` requires `T: Send & Deinitable` (`pixi run test-compile-fail` verifies `12` compile-fail guards).
+Every `Closing*` guard and `LinearBody` is `not Deinitable`, `BodySender` is `not Copyable`, `CookieJar` is `!Send`, and `Extensions.insert` requires `T: Send & Deinitable` (`pixi run test-compile-fail` verifies `13` compile-fail guards).
 
 ### Dropping `ClosingHttpConnection`
 

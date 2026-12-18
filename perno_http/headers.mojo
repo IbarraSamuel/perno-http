@@ -96,7 +96,7 @@ def validate_header_value(value: Span[UInt8, _]) raises HttpError:
 
 
 # ===-----------------------------------------------------------------------===#
-# HeaderId (~64 Common Interned Lowercase Header Tags)
+# HeaderId (75 Common Interned Lowercase Header Tags)
 # ===-----------------------------------------------------------------------===#
 
 

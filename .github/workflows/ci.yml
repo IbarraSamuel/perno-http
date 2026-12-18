@@ -5,7 +5,7 @@ on:
     branches: [main, "feat/**", "fix/**", "ci/**"]
   pull_request:
   schedule:
-    # Weekly Mojo nightly ABI/stdlib drift check (Monday 06:00 UTC)
+    # Weekly Mojo 1.3.0 ABI/stdlib drift check (Monday 06:00 UTC)
     - cron: "0 6 * * 1"
   workflow_dispatch:
 
@@ -335,7 +335,7 @@ jobs:
           gzip --version | head -n 1
           brotli --version
 
-      - name: perno_compress — prelude, DEFLATE/RFC 7692, Zstd/Brotli FFI & CLI interop, bomb guards, client layer, alloc_spy == 0
+      - name: perno_compress — prelude, docs, DEFLATE/RFC 7692, Zstd/Brotli FFI & CLI interop, bomb guards, client layer, alloc_spy == 0
         run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-compress" pixi run -e compress test-compress
 
       - name: perno_compress — precompiled .mojoc isolated consumer
@@ -344,7 +344,7 @@ jobs:
       - name: perno_compress — local pixi-build-mojo consumer
         run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-compress-pixi-build" pixi run -e compress test-compress-pixi-build
 
-      - name: perno_ws — prelude, RFC 6455/7692 codec, H1 & RFC 8441 H2 TLS 1.3 ALPN h2, WsHeartbeat DST, alloc_spy == 0
+      - name: perno_ws — prelude, docs, RFC 6455/7692 codec, H1 & RFC 8441 H2 TLS 1.3 ALPN h2, WsHeartbeat DST, alloc_spy == 0
         run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-ws" pixi run -e ws test-ws
 
       - name: perno_ws — precompiled .mojoc isolated consumer

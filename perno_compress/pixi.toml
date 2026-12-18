@@ -13,6 +13,8 @@ description = "Optional HTTP & WebSocket compression package for Perno-HTTP (pur
 license = "Apache-2.0"
 homepage = "https://github.com/IbarraSamuel/perno-http"
 repository = "https://github.com/IbarraSamuel/perno-http"
+documentation = "https://github.com/IbarraSamuel/perno-http/tree/main/perno_compress"
+readme = "README.md"
 
 [package.build]
 backend = { name = "pixi-build-mojo", version = ">=0.2.10,<1" }

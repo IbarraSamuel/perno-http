@@ -14,7 +14,7 @@
 - **Tier 2 (`perno_compress.spi`)**: Low-level RFC 7692 `RawDeflateStreamEncoder`
   / `RawDeflateStreamDecoder`, checksums (`crc32`, `adler32`), and native FFI
   library handles (`ZstdLib`, `BrotliLib`) for `perno_ws` and sanitizer harnesses.
-- **Internal (`perno_compress._compat`)**: Isolated Mojo nightly shims.
+- **Internal (`perno_compress._compat`)**: Isolated Mojo 1.3.0 compatibility shims.
 """
 
 from perno_compress._compat import PERNO_COMPRESS_VERSION
