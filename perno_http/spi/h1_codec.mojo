@@ -978,7 +978,7 @@ struct H1Parser(Defaultable, Deinitable, Movable):
         mut buf: BytesMut,
         head_len: Int,
         mut out_headers: HeaderMap,
-    ) raises HttpError -> H1Head:
+    ) raises HttpError:
         """Fast-path complete-head parse using `BytesMut.split_to_batch` (1 atomic RMW).
 
         Reserves a batched slice budget on the slab block once, validates every
@@ -1114,7 +1114,7 @@ struct H1Parser(Defaultable, Deinitable, Movable):
             if line_len == 0:
                 self._finalize_headers()
                 _ = batch^
-                return self._head.copy()
+                return
 
             if self._header_count + 1 > self.limits.max_header_count:
                 raise HttpError.simple(
@@ -1171,32 +1171,25 @@ struct H1Parser(Defaultable, Deinitable, Movable):
             HttpErrorCode.INCOMPLETE, "unexpected end of HTTP header block"
         )
 
-    def parse_head(
+    def _parse_head_into_self(
         mut self,
         mut buf: BytesMut,
         mut out_headers: HeaderMap,
         is_eof: Bool = False,
-    ) raises HttpError -> Optional[H1Head]:
-        """Incrementally parses start-line + headers from `buf` into `out_headers`.
-
-        Returns `None` when more bytes are needed (`buf` retains unconsumed
-        partial data). On clean EOF before any bytes of a new message arrive,
-        returns `None` (caller checks `is_eof and len(buf) == 0`).
-        """
+    ) raises HttpError -> Bool:
         if self._state >= _STATE_BODY_NONE:
-            return Optional(self._head.copy())
+            return True
 
         if self._state == _STATE_START_LINE:
             if len(buf) == 0:
-                return None
+                return False
             if self.limits.strict_crlf and len(buf) >= 4:
                 var head_end = find_crlf_crlf(buf.as_span())
                 if head_end >= 0:
-                    return Optional(
-                        self._parse_head_batch(buf, head_end + 4, out_headers)
-                    )
+                    self._parse_head_batch(buf, head_end + 4, out_headers)
+                    return True
             if not self._parse_start_line(buf, is_eof):
-                return None
+                return False
 
         while self._state == _STATE_HEADERS:
             var sp = buf.as_span()
@@ -1215,7 +1208,7 @@ struct H1Parser(Defaultable, Deinitable, Movable):
             var line_len = line_info[0]
             var eol_len = line_info[1]
             if line_len < 0:
-                return None
+                return False
 
             self._header_bytes += line_len + eol_len
             if self._header_bytes > self.limits.max_header_bytes:
@@ -1227,7 +1220,7 @@ struct H1Parser(Defaultable, Deinitable, Movable):
             if line_len == 0:
                 buf.advance(eol_len)
                 self._finalize_headers()
-                return Optional(self._head.copy())
+                return True
 
             if self._header_count + 1 > self.limits.max_header_count:
                 raise HttpError.simple(
@@ -1282,6 +1275,23 @@ struct H1Parser(Defaultable, Deinitable, Movable):
                     HeaderId.CUSTOM, name_bytes^, val_bytes^
                 )
 
+        return False
+
+    @inline(.always)
+    def parse_head(
+        mut self,
+        mut buf: BytesMut,
+        mut out_headers: HeaderMap,
+        is_eof: Bool = False,
+    ) raises HttpError -> Optional[H1Head]:
+        """Incrementally parses start-line + headers from `buf` into `out_headers`.
+
+        Returns `None` when more bytes are needed (`buf` retains unconsumed
+        partial data). On clean EOF before any bytes of a new message arrive,
+        returns `None` (caller checks `is_eof and len(buf) == 0`).
+        """
+        if self._parse_head_into_self(buf, out_headers, is_eof=is_eof):
+            return Optional(self._head.copy())
         return None
 
     @inline(.always)

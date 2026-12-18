@@ -1,6 +1,6 @@
 # Perno-HTTP
 
-**Perno-HTTP** (`perno_http`) is a production-ready, high-performance **HTTP/1.1 and HTTP/2 protocol engine** for Mojo built on [**Perno**](https://github.com/IbarraSamuel/perno) (`f5f8a81c06da0c534202d2e49bf2502c3ac63f48`) and [**Perno-TLS**](https://github.com/IbarraSamuel/perno-tls) (`f2f3fe24c94242913fb7079f05be439078c155a5`), targeting exact Mojo nightly **`==1.3.0.dev2026120805`**.
+**Perno-HTTP** (`perno_http`) is a production-ready, high-performance **HTTP/1.1 and HTTP/2 protocol engine** for Mojo built on [**Perno**](https://github.com/IbarraSamuel/perno) (`d839428eb5e2684244b9b1ed4fa287af25576ca0`) and [**Perno-TLS**](https://github.com/IbarraSamuel/perno-tls) (`cac2fa978261487ae4610eb13d381228838d7d36`), targeting exact Mojo **`==1.3.0`**.
 
 - **Zero steady-state heap allocations (`alloc_spy == 0`):** Compact message types (`Request <= 1152 B`, `Response <= 1024 B`, `Body <= 256 B`, `HeaderMap <= 800 B` with `12` `MaybeUninit` inline slots and `75` interned `HeaderId` tags, `Extensions == 8 B` empty), `ConnReadSlab` (`BytesMut.writable_spare_span`/`commit_written`/`reclaim_if_unique`), batched-refcount H1 head parsing (`BytesMut.split_to_batch` — 1 atomic RMW/request), `ConnWriteBuf`, O(1) `H2StreamIndexMap`, and recycled HPACK scratch buffers.
 - **SIMD Sans-I/O Codecs, Multipart & RFC Wire Helpers (`perno_http.spi`):** Delegates core scans to `perno.bytes` SIMD (`memchr`, `find_crlf`, `find_crlf_crlf`, `find_subslice`, `ascii_to_lower`) plus `pack_bits`/`ctz` `find_cr_or_lf` and `scan_header_name_end`, full RFC 7541 HPACK + RFC 9113 HTTP/2 + RFC 8441 Extended CONNECT codecs, Sans-I/O `MultipartParser` + streaming `MultipartForm` upload encoder, RFC 6265 `CookieJar`, and shared RFC 9110/6265 wire helpers (`parse_http_date`, `format_imf_fixdate`, `Range`, `ETag`, `Accept-Encoding`/`MediaType`, `Cookie`/`SameSite`, `percent_decode_span`, `QueryPairIter`, `validate_header_value`).
@@ -20,24 +20,24 @@
 | **Tier 1** *(Application Prelude)* | `perno_http` | `HttpServer`, `ClosingHttpConnection`, `ServerConfig`, `H2SettingsConfig`, `LimitsConfig`, `MakeService`, `SharedMakeService`, `LayeredMakeService`, `http_service_fn`, `HttpClient`, `ClosingClient`, `ClientConfig`, `ClientBuilder`, `ClientConnection`, `Request`, `Response`, `Body`, `BodyChannel`, `BodyStream`, `BodyEvent`, `LinearBody`, `HeaderMap`, `HeaderId`, `Uri`, `Method`, `StatusCode`, `Version`, `Extensions`, `ArcConnectionInfo`, `DateCache`, `UpgradedIo`, `ClosingUpgradedIo`, `HttpError` (`55` symbols, `<= 55` gated) | Zero vtables, linear `Closing*` guards, `alloc_spy == 0` steady-state |
 | **Tier 2** *(Systems Interface)* | `perno_http.spi` | `H1Parser`, `H1Encoder`, `H1Head`, `H1Limits`, `H2Codec`, `H2Config`, `H2FrameHeader`, `H2ExtendedConnectProtocol`, `H2StreamIo`, `H2ClientConn`, `H1ClientConn`, `HpackDecoder`, `HpackEncoder`, `HpackDynamicTable`, `BodySender`, `NoopUpgradeHandler`, `CookieJar`, `CookieJarConfig`, `MultipartParser`, `MultipartLimits`, `MultipartForm`, `MultipartPart`, `HTTP_DEFAULT_FIBER_STACK_BYTES`, SIMD scanners, and RFC 9110/6265 wire helpers (`parse_http_date`, `format_imf_fixdate`, `parse_byte_range`, `etag_*`, `parse_accept_encoding`, `parse_media_type`, `Cookie`, `percent_decode_span`, `QueryPairIter`, `validate_header_value`) | Sans-I/O SIMD codecs, RFC 8441 H2 Extended CONNECT, RFC 6265 `CookieJar`, Sans-I/O Multipart & RFC wire helpers |
 | **Tier 3** *(Experimental)* | `perno_http.experimental` | `HttpRuntimeStats` | Opt-in shard-local diagnostic counters |
-| **Internal** | `perno_http._compat` | `PERNO_HTTP_VERSION`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT` | Isolated Mojo nightly compiler shims |
+| **Internal** | `perno_http._compat` | `PERNO_HTTP_VERSION`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT` | Isolated Mojo compiler/stdlib shims |
 
 ---
 
 ## Installation (`pixi-build-mojo`)
 
-Add `perno-http` to your `pixi.toml` directly from GitHub (`mojo ==1.3.0.dev2026120805` exact pin):
+Add `perno-http` to your `pixi.toml` directly from GitHub (`mojo ==1.3.0` exact pin):
 
 ```toml
 [workspace]
 name = "my-http-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "<commit-sha>" }
 # Optional sibling packages (opt-in — core perno-http never pulls zstd/libbrotli*):
 # perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", rev = "<commit-sha>", subdirectory = "perno_compress" }
@@ -104,7 +104,7 @@ def main():
 | **[Security & Smuggling Defenses](docs/security-and-smuggling.md)** | RFC 9110/9112/9113 smuggling & URI/Host/HPACK rules, CVE-2023-44487 & CVE-2024-27316 guards, `H1ServerBodyLease` UAF safety, and compile-time linear/Tier-1 safety recipes. |
 | **[Testing, DST & Sanitizers](docs/testing-dst-and-sanitizers.md)** | `SimProactor` DST, `alloc_spy == 0`, ASan/LSan, TSan, live `curl` & `h2spec` interop, `LD-3` seccomp `epoll`, and `.mojoc` gates. |
 | **[Benchmarks](docs/benchmarks.md)** | Comparative methodology & reproduction commands (`bench/BENCHMARK_REPORT.md`). |
-| **[Compatibility & Packaging](docs/compatibility.md)** | Platform matrix, exact `==1.3.0.dev2026120805` pin policy, stability contract, and 3-step `rattler-build`. |
+| **[Compatibility & Packaging](docs/compatibility.md)** | Platform matrix, exact `==1.3.0` pin policy, stability contract, and 3-step `rattler-build`. |
 
 ---
 

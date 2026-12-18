@@ -1,7 +1,7 @@
 [workspace]
 name = "perno-http"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
@@ -24,20 +24,20 @@ path = "perno_http"
 extra-args = ["--Werror"]
 
 [package.host-dependencies]
-mojo-compiler = "==1.3.0.dev2026120805"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "f5f8a81c06da0c534202d2e49bf2502c3ac63f48" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "f2f3fe24c94242913fb7079f05be439078c155a5" }
+mojo-compiler = "==1.3.0"
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "d839428eb5e2684244b9b1ed4fa287af25576ca0" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "cac2fa978261487ae4610eb13d381228838d7d36" }
 
 [package.run-dependencies]
 openssl = ">=3.0,<4"
 ca-certificates = "*"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "f5f8a81c06da0c534202d2e49bf2502c3ac63f48" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "f2f3fe24c94242913fb7079f05be439078c155a5" }
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "d839428eb5e2684244b9b1ed4fa287af25576ca0" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "cac2fa978261487ae4610eb13d381228838d7d36" }
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "f5f8a81c06da0c534202d2e49bf2502c3ac63f48" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "f2f3fe24c94242913fb7079f05be439078c155a5" }
+mojo = "==1.3.0"
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "d839428eb5e2684244b9b1ed4fa287af25576ca0" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "cac2fa978261487ae4610eb13d381228838d7d36" }
 
 [feature.bench.dependencies]
 go = ">=1.23"
@@ -193,12 +193,12 @@ cat <<EOF > "$TMP_DIR/pixi.toml"
 [workspace]
 name = "perno-compress-pixi-build-consumer"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 perno-compress = { path = "$REPO_DIR/perno_compress" }
 EOF
 
@@ -368,12 +368,12 @@ cat <<EOF > "$TMP_DIR/pixi.toml"
 [workspace]
 name = "perno-ws-pixi-build-consumer"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 perno-ws = { path = "$REPO_DIR/perno_ws" }
 EOF
 
@@ -585,12 +585,12 @@ cat <<EOF > "$TMP_DIR/pixi.toml"
 [workspace]
 name = "perno-http-pixi-build-consumer"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 perno-http = { path = "$REPO_DIR" }
 EOF
 

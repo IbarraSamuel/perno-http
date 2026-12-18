@@ -18,7 +18,7 @@
 ## 2. Reproduction Commands
 
 ```bash
-# Install isolated benchmark environment (Mojo ==1.3.0.dev2026120805)
+# Install isolated benchmark environment (Mojo ==1.3.0)
 pixi install --frozen -e bench
 
 # 1. SIMD HTTP/1.1 parser microbenchmark (GB/s vs httparse & picohttpparser)
@@ -38,7 +38,7 @@ pixi run -e bench bench-all
 
 ## 3. Baseline Highlights (Apple M1, macOS, `-O3` / `--release`)
 
-Baseline reference snapshot measured on `Mojo 1.3.0.dev2026120718`, `rustc 1.100.1`, `go 1.27.4`, `clang 21.0.0`, and `OpenSSL 3.6.5` (full tables and exact commands in [`bench/BENCHMARK_REPORT.md`](../bench/BENCHMARK_REPORT.md); run `pixi run -e bench bench-all` on current `Mojo 1.3.0.dev2026120805` to measure post-optimization gains):
+Baseline reference snapshot measured on `Mojo 1.3.0.dev2026120718`, `rustc 1.100.1`, `go 1.27.4`, `clang 21.0.0`, and `OpenSSL 3.6.5` (full tables and exact commands in [`bench/BENCHMARK_REPORT.md`](../bench/BENCHMARK_REPORT.md); run `pixi run -e bench bench-all` on current `Mojo 1.3.0` to measure post-optimization gains):
 
 | Workload | `perno-http` (`-O3`) | Rust (`hyper` / `actix`) | Go (`fasthttp` / `net/http`) | C (`nghttp2` / `picohttpparser`) |
 | :--- | :---: | :---: | :---: | :---: |

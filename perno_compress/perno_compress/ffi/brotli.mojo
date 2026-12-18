@@ -276,15 +276,14 @@ struct _BrotliArena(Deinitable, not Movable):
                         j += 1
                     self._free_count -= 1
 
-                var hdr_ptr = MutPointer[Int, MutUntrackedOrigin](
-                    unsafe_from_address=self._slab_start + off
-                )
+                var slab_base = self._slab.unsafe_ptr().unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                var hdr_ptr = slab_base.unsafe_offset(off).unsafe_bitcast[Int]()
                 hdr_ptr[] = total
                 self._slab_live += 1
                 return Optional(
-                    _BrotliOpaque(
-                        unsafe_from_address=self._slab_start + off + 16
-                    )
+                    slab_base.unsafe_offset(off + 16).unsafe_bitcast[NoneType]()
                 )
 
         # Graceful fallback to std.memory.alloc for oversized windows / high quality.
@@ -299,12 +298,14 @@ struct _BrotliArena(Deinitable, not Movable):
             return
         var addr = Int(ptr)
         if addr >= self._slab_start + 16 and addr < self._slab_end:
-            var hdr_addr = addr - 16
-            var hdr_ptr = MutPointer[Int, MutUntrackedOrigin](
-                unsafe_from_address=hdr_addr
+            var off = addr - 16 - self._slab_start
+            var hdr_ptr = (
+                self._slab.unsafe_ptr()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_offset(off)
+                .unsafe_bitcast[Int]()
             )
             var total = hdr_ptr[]
-            var off = hdr_addr - self._slab_start
             self._slab_live -= 1
 
             # Fast path: all slab allocations freed -> reset to single full interval.
@@ -417,7 +418,7 @@ def _shared_brotli_lock_slot() -> (
     MutPointer[Atomic[UInt64], MutUntrackedOrigin]
 ):
     var raw = Pointer[UInt64, MutUntrackedOrigin](
-        _mlir_value=__mlir_op.`pop.global_alloc`[
+        kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_compress_brotli_lock"](),
             count=Int(1).__mlir_index__(),
             _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
@@ -431,7 +432,7 @@ def _shared_brotli_lock_slot() -> (
 @inline(.never)
 def _shared_brotli_ptr_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
     var raw = Pointer[UInt64, MutUntrackedOrigin](
-        _mlir_value=__mlir_op.`pop.global_alloc`[
+        kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_compress_brotli_ptr"](),
             count=Int(1).__mlir_index__(),
             _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,

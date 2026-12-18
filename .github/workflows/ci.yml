@@ -711,11 +711,11 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno" dist-conda
           git clone https://github.com/IbarraSamuel/perno.git "$RUNNER_TEMP/_perno"
-          git -C "$RUNNER_TEMP/_perno" checkout f5f8a81c06da0c534202d2e49bf2502c3ac63f48
+          git -C "$RUNNER_TEMP/_perno" checkout d839428eb5e2684244b9b1ed4fa287af25576ca0
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno/conda.recipe/recipe.yaml" \
-              -c https://conda.modular.com/max-nightly \
+              -c https://conda.modular.com/max \
               -c conda-forge \
               --output-dir dist-conda
 
@@ -723,12 +723,12 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno_tls"
           git clone https://github.com/IbarraSamuel/perno-tls.git "$RUNNER_TEMP/_perno_tls"
-          git -C "$RUNNER_TEMP/_perno_tls" checkout f2f3fe24c94242913fb7079f05be439078c155a5
+          git -C "$RUNNER_TEMP/_perno_tls" checkout cac2fa978261487ae4610eb13d381228838d7d36
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-tls" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno_tls/conda.recipe/recipe.yaml" \
               -c ./dist-conda \
-              -c https://conda.modular.com/max-nightly \
+              -c https://conda.modular.com/max \
               -c conda-forge \
               --output-dir dist-conda
 
@@ -738,7 +738,7 @@ jobs:
             pixi exec rattler-build build \
               --recipe conda.recipe/recipe.yaml \
               -c ./dist-conda \
-              -c https://conda.modular.com/max-nightly \
+              -c https://conda.modular.com/max \
               -c conda-forge \
               --output-dir dist-conda
 
@@ -748,7 +748,7 @@ jobs:
             pixi exec rattler-build build \
               --recipe perno_compress/conda.recipe/recipe.yaml \
               -c ./dist-conda \
-              -c https://conda.modular.com/max-nightly \
+              -c https://conda.modular.com/max \
               -c conda-forge \
               --output-dir dist-conda
 
@@ -758,7 +758,7 @@ jobs:
             pixi exec rattler-build build \
               --recipe perno_ws/conda.recipe/recipe.yaml \
               -c ./dist-conda \
-              -c https://conda.modular.com/max-nightly \
+              -c https://conda.modular.com/max \
               -c conda-forge \
               --output-dir dist-conda
 
@@ -801,7 +801,7 @@ jobs:
           import json, sys
 
           http_deps = json.load(open(sys.argv[1])).get("depends", [])
-          assert any(d.startswith("mojo-compiler ==1.3.0.dev2026120805") for d in http_deps), f"missing mojo-compiler in {http_deps}"
+          assert any((d == "mojo-compiler ==1.3.0" or d.startswith("mojo-compiler ==1.3.0 ")) and ".dev" not in d for d in http_deps), f"missing mojo-compiler ==1.3.0 in {http_deps}"
           assert any(d.startswith("perno >=0.2.0,<0.3") for d in http_deps), f"missing perno >=0.2.0,<0.3 in {http_deps}"
           assert any(d.startswith("perno-tls >=0.2.0,<0.3") for d in http_deps), f"missing perno-tls >=0.2.0,<0.3 in {http_deps}"
           assert any(d.startswith("openssl >=3.0,<4") for d in http_deps), f"missing openssl >=3.0,<4 in {http_deps}"
@@ -811,7 +811,7 @@ jobs:
           print("Verified core perno-http runtime deps (zero leakage):", http_deps)
 
           comp_deps = json.load(open(sys.argv[2])).get("depends", [])
-          assert any(d.startswith("mojo-compiler ==1.3.0.dev2026120805") for d in comp_deps), f"missing mojo-compiler in {comp_deps}"
+          assert any((d == "mojo-compiler ==1.3.0" or d.startswith("mojo-compiler ==1.3.0 ")) and ".dev" not in d for d in comp_deps), f"missing mojo-compiler ==1.3.0 in {comp_deps}"
           assert any(d.startswith("perno-http ==0.2.0") for d in comp_deps), f"missing perno-http ==0.2.0 in {comp_deps}"
           assert any(d.startswith("zstd >=1.5,<2") for d in comp_deps), f"missing zstd >=1.5,<2 in {comp_deps}"
           assert any(d.startswith("libbrotlidec >=1.0,<2") for d in comp_deps), f"missing libbrotlidec >=1.0,<2 in {comp_deps}"
@@ -819,7 +819,7 @@ jobs:
           print("Verified perno-compress runtime deps:", comp_deps)
 
           ws_deps = json.load(open(sys.argv[3])).get("depends", [])
-          assert any(d.startswith("mojo-compiler ==1.3.0.dev2026120805") for d in ws_deps), f"missing mojo-compiler in {ws_deps}"
+          assert any((d == "mojo-compiler ==1.3.0" or d.startswith("mojo-compiler ==1.3.0 ")) and ".dev" not in d for d in ws_deps), f"missing mojo-compiler ==1.3.0 in {ws_deps}"
           assert any(d.startswith("perno-http ==0.2.0") for d in ws_deps), f"missing perno-http ==0.2.0 in {ws_deps}"
           assert any(d.startswith("perno-compress ==0.2.0") for d in ws_deps), f"missing perno-compress ==0.2.0 in {ws_deps}"
           print("Verified perno-ws runtime deps:", ws_deps)
@@ -880,12 +880,12 @@ jobs:
           [workspace]
           name = "perno-http-github-consumer"
           version = "0.2.0"
-          channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+          channels = ["https://conda.modular.com/max/", "conda-forge"]
           platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
           preview = ["pixi-build"]
 
           [dependencies]
-          mojo = "==1.3.0.dev2026120805"
+          mojo = "==1.3.0"
           perno-http = { git = "$REPO_URL", rev = "$REV_SHA" }
           EOF
 
@@ -954,12 +954,12 @@ jobs:
           [workspace]
           name = "perno-http-siblings-github-consumer"
           version = "0.2.0"
-          channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+          channels = ["https://conda.modular.com/max/", "conda-forge"]
           platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
           preview = ["pixi-build"]
 
           [dependencies]
-          mojo = "==1.3.0.dev2026120805"
+          mojo = "==1.3.0"
           perno-http = { git = "$REPO_URL", rev = "$REV_SHA" }
           perno-compress = { git = "$REPO_URL", rev = "$REV_SHA", subdirectory = "perno_compress" }
           perno-ws = { git = "$REPO_URL", rev = "$REV_SHA", subdirectory = "perno_ws" }

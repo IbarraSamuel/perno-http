@@ -1,6 +1,6 @@
 # Compatibility, Stability Tiers & Packaging Policy
 
-`perno-http` `0.2.0` targets Unix platforms natively on exact Mojo nightly **`==1.3.0.dev2026120805`**, pinned [`perno`](https://github.com/IbarraSamuel/perno) (`f5f8a81c06da0c534202d2e49bf2502c3ac63f48`), and pinned [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`f2f3fe24c94242913fb7079f05be439078c155a5`). All modules inside `perno_http/`, `perno_compress/`, and `perno_ws/` import strictly from public upstream facades (`perno`, `perno.spi`, `perno.bytes`, `perno.service`, `perno_tls`, `perno_http`, `perno_http.spi`, `perno_compress`, `perno_compress.spi`) with zero internal submodule dependencies.
+`perno-http` `0.2.0` targets Unix platforms natively on exact Mojo **`==1.3.0`**, pinned [`perno`](https://github.com/IbarraSamuel/perno) (`d839428eb5e2684244b9b1ed4fa287af25576ca0`), and pinned [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`cac2fa978261487ae4610eb13d381228838d7d36`). All modules inside `perno_http/`, `perno_compress/`, and `perno_ws/` import strictly from public upstream facades (`perno`, `perno.spi`, `perno.bytes`, `perno.service`, `perno_tls`, `perno_http`, `perno_http.spi`, `perno_compress`, `perno_compress.spi`) with zero internal submodule dependencies.
 
 > **Related Guides:** [Getting Started](getting-started.md) · [Testing & DST](testing-dst-and-sanitizers.md) · [Benchmarks](benchmarks.md)
 
@@ -14,10 +14,10 @@
 | **Linux** | `x86_64` (`linux-64`) | `IoUringProactor` *(fallback `EpollProactor`)* | `openssl >=3.0,<4` (`libssl.so.3`) | `ubuntu-24.04` native + Docker seccomp `epoll` + Sanitizers + Package + Consumer |
 | **Linux** | `aarch64` (`linux-aarch64`) | `IoUringProactor` *(fallback `EpollProactor`)* | `openssl >=3.0,<4` (`libssl.so.3`) | `ubuntu-24.04-arm` native + Package + Consumer |
 
-### Exact Mojo Pin Policy (`==1.3.0.dev2026120805`)
+### Exact Mojo Pin Policy (`==1.3.0`)
 
 - Precompiled `.mojoc` archives preserve non-elaborated IR and require an **exact `mojo-compiler` version match** between build and consumption.
-- All manifests (`pixi.toml`, `conda.recipe/recipe.yaml`, CI consumer workflows) pin **`==1.3.0.dev2026120805`** with zero version ranges (`pin_compatible('mojo-compiler', exact=true)` in `conda.recipe/recipe.yaml` `requirements.run`).
+- All manifests (`pixi.toml`, `conda.recipe/recipe.yaml`, CI consumer workflows) pin **`==1.3.0`** with zero version ranges (`pin_compatible('mojo-compiler', exact=true)` in `conda.recipe/recipe.yaml` `requirements.run`).
 
 ---
 
@@ -30,7 +30,7 @@
 | **Optional Sibling** | `perno_compress` / `perno_compress.spi` | Opt-in compression (`<= 35` Tier-1 symbols): pure-Mojo pooled DEFLATE/Gzip/Zlib + lazy `OwnedDLHandle` Zstd (`libzstd.1`) & Brotli (`libbrotlicommon.1`/`libbrotlienc.1`/`libbrotlidec.1`) + `DecompressionLimits` + `DecompressionClientLayer`. Depends on `perno-http ==0.2.0`, `zstd >=1.5,<2`, `libbrotlidec >=1.0,<2`, `libbrotlienc >=1.0,<2`. |
 | **Optional Sibling** | `perno_ws` / `perno_ws.spi` | Opt-in RFC 6455 + RFC 7692 + RFC 8441 WebSocket engine (`<= 35` Tier-1 symbols): `WebSocket`, `WsReadHalf`/`WsWriteHalf` over H1 `UpgradedIo` & H2 `H2StreamIo`, `permessage-deflate` over pure-Mojo DEFLATE, DST `WsHeartbeat`, and `WsClient`. Depends on `perno-http ==0.2.0`, `perno-compress ==0.2.0`. |
 | **Tier 3** | `perno_http.experimental` | Evolving shard-local diagnostics (`HttpRuntimeStats`). |
-| **Internal** | `perno_http._compat` | Private compiler/stdlib shims (`PERNO_HTTP_VERSION = "0.2.0"`, `TESTED_MOJO_MIN_VERSION = "1.3.0.dev2026120805"`). |
+| **Internal** | `perno_http._compat` | Private compiler/stdlib shims (`PERNO_HTTP_VERSION = "0.2.0"`, `TESTED_MOJO_MIN_VERSION = "1.3.0"`). |
 
 ---
 
@@ -47,22 +47,22 @@
 
 ```bash
 git clone https://github.com/IbarraSamuel/perno.git /tmp/_perno
-git -C /tmp/_perno checkout f5f8a81c06da0c534202d2e49bf2502c3ac63f48
+git -C /tmp/_perno checkout d839428eb5e2684244b9b1ed4fa287af25576ca0
 pixi exec rattler-build build --recipe /tmp/_perno/conda.recipe/recipe.yaml \
-  -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
+  -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 
 git clone https://github.com/IbarraSamuel/perno-tls.git /tmp/_perno_tls
-git -C /tmp/_perno_tls checkout f2f3fe24c94242913fb7079f05be439078c155a5
+git -C /tmp/_perno_tls checkout cac2fa978261487ae4610eb13d381228838d7d36
 pixi exec rattler-build build --recipe /tmp/_perno_tls/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 
 pixi exec rattler-build build --recipe conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 
 # Optional siblings:
 pixi exec rattler-build build --recipe perno_compress/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 
 pixi exec rattler-build build --recipe perno_ws/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 ```

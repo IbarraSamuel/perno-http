@@ -19,7 +19,7 @@ build:
 
 requirements:
   host:
-    - mojo-compiler ==1.3.0.dev2026120805
+    - mojo-compiler ==1.3.0
     - perno-http ==${{ version }}
   run:
     # `.mojoc` packages require an exact Mojo compiler version match
