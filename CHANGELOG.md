@@ -3,6 +3,24 @@
 All notable changes to Perno-HTTP (`perno-http`, plus optional sibling packages `perno-compress` and `perno-ws`) are documented in this file.
 Perno-HTTP follows semantic versioning across lockstep `0.x` ecosystem releases (`perno`, `perno-tls`, `perno-http`, `perno-compress`, `perno-ws`, `perno-web`).
 
+## [Unreleased]
+
+### Changed
+
+- Upgraded `perno-http`, `perno-compress`, and `perno-ws` to stable **Mojo `1.3.0` (`421b1046`)** on `https://conda.modular.com/max/`, exact-pinning `mojo ==1.3.0` / `mojo-compiler ==1.3.0` across Pixi manifests, Conda recipes, CI workflows, `_compat` version metadata, and documentation.
+- Updated pinned upstream dependencies to `perno` `d839428eb5e2684244b9b1ed4fa287af25576ca0` (`d839428`) and `perno-tls` `cac2fa978261487ae4610eb13d381228838d7d36` (`cac2fa9`), refreshing `pixi.lock` for `osx-arm64`, `linux-64`, and `linux-aarch64`.
+
+### Performance
+
+- Added `H1Parser._parse_head_into_self -> Bool` behind an `@inline(.always)` `H1Parser.parse_head` wrapper in `perno_http/spi/h1_codec.mojo`, eliminating the Mojo `1.3.0` `Optional[H1Head]` sret scalarization regression on the HTTP/1.1 parsing hot path.
+- Replaced hot-path `unsafe_from_address` pointer reconstructions in `_BrotliArena` (`perno_compress/perno_compress/ffi/brotli.mojo`) with provenance-preserving `unsafe_offset` arithmetic.
+- Refreshed comparative benchmarks (`bench/BENCHMARK_REPORT.md`, `docs/benchmarks.md`, and `README.md`) on stable Mojo `1.3.0` (`421b1046`).
+
+### Fixed
+
+- Updated `pop.global_alloc` `Pointer` constructors in `perno_compress/perno_compress/ffi/{brotli,zstd}.mojo` from `_mlir_value=` to `kgen_pointer=` for Mojo `1.3.0` compatibility.
+- Trimmed Linux `x86_64` `-O0` fiber stack frames in `HeaderId.from_span`, `HttpClient.send`, and detached `H2StreamSlot` teardown, and replaced bare `external_call` `malloc`/`free` in `perno_compress` with `std.memory` `alloc`/`free`.
+
 ## [0.2.0] - 2026-12-11
 
 100% source-additive core release (`0` breaking changes to Tier-1 `perno_http` or Tier-2 `perno_http.spi`; Tier-1 prelude remains locked at **55 / 55** symbols; `size_of[Request]() <= 1152 B`; core `perno-http` remains 100% free of `zstd`, `libbrotli*`, `perno-compress`, and `perno-ws`).

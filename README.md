@@ -91,6 +91,24 @@ def main():
 
 ---
 
+## Benchmarks (`Mojo 1.3.0 (421b1046)`)
+
+Measured on Apple M1 (`macOS 27.2.1`, `2026-12-18`, `-O3 --Werror` / `--release`, `OpenSSL 3.6.5`, `rustc 1.100.1`, `go 1.27.5`, `clang 21.0.0`, `0` errors across all workloads; full methodology and tables in [docs/benchmarks.md](docs/benchmarks.md) and [`bench/BENCHMARK_REPORT.md`](bench/BENCHMARK_REPORT.md)):
+
+| Workload | `perno-http` (`-O3`) | Rust (`hyper` / `actix`) | Go (`fasthttp` / `net/http`) | C (`nghttp2` / `picohttpparser`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **H1.1 Plaintext (1-Core P=1)** | **`268,599 RPS`** | `222,701` / `200,350` | `217,098` / `118,067` | — |
+| **H1.1 Plaintext (4-Core P=16)** | **`2,290,357 RPS`** | `637,870` / `2,113,560` | `1,783,967` / `274,531` | — |
+| **H1.1 TLS 1.3 (4-Core, `TLS_AES_128_GCM_SHA256`)** | `177,144 RPS` | `164,394` / `180,214` | `174,900` / `145,239` | — |
+| **H2 Multiplexed (TLS 1.3 ALPN `h2`, 4-Core)** | **`727,920 RPS`** | `457,782` (`hyper`) | `139,173` (`net/http`) | `286,122` (`nghttp2`) |
+| **H2 Multiplexed (`h2c` Prior Knowledge, 4-Core)** | **`757,116 RPS`** | `532,299` (`hyper`) | `147,625` (`net/http`) | `304,850` (`nghttp2`) |
+| **Streaming 64 KiB (4 × 16 KiB Chunked, 4-Core)** | `71,215 req/s` | `69,917` (`hyper`) | `84,911` / `42,268` | — |
+| **Pooled Client H1.1 Plain (`16` conns)** | `175,844 RPS` | `134,819` (`hyper`) | `187,417` / `86,827` | — |
+| **Pooled Client H2 TLS 1.3 (`16` conns)** | **`246,749 RPS`** (`106.5 µs` p99) | `165,635` (`173.9 µs` p99) | `120,054` (`433.8 µs` p99) | — |
+| **SIMD Scanner (`find_crlf_crlf`) / `H1Parser`** | **`24.99 GB/s`** / `0.789 GB/s` | `3.39 GB/s` (`httparse`, span-only) | — | `2.75 GB/s` (`pico`, ptr-only) |
+
+---
+
 ## Documentation
 
 | Guide | Contents |
