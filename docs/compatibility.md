@@ -1,6 +1,6 @@
 # Compatibility, Stability Tiers & Packaging Policy
 
-`perno-http` `0.2.0` targets Unix platforms natively on exact Mojo **`==1.3.0`**, pinned [`perno`](https://github.com/IbarraSamuel/perno) (`d839428eb5e2684244b9b1ed4fa287af25576ca0`), and pinned [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`cac2fa978261487ae4610eb13d381228838d7d36`). All modules inside `perno_http/`, `perno_compress/`, and `perno_ws/` import strictly from public upstream facades (`perno`, `perno.spi`, `perno.bytes`, `perno.service`, `perno_tls`, `perno_http`, `perno_http.spi`, `perno_compress`, `perno_compress.spi`) with zero internal submodule dependencies.
+`perno-http` `0.2.0` targets Unix platforms natively on exact Mojo **`==1.3.0`**, pinned [`perno`](https://github.com/IbarraSamuel/perno) (`tag = "v1.3.0"`, `14a2689`), and pinned [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`tag = "v1.3.0"`, `43c1cff`). All modules inside `perno_http/`, `perno_compress/`, and `perno_ws/` import strictly from public upstream facades (`perno`, `perno.spi`, `perno.bytes`, `perno.service`, `perno_tls`, `perno_http`, `perno_http.spi`, `perno_compress`, `perno_compress.spi`) with zero internal submodule dependencies.
 
 > **Related Guides:** [Getting Started](getting-started.md) · [Testing & DST](testing-dst-and-sanitizers.md) · [Benchmarks](benchmarks.md)
 
@@ -47,12 +47,12 @@
 
 ```bash
 git clone https://github.com/IbarraSamuel/perno.git /tmp/_perno
-git -C /tmp/_perno checkout d839428eb5e2684244b9b1ed4fa287af25576ca0
+git -C /tmp/_perno checkout v1.3.0
 pixi exec rattler-build build --recipe /tmp/_perno/conda.recipe/recipe.yaml \
   -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 
 git clone https://github.com/IbarraSamuel/perno-tls.git /tmp/_perno_tls
-git -C /tmp/_perno_tls checkout cac2fa978261487ae4610eb13d381228838d7d36
+git -C /tmp/_perno_tls checkout v1.3.0
 pixi exec rattler-build build --recipe /tmp/_perno_tls/conda.recipe/recipe.yaml \
   -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 

@@ -1,0 +1,40 @@
+name: Feature request
+description: Propose a new feature or API enhancement for perno-http, perno-compress, or perno-ws
+title: "[feat] "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: package
+    attributes:
+      label: Target package
+      options:
+        - perno-http (core)
+        - perno-compress
+        - perno-ws
+        - Documentation / Examples
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: "What use case or limitation does this address? (Note: routing, extractors, middleware, and OpenAPI belong in perno-web.)"
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API or behavior
+      description: Sketch the desired Tier-1 (`perno_http`) or Tier-2 (`perno_http.spi`) API and lifecycle semantics.
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Performance, zero-leakage & compatibility notes
+      description: Any expected impact on `alloc_spy == 0`, Tier-1 prelude budget (`<= 55` core / `<= 35` sibling), core zero-leakage, or `SimProactor` determinism.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative designs you considered.

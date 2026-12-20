@@ -180,7 +180,7 @@ See [docs/compatibility.md](docs/compatibility.md) for the complete symbol inven
 | [Compatibility & Packaging](docs/compatibility.md) | Platform matrix, exact `==1.3.0` pin policy, full API surface, and `rattler-build` |
 | [Changelog](CHANGELOG.md) & [Contributing](CONTRIBUTING.md) | Release history and contributor verification matrix |
 
-Run any example from a repo checkout (`pixi run mojo run --Werror -I . examples/h1_server.mojo`; TLS examples load repo test certs via `-I .`):
+Every example is standalone and copy-pasteable into any Pixi project (or run directly from a repo checkout via `pixi run mojo run --Werror -I . examples/h1_server.mojo`):
 
 | Example | Demonstrates |
 | :--- | :--- |

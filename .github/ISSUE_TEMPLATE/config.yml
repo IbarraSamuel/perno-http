@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/IbarraSamuel/perno-http/security/advisories/new
+    about: Privately report security vulnerabilities (see SECURITY.md for policy and supported versions).
+  - name: Perno Ecosystem Discussions & Q&A
+    url: https://github.com/IbarraSamuel/perno/discussions
+    about: Ask questions, share ideas, or discuss architecture across perno, perno-tls, perno-http, and perno-web.
