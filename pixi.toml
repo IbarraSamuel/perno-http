@@ -237,7 +237,7 @@ fi
 '"""
 
 [feature.ws.tasks]
-build-ws-alloc-spy = "sh -c 'set -e; if [ \"$(uname -s)\" = \"Darwin\" ]; then clang -O2 -Wall -Wextra -Werror -shared -undefined dynamic_lookup tests/support/alloc_spy.c -o /tmp/libperno_ws_alloc_spy.dylib; else clang -O2 -Wall -Wextra -Werror -shared -fPIC tests/support/alloc_spy.c -o /tmp/libperno_ws_alloc_spy.so -ldl; fi'"
+build-ws-alloc-spy = "sh -c 'set -e; if [ \"$(uname -s)\" = \"Darwin\" ]; then clang -O2 -Wall -Wextra -Werror -shared -undefined dynamic_lookup perno_ws/tests/support/alloc_spy.c -o /tmp/libperno_ws_alloc_spy.dylib; else clang -O2 -Wall -Wextra -Werror -shared -fPIC perno_ws/tests/support/alloc_spy.c -o /tmp/libperno_ws_alloc_spy.so -ldl; fi'"
 build-ws-package = { cmd = "sh -c 'mkdir -p package && mojo precompile --Werror -I package perno_ws/perno_ws -o package/perno_ws.mojoc'", depends-on = ["build-compress-package"] }
 test-ws-prelude = """sh -eu -c '
 if awk "/^from / { f=1 } f { if (\\$0 !~ / as _/) print } /\\)/ { f=0 }" perno_ws/perno_ws/__init__.mojo | grep -qE "\\b(WsFrameCodec|WsCodecError|WsTransport|WsReadTransport|WsWriteTransport|sha1|base64_encode|base64_decode|compute_ws_accept)\\b"; then
@@ -280,20 +280,27 @@ test "$count" -le 35
 '"""
 test-ws-codec = { cmd = "mojo run --Werror -I . -I ../perno_compress -I .. tests/test_ws_codec_and_deflate.mojo", cwd = "perno_ws" }
 test-ws-session = { cmd = "mojo run --Werror -I . -I ../perno_compress -I .. tests/test_ws_session_heartbeat_client.mojo", cwd = "perno_ws" }
+test-ws-interop = { cmd = "mojo run --Werror -I . -I ../perno_compress -I .. tests/test_ws_rfc6455_interop.mojo", cwd = "perno_ws" }
+test-ws-compile-fail = { cmd = "mojo run --Werror -I . -I ../perno_compress -I .. tests/compile_fail/runner.mojo", cwd = "perno_ws" }
 test-ws-alloc-spy = { cmd = "sh -c 'set -e; mojo build --Werror -O2 -I . -I ../perno_compress -I .. tests/test_ws_alloc_spy.mojo -o /tmp/perno_ws_test_alloc_spy && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_ws_alloc_spy.dylib /tmp/perno_ws_test_alloc_spy; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_ws_alloc_spy.so /tmp/perno_ws_test_alloc_spy; fi && rm -f /tmp/perno_ws_test_alloc_spy'", cwd = "perno_ws", depends-on = ["build-ws-alloc-spy"] }
 test-ws-docs = "sh -c 'PERNO_HTTP_DOCS_TARGET=ws mojo run --Werror -I . tests/test_docs.mojo'"
-test-ws = { depends-on = ["test-ws-prelude", "test-ws-docs", "test-ws-codec", "test-ws-session", "test-ws-alloc-spy"] }
+test-ws = { depends-on = ["test-ws-prelude", "test-ws-docs", "test-ws-codec", "test-ws-session", "test-ws-interop", "test-ws-compile-fail", "test-ws-alloc-spy"] }
 test-ws-asan = { cmd = """sh -c '
 set -e
 ASAN_FLAGS=""
 if [ "$(uname -s)" = "Darwin" ]; then
+  clang -O2 -fsanitize=address,undefined -Wall -Wextra -Werror -shared -undefined dynamic_lookup tests/support/alloc_spy.c -o /tmp/perno_ws_alloc_spy_ubsan.dylib
+  rm -f /tmp/perno_ws_alloc_spy_ubsan.dylib
   ASAN_RT="$(clang -print-file-name=libclang_rt.asan_osx_dynamic.dylib)"
   ASAN_SYM="$(nm -gU "$ASAN_RT" | awk "/___asan_version_mismatch_check/{print \\$3; exit}")"
   if [ -n "$ASAN_SYM" ]; then
     ASAN_FLAGS="-Xlinker -alias -Xlinker $ASAN_SYM -Xlinker ___asan_version_mismatch_check_v8"
   fi
+else
+  clang -O2 -fsanitize=address,undefined -Wall -Wextra -Werror -shared -fPIC tests/support/alloc_spy.c -o /tmp/perno_ws_alloc_spy_ubsan.so -ldl
+  rm -f /tmp/perno_ws_alloc_spy_ubsan.so
 fi
-for f in tests/test_ws_codec_and_deflate.mojo tests/test_ws_session_heartbeat_client.mojo; do
+for f in tests/test_ws_codec_and_deflate.mojo tests/test_ws_session_heartbeat_client.mojo tests/test_ws_rfc6455_interop.mojo; do
   echo "=== perno_ws ASan: $f ==="
   mojo build --sanitize address -O1 -I . -I ../perno_compress -I .. $ASAN_FLAGS "$f" -o /tmp/perno_ws_asan_bin
   if [ "$(uname -s)" = "Linux" ]; then

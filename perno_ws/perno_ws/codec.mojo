@@ -30,10 +30,23 @@ comptime WS_OPCODE_BINARY: UInt8 = 0x2
 comptime WS_OPCODE_CLOSE: UInt8 = 0x8
 comptime WS_OPCODE_PING: UInt8 = 0x9
 comptime WS_OPCODE_PONG: UInt8 = 0xA
+comptime _WS_BASELINE_BUF_CAP: Int = 4096
+
+
+@inline(.always)
+def _shrink_bytes_mut_if_oversized(
+    mut buf: BytesMut, max_retained: Int, baseline: Int
+):
+    """Shrinks an empty `BytesMut` back to `baseline` when its capacity exceeds `max_retained`.
+    """
+    if max_retained > 0 and len(buf) == 0:
+        _ = buf.reclaim_if_unique()
+        if buf.capacity() > max_retained:
+            buf = BytesMut(capacity=baseline) if baseline > 0 else BytesMut()
 
 
 struct WsConfig(Copyable, Defaultable, Movable, Send, TrivialRegisterPassable):
-    """WebSocket framing, close-handshake, and RFC 7692 `permessage-deflate` limits.
+    """WebSocket framing, close-handshake, buffer-retention, and RFC 7692 `permessage-deflate` limits.
     """
 
     var max_frame_bytes: Int
@@ -41,6 +54,8 @@ struct WsConfig(Copyable, Defaultable, Movable, Send, TrivialRegisterPassable):
     var auto_pong: Bool
     var close_timeout: Duration
     var permessage_deflate: PerMessageDeflateConfig
+    var close_drain_max_bytes: Int
+    var max_retained_buffer_bytes: Int
 
     @inline(.always)
     def __init__(
@@ -50,12 +65,16 @@ struct WsConfig(Copyable, Defaultable, Movable, Send, TrivialRegisterPassable):
         auto_pong: Bool = True,
         close_timeout: Duration = Duration.secs(5),
         permessage_deflate: PerMessageDeflateConfig = PerMessageDeflateConfig(),
+        close_drain_max_bytes: Int = 1 * 1024 * 1024,
+        max_retained_buffer_bytes: Int = 256 * 1024,
     ):
         self.max_frame_bytes = max_frame_bytes
         self.max_message_bytes = max_message_bytes
         self.auto_pong = auto_pong
         self.close_timeout = close_timeout
         self.permessage_deflate = permessage_deflate
+        self.close_drain_max_bytes = close_drain_max_bytes
+        self.max_retained_buffer_bytes = max_retained_buffer_bytes
 
     @inline(.always)
     def effective_max_decompressed_bytes(self) -> Int:
@@ -335,6 +354,37 @@ struct WsFrameCodec(Deinitable, Movable):
         return self._deflate_enabled
 
     @inline(.always)
+    def rx_capacity(self) -> Int:
+        return self._rx.capacity()
+
+    @inline(.always)
+    def frag_capacity(self) -> Int:
+        return self._frag_buf.capacity()
+
+    @inline(.always)
+    def payload_slab_capacity(self) -> Int:
+        return self._payload_slab.capacity()
+
+    @inline(.always)
+    def decomp_slab_capacity(self) -> Int:
+        return self._decomp_slab.capacity()
+
+    def shrink_buffers(mut self):
+        """Shrinks any idle internal buffers exceeding `config.max_retained_buffer_bytes` back to baseline.
+        """
+        var limit = self.config.max_retained_buffer_bytes
+        if limit <= 0:
+            return
+        _shrink_bytes_mut_if_oversized(self._rx, limit, _WS_BASELINE_BUF_CAP)
+        if self._frag_opcode == 0:
+            _shrink_bytes_mut_if_oversized(self._frag_buf, limit, 0)
+        _shrink_bytes_mut_if_oversized(
+            self._payload_slab, limit, _WS_BASELINE_BUF_CAP
+        )
+        var decomp_base = _WS_BASELINE_BUF_CAP if self._deflate_enabled else 0
+        _shrink_bytes_mut_if_oversized(self._decomp_slab, limit, decomp_base)
+
+    @inline(.always)
     def feed(mut self, data: Span[UInt8, _]):
         if len(data) > 0:
             if len(self._rx) == 0:
@@ -361,6 +411,12 @@ struct WsFrameCodec(Deinitable, Movable):
                 no_context_takeover=self._peer_no_context_takeover,
             )
         except err:
+            self._decomp_slab.clear()
+            _shrink_bytes_mut_if_oversized(
+                self._decomp_slab,
+                self.config.max_retained_buffer_bytes,
+                _WS_BASELINE_BUF_CAP,
+            )
             if (
                 err.code == CompressErrorCode.OUTPUT_TOO_LARGE
                 or err.code == CompressErrorCode.DECOMPRESSION_BOMB
@@ -376,9 +432,18 @@ struct WsFrameCodec(Deinitable, Movable):
                 "invalid permessage-deflate stream",
             )
         var out_len = len(self._decomp_slab)
+        var max_ret = self.config.max_retained_buffer_bytes
+        var was_oversized = (
+            max_ret > 0 and self._decomp_slab.capacity() > max_ret
+        )
         if out_len == 0:
+            if was_oversized:
+                self._decomp_slab = BytesMut(capacity=_WS_BASELINE_BUF_CAP)
             return Bytes()
-        return self._decomp_slab.split_to(out_len).freeze()
+        var out = self._decomp_slab.split_to(out_len).freeze()
+        if was_oversized:
+            self._decomp_slab = BytesMut(capacity=_WS_BASELINE_BUF_CAP)
+        return out^
 
     def next_message(mut self) raises WsCodecError -> Optional[WsMessage]:
         """Decodes the next complete `WsMessage` (handling fragmentation, interleaved control frames, and RFC 7692).
@@ -565,6 +630,7 @@ struct WsFrameCodec(Deinitable, Movable):
                 mask2 = sp[mask_off + 2]
                 mask3 = sp[mask_off + 3]
 
+            var max_ret = self.config.max_retained_buffer_bytes
             var payload: Bytes
             if payload_len == 0:
                 payload = Bytes()
@@ -587,10 +653,18 @@ struct WsFrameCodec(Deinitable, Movable):
                         mask2,
                         mask3,
                     )
+                var slab_oversized = (
+                    max_ret > 0 and self._payload_slab.capacity() > max_ret
+                )
                 payload = self._payload_slab.split_to(payload_len).freeze()
+                if slab_oversized:
+                    self._payload_slab = BytesMut(capacity=_WS_BASELINE_BUF_CAP)
 
             self._rx.advance(hdr_len + payload_len)
             if len(self._rx) == 0:
+                _shrink_bytes_mut_if_oversized(
+                    self._rx, max_ret, _WS_BASELINE_BUF_CAP
+                )
                 _ = self._rx.reclaim_if_unique()
 
             # Control frames (may interleave inside fragmented messages)
@@ -666,6 +740,9 @@ struct WsFrameCodec(Deinitable, Movable):
                 var was_compressed = self._frag_compressed
                 self._frag_opcode = 0
                 self._frag_compressed = False
+                var frag_oversized = (
+                    max_ret > 0 and self._frag_buf.capacity() > max_ret
+                )
                 var full: Bytes
                 if was_compressed:
                     var raw_comp = self._frag_buf.split_to(
@@ -673,10 +750,15 @@ struct WsFrameCodec(Deinitable, Movable):
                     ).freeze()
                     full = self._decompress_payload(raw_comp.as_span())
                     _ = raw_comp^
-                    self._frag_buf.clear()
-                    _ = self._frag_buf.reclaim_if_unique()
+                    if frag_oversized:
+                        self._frag_buf = BytesMut()
+                    else:
+                        self._frag_buf.clear()
+                        _ = self._frag_buf.reclaim_if_unique()
                 else:
                     full = self._frag_buf.split_to(len(self._frag_buf)).freeze()
+                    if frag_oversized:
+                        self._frag_buf = BytesMut()
                 if op == WS_OPCODE_TEXT and not validate_utf8(full.as_span()):
                     raise WsCodecError(
                         WsCloseCode.INVALID_PAYLOAD,
@@ -782,13 +864,17 @@ struct WsFrameCodec(Deinitable, Movable):
                         WsErrorCode.PROTOCOL_ERROR,
                         "close reason exceeds 123 bytes",
                     )
-                var payload = List[UInt8](capacity=2 + len(rb))
-                payload.append(UInt8((msg.close_code >> 8) & 0xFF))
-                payload.append(UInt8(msg.close_code & 0xFF))
+                var payload = Array[UInt8, 125](fill=UInt8(0))
+                payload[0] = UInt8((msg.close_code >> 8) & 0xFF)
+                payload[1] = UInt8(msg.close_code & 0xFF)
                 for i in range(len(rb)):
-                    payload.append(rb[i])
+                    payload[2 + i] = rb[i]
                 Self.encode_frame(
-                    out, True, WS_OPCODE_CLOSE, Span(payload), mask_key
+                    out,
+                    True,
+                    WS_OPCODE_CLOSE,
+                    Span(payload).unsafe_subspan(offset=0, length=2 + len(rb)),
+                    mask_key,
                 )
 
 
@@ -799,6 +885,7 @@ struct _WsOutboundDeflate(Deinitable, Movable):
     var enabled: Bool
     var no_context_takeover: Bool
     var min_compress_bytes: Int
+    var max_retained_buffer_bytes: Int
     var encoder: Optional[
         MutPointer[RawDeflateStreamEncoder, MutUntrackedOrigin]
     ]
@@ -810,6 +897,7 @@ struct _WsOutboundDeflate(Deinitable, Movable):
         is_server: Bool,
         negotiated: Optional[NegotiatedPerMessageDeflate],
     ):
+        self.max_retained_buffer_bytes = config.max_retained_buffer_bytes
         if case .some(neg) = negotiated:
             self.enabled = True
             self.no_context_takeover = neg.local_no_context_takeover(is_server)
@@ -824,7 +912,7 @@ struct _WsOutboundDeflate(Deinitable, Movable):
                 )
             )
             self.encoder = Optional(p)
-            self.scratch = BytesMut(capacity=4096)
+            self.scratch = BytesMut(capacity=_WS_BASELINE_BUF_CAP)
         else:
             self.enabled = False
             self.no_context_takeover = True
@@ -836,6 +924,7 @@ struct _WsOutboundDeflate(Deinitable, Movable):
         self.enabled = move.enabled
         self.no_context_takeover = move.no_context_takeover
         self.min_compress_bytes = move.min_compress_bytes
+        self.max_retained_buffer_bytes = move.max_retained_buffer_bytes
         self.encoder = move.encoder
         self.scratch = move.scratch^
 
@@ -874,6 +963,12 @@ struct _WsOutboundDeflate(Deinitable, Movable):
                     no_context_takeover=self.no_context_takeover,
                 )
             except:
+                self.scratch.clear()
+                _shrink_bytes_mut_if_oversized(
+                    self.scratch,
+                    self.max_retained_buffer_bytes,
+                    _WS_BASELINE_BUF_CAP,
+                )
                 raise WsCodecError(
                     WsCloseCode.INTERNAL_ERROR,
                     WsErrorCode.COMPRESSION_ERROR,
@@ -885,6 +980,12 @@ struct _WsOutboundDeflate(Deinitable, Movable):
                 out.reserve(need)
             WsFrameCodec.encode_frame(
                 out, True, opcode, comp_sp, mask_key, rsv1=True
+            )
+            self.scratch.clear()
+            _shrink_bytes_mut_if_oversized(
+                self.scratch,
+                self.max_retained_buffer_bytes,
+                _WS_BASELINE_BUF_CAP,
             )
             return
 

@@ -6,7 +6,7 @@
 
 ## Features
 
-- **Unified RFC 6455 `WebSocket` over HTTP/1.1 & HTTP/2:** Runs over both H1 `101 Switching Protocols` (`UpgradedIo`) and RFC 8441 H2 Extended CONNECT (`H2StreamIo`), with full-duplex split halves (`into_split(io)` -> `WsReadHalf`, `WsWriteHalf`) and SIMD XOR masking.
+- **Unified RFC 6455 `WebSocket` over HTTP/1.1 & HTTP/2:** Runs over both H1 `101 Switching Protocols` (`UpgradedIo`) and RFC 8441 H2 Extended CONNECT (`H2StreamIo`), with full-duplex split halves (`into_split(io)` -> `WsReadHalf`, `WsWriteHalf`) preserving RFC 6455 `auto_pong`/`CLOSE`-echo semantics, linear `ClosingWebSocket`/`ClosingWsReadHalf`/`ClosingWsWriteHalf` RAII guards, and SIMD XOR masking.
 - **RFC 7692 `permessage-deflate`:** Pure-Mojo pooled DEFLATE (`no_context_takeover = True` by default), fragment-aware decompression bomb limits (`WsConfig.max_message_bytes`), and strict `RSV1` validation.
 - **Virtual-Clock `WsHeartbeat`:** Periodic ping/pong liveness driven strictly by `io.io_now_ns()` — 100% deterministic under `SimProactor` DST.
 - **Dual-Transport `WsClient` / `ws_connect`:** Supports `H1_ONLY`, `H2_ONLY`, and `H2_THEN_H1` (probes peer `SETTINGS_ENABLE_CONNECT_PROTOCOL` over TLS 1.3 ALPN `h2` with automatic HTTP/1.1 fallback).
@@ -71,7 +71,7 @@ For server-side upgrades, validate handshakes with `validate_h1_ws_upgrade` (HTT
 
 | Tier | Import Path | Primary Symbols |
 | :---: | :--- | :--- |
-| **Tier 1** *(Application Prelude, `17 <= 35` gated)* | `perno_ws` | `WebSocket`, `WsReadHalf`, `WsWriteHalf`, `WsClient`, `WsClientConfig`, `ws_connect`, `WsTransportMode`, `WsConfig`, `WsMessage`, `PerMessageDeflateConfig`, `NegotiatedPerMessageDeflate`, `WsHeartbeat`, `WsHeartbeatConfig`, `WsCloseCode`, `WsError`, `WsErrorCode`, `PERNO_WS_VERSION` |
+| **Tier 1** *(Application Prelude, `23 <= 35` gated)* | `perno_ws` | `WebSocket`, `ClosingWebSocket`, `WebSocketHandle`, `WsReadHalf`, `ClosingWsReadHalf`, `WsReadHalfHandle`, `WsWriteHalf`, `ClosingWsWriteHalf`, `WsWriteHalfHandle`, `WsClient`, `WsClientConfig`, `ws_connect`, `WsTransportMode`, `WsConfig`, `WsMessage`, `PerMessageDeflateConfig`, `NegotiatedPerMessageDeflate`, `WsHeartbeat`, `WsHeartbeatConfig`, `WsCloseCode`, `WsError`, `WsErrorCode`, `PERNO_WS_VERSION` |
 | **Tier 2** *(Systems Interface)* | `perno_ws.spi` | `WsFrameCodec`, `WsCodecError`, `WsTransport`/`WsReadTransport`/`WsWriteTransport`, `WsServerHandshake`, `validate_h1_ws_upgrade`, `validate_h2_ws_connect`, `sha1`/`base64_*`/`compute_ws_accept`, `permessage-deflate` header parsers & formatters |
 
 ## See Also

@@ -522,7 +522,7 @@ def _dial_ws_stream[
     host: String,
     port: UInt16,
     config: WsClientConfig,
-    force_h1_alpn: Bool,
+    ref cached_tls: Optional[TlsConnector],
     deadline_ns: Optional[UInt64],
     stop_token: StopToken,
 ) raises WsError -> MaybeTlsStream[TcpStream]:
@@ -547,30 +547,11 @@ def _dial_ws_stream[
         )
 
     if is_tls:
-        var connector: TlsConnector
-        if force_h1_alpn and Bool(config.h1_tls_connector):
-            try:
-                connector = (
-                    config.h1_tls_connector.value().with_shard_local_cache()
-                )
-            except:
-                raise WsError.simple(
-                    WsErrorCode.INVALID_CONFIG,
-                    "failed cloning shard-local H1 TlsConnector",
-                )
-        elif case .some(ref c) = config.tls_connector:
-            try:
-                connector = c.with_shard_local_cache()
-            except:
-                raise WsError.simple(
-                    WsErrorCode.INVALID_CONFIG,
-                    "failed cloning shard-local TlsConnector",
-                )
-        else:
-            var eff_mode = (
-                WsTransportMode.H1_ONLY if force_h1_alpn else config.transport_mode
+        guard case .some(ref connector) = cached_tls else:
+            raise WsError.simple(
+                WsErrorCode.INVALID_CONFIG,
+                "missing cached WebSocket TlsConnector",
             )
-            connector = _build_default_ws_tls_connector(eff_mode)
 
         var last_tls = TlsError.from_io_error(IoError.CONNREFUSED)
         for i in range(len(addrs)):
@@ -623,10 +604,27 @@ def _dial_ws_stream[
 def _validate_selected_protocol(
     resp: Response, offered: List[String]
 ) raises WsError -> Optional[String]:
-    var sel_opt = resp.headers.get_span(HeaderId.SEC_WEBSOCKET_PROTOCOL)
-    if not sel_opt:
+    var vals = List[Bytes]()
+    resp.headers.get_all_into(HeaderId.SEC_WEBSOCKET_PROTOCOL, vals)
+    if len(vals) == 0:
         return None
-    var sel_sp = trim_ows(sel_opt.value())
+    if len(vals) > 1:
+        raise WsError.simple(
+            WsErrorCode.HANDSHAKE_FAILED,
+            "server returned duplicate Sec-WebSocket-Protocol headers",
+        )
+    var sel_sp = trim_ows(vals[0].as_span())
+    if len(sel_sp) == 0:
+        raise WsError.simple(
+            WsErrorCode.HANDSHAKE_FAILED,
+            "server returned empty Sec-WebSocket-Protocol header",
+        )
+    for b_idx in range(len(sel_sp)):
+        if sel_sp[b_idx] == UInt8(ord(",")):
+            raise WsError.simple(
+                WsErrorCode.HANDSHAKE_FAILED,
+                "server returned multiple Sec-WebSocket-Protocol values",
+            )
     if len(offered) == 0:
         raise WsError.simple(
             WsErrorCode.HANDSHAKE_FAILED,
@@ -678,18 +676,98 @@ def _append_common_ws_headers(
 
 struct WsClient(Copyable, Defaultable, Deinitable, Movable, Send):
     """RFC 6455 + RFC 7692 + RFC 8441 WebSocket client over H1.1 `101` and HTTP/2 Extended CONNECT.
+
+    Caches a shard-local `TlsConnector` (with `SessionCacheMode.SHARD_LOCAL`)
+    lazily on first `wss://` connect so repeated connections reuse the `SSL_CTX`,
+    root CA store, and TLS session resumption cache. Copying a `WsClient` resets
+    the shard-local cache so each shard isolates its own lock-free session cache.
     """
 
     var config: WsClientConfig
+    var _cached_tls: Optional[TlsConnector]
+    var _cached_h1_tls: Optional[TlsConnector]
+    var _tls_connector_builds: UInt64
 
     def __init__(out self, var config: WsClientConfig = WsClientConfig()):
         self.config = config^
+        self._cached_tls = None
+        self._cached_h1_tls = None
+        self._tls_connector_builds = UInt64(0)
 
     def __init__(out self, *, copy: Self):
         self.config = copy.config.copy()
+        self._cached_tls = None
+        self._cached_h1_tls = None
+        self._tls_connector_builds = UInt64(0)
 
     def __init__(out self, *, deinit move: Self):
         self.config = move.config^
+        self._cached_tls = move._cached_tls^
+        self._cached_h1_tls = move._cached_h1_tls^
+        self._tls_connector_builds = move._tls_connector_builds
+
+    @inline(.always)
+    def has_cached_tls(self) -> Bool:
+        return Bool(self._cached_tls) or Bool(self._cached_h1_tls)
+
+    @inline(.always)
+    def tls_connector_builds(self) -> UInt64:
+        return self._tls_connector_builds
+
+    @inline(.always)
+    def tls_session_cache_len(self) -> Int:
+        var n = 0
+        if case .some(ref c) = self._cached_tls:
+            n += c.cache_len()
+        if case .some(ref c1) = self._cached_h1_tls:
+            n += c1.cache_len()
+        return n
+
+    def clear_tls_cache(mut self):
+        self._cached_tls = None
+        self._cached_h1_tls = None
+
+    def _ensure_cached_tls(mut self, force_h1_alpn: Bool) raises WsError:
+        if force_h1_alpn:
+            if self._cached_h1_tls:
+                return
+            if case .some(ref h1_c) = self.config.h1_tls_connector:
+                try:
+                    self._cached_h1_tls = Optional(
+                        h1_c.with_shard_local_cache()
+                    )
+                except:
+                    raise WsError.simple(
+                        WsErrorCode.INVALID_CONFIG,
+                        "failed cloning shard-local H1 TlsConnector",
+                    )
+                self._tls_connector_builds += 1
+                return
+            if Bool(self.config.tls_connector):
+                self._ensure_cached_tls(force_h1_alpn=False)
+                return
+            self._cached_h1_tls = Optional(
+                _build_default_ws_tls_connector(WsTransportMode.H1_ONLY)
+            )
+            self._tls_connector_builds += 1
+            return
+
+        if self._cached_tls:
+            return
+        if case .some(ref c) = self.config.tls_connector:
+            try:
+                self._cached_tls = Optional(c.with_shard_local_cache())
+            except:
+                raise WsError.simple(
+                    WsErrorCode.INVALID_CONFIG,
+                    "failed cloning shard-local TlsConnector",
+                )
+            self._tls_connector_builds += 1
+            return
+        self._cached_tls = Optional(
+            _build_default_ws_tls_connector(self.config.transport_mode)
+        )
+        self._tls_connector_builds += 1
 
     def connect_h1_on[
         I: Io
@@ -848,7 +926,7 @@ struct WsClient(Copyable, Defaultable, Deinitable, Movable, Send):
         var stream_opt: Optional[H2StreamIo],
         stop_token: StopToken,
     ) raises WsError -> WebSocket:
-        if resp.status != StatusCode.OK or not Bool(stream_opt):
+        if not resp.status.is_success() or not Bool(stream_opt):
             if stream_opt:
                 stream_opt.unsafe_take().abort(io)
             raise WsError(
@@ -1020,10 +1098,56 @@ struct WsClient(Copyable, Defaultable, Deinitable, Movable, Send):
             )
         return self._finish_h2_connect(io, resp, stream_opt^, stop_token)
 
+    def _dial_stream_cached[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        is_tls: Bool,
+        host: String,
+        port: UInt16,
+        force_h1_alpn: Bool,
+        deadline_ns: Optional[UInt64],
+        stop_token: StopToken,
+    ) raises WsError -> MaybeTlsStream[TcpStream]:
+        if is_tls:
+            self._ensure_cached_tls(force_h1_alpn)
+            if force_h1_alpn and Bool(self._cached_h1_tls):
+                return _dial_ws_stream(
+                    io,
+                    True,
+                    host,
+                    port,
+                    self.config,
+                    self._cached_h1_tls,
+                    deadline_ns,
+                    stop_token,
+                )
+            return _dial_ws_stream(
+                io,
+                True,
+                host,
+                port,
+                self.config,
+                self._cached_tls,
+                deadline_ns,
+                stop_token,
+            )
+        return _dial_ws_stream(
+            io,
+            False,
+            host,
+            port,
+            self.config,
+            self._cached_tls,
+            deadline_ns,
+            stop_token,
+        )
+
     def connect[
         I: Io
     ](
-        self,
+        mut self,
         mut io: I,
         url: StringSpan,
         stop_token: StopToken = StopToken(),
@@ -1034,12 +1158,11 @@ struct WsClient(Copyable, Defaultable, Deinitable, Movable, Send):
         var deadline_ns = _compute_deadline_ns(
             io, Optional(self.config.connect_timeout)
         )
-        var stream = _dial_ws_stream(
+        var stream = self._dial_stream_cached(
             io,
             is_tls,
             host,
             port,
-            self.config,
             force_h1_alpn=False,
             deadline_ns=deadline_ns,
             stop_token=stop_token,
@@ -1092,12 +1215,11 @@ struct WsClient(Copyable, Defaultable, Deinitable, Movable, Send):
                 h2_conn^.close(io)
                 if self.config.transport_mode == WsTransportMode.H2_THEN_H1:
                     # Fallback cleanly to HTTP/1.1 upgrade
-                    var h1_stream = _dial_ws_stream(
+                    var h1_stream = self._dial_stream_cached(
                         io,
                         is_tls,
                         host,
                         port,
-                        self.config,
                         force_h1_alpn=True,
                         deadline_ns=deadline_ns,
                         stop_token=stop_token,

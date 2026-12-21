@@ -14,4 +14,14 @@ from perno_ws.extensions import (
     PerMessageDeflateConfig,
 )
 from perno_ws.heartbeat import WsHeartbeat, WsHeartbeatConfig
-from perno_ws.session import WebSocket, WsReadHalf, WsWriteHalf
+from perno_ws.session import (
+    ClosingWebSocket,
+    ClosingWsReadHalf,
+    ClosingWsWriteHalf,
+    WebSocket,
+    WebSocketHandle,
+    WsReadHalf,
+    WsReadHalfHandle,
+    WsWriteHalf,
+    WsWriteHalfHandle,
+)

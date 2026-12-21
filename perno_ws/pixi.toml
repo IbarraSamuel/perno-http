@@ -82,19 +82,26 @@ test "$count" -le 35
 '"""
 test-codec = "mojo run --Werror -I . tests/test_ws_codec_and_deflate.mojo"
 test-session = "mojo run --Werror -I . tests/test_ws_session_heartbeat_client.mojo"
+test-interop = "mojo run --Werror -I . tests/test_ws_rfc6455_interop.mojo"
+test-compile-fail = "mojo run --Werror -I . tests/compile_fail/runner.mojo"
 test-alloc-spy = { cmd = "sh -c 'set -e; mojo build --Werror -O2 -I . tests/test_ws_alloc_spy.mojo -o /tmp/perno_ws_test_alloc_spy && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_ws_alloc_spy.dylib /tmp/perno_ws_test_alloc_spy; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_ws_alloc_spy.so /tmp/perno_ws_test_alloc_spy; fi && rm -f /tmp/perno_ws_test_alloc_spy'", depends-on = ["build-alloc-spy"] }
-test = { depends-on = ["test-prelude", "test-codec", "test-session", "test-alloc-spy"] }
+test = { depends-on = ["test-prelude", "test-codec", "test-session", "test-interop", "test-compile-fail", "test-alloc-spy"] }
 test-asan = """sh -c '
 set -e
 ASAN_FLAGS=""
 if [ "$(uname -s)" = "Darwin" ]; then
+  clang -O2 -fsanitize=address,undefined -Wall -Wextra -Werror -shared -undefined dynamic_lookup tests/support/alloc_spy.c -o /tmp/perno_ws_alloc_spy_ubsan.dylib
+  rm -f /tmp/perno_ws_alloc_spy_ubsan.dylib
   ASAN_RT="$(clang -print-file-name=libclang_rt.asan_osx_dynamic.dylib)"
   ASAN_SYM="$(nm -gU "$ASAN_RT" | awk "/___asan_version_mismatch_check/{print \\$3; exit}")"
   if [ -n "$ASAN_SYM" ]; then
     ASAN_FLAGS="-Xlinker -alias -Xlinker $ASAN_SYM -Xlinker ___asan_version_mismatch_check_v8"
   fi
+else
+  clang -O2 -fsanitize=address,undefined -Wall -Wextra -Werror -shared -fPIC tests/support/alloc_spy.c -o /tmp/perno_ws_alloc_spy_ubsan.so -ldl
+  rm -f /tmp/perno_ws_alloc_spy_ubsan.so
 fi
-for f in tests/test_ws_codec_and_deflate.mojo tests/test_ws_session_heartbeat_client.mojo; do
+for f in tests/test_ws_codec_and_deflate.mojo tests/test_ws_session_heartbeat_client.mojo tests/test_ws_rfc6455_interop.mojo; do
   echo "=== perno_ws ASan: $f ==="
   mojo build --sanitize address -O1 -I . $ASAN_FLAGS "$f" -o /tmp/perno_ws_asan_bin
   if [ "$(uname -s)" = "Linux" ]; then

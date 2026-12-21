@@ -9,8 +9,18 @@ from std.testing import (
 )
 
 from perno.bytes import Bytes, BytesMut
-from perno_http import Extensions, HeaderId, HeaderMap, Method, Version
+from perno_http import (
+    Body,
+    Extensions,
+    HeaderId,
+    HeaderMap,
+    Method,
+    Response,
+    StatusCode,
+    Version,
+)
 from perno_http.spi import H2ExtendedConnectProtocol
+from perno_ws.client import _validate_selected_protocol
 from perno_ws import (
     PERNO_WS_VERSION,
     NegotiatedPerMessageDeflate,
@@ -728,6 +738,175 @@ def test_rfc6455_and_rfc7692_negative_guards() raises:
             assert_equal(err.code, WsErrorCode.HANDSHAKE_FAILED)
             failed = True
         assert_true(failed)
+
+
+def test_codec_peak_buffer_shrinking_and_protocol_validation() raises:
+    # 1. P1-24b: Peak buffer shrinking after oversized plain, fragmented, and deflated messages
+    var mk: Array[UInt8, 4] = [0x21, 0x43, 0x65, 0x87]
+    var shrink_cfg = WsConfig(
+        max_frame_bytes=1024 * 1024,
+        max_message_bytes=1024 * 1024,
+        permessage_deflate=PerMessageDeflateConfig(
+            enabled=True, min_compress_bytes=16
+        ),
+        max_retained_buffer_bytes=32 * 1024,
+    )
+    var neg = NegotiatedPerMessageDeflate(
+        server_no_context_takeover=True, client_no_context_takeover=True
+    )
+    var codec = WsFrameCodec(
+        config=shrink_cfg, is_server=True, negotiated_deflate=Optional(neg)
+    )
+
+    # 1a. Oversized single plain frame (64 KiB > 32 KiB threshold)
+    var big_plain = List[UInt8](capacity=64 * 1024)
+    big_plain.resize(64 * 1024, UInt8(ord("P")))
+    var wire1 = BytesMut(capacity=70 * 1024)
+    WsFrameCodec.encode_frame(
+        wire1, True, WS_OPCODE_BINARY, Span(big_plain), Optional(mk.copy())
+    )
+    codec.feed(wire1.as_span())
+    assert_true(codec.rx_capacity() > 32 * 1024)
+    var m1 = codec.next_message().value().copy()
+    assert_true(m1.is_binary())
+    assert_equal(len(m1.data), 64 * 1024)
+    _ = m1^
+    assert_true(codec.rx_capacity() <= 4096)
+    assert_true(codec.payload_slab_capacity() <= 4096)
+
+    # 1b. Oversized fragmented message (2 x 32 KiB = 64 KiB > 32 KiB threshold)
+    var half_big = List[UInt8](capacity=32 * 1024)
+    half_big.resize(32 * 1024, UInt8(ord("F")))
+    var wire2 = BytesMut(capacity=70 * 1024)
+    WsFrameCodec.encode_frame(
+        wire2, False, WS_OPCODE_BINARY, Span(half_big), Optional(mk.copy())
+    )
+    WsFrameCodec.encode_frame(
+        wire2,
+        True,
+        WS_OPCODE_CONTINUATION,
+        Span(half_big),
+        Optional(mk.copy()),
+    )
+    codec.feed(wire2.as_span())
+    var m2 = codec.next_message().value().copy()
+    assert_true(m2.is_binary())
+    assert_equal(len(m2.data), 64 * 1024)
+    _ = m2^
+    assert_true(codec.rx_capacity() <= 4096)
+    assert_true(codec.frag_capacity() <= 4096)
+    assert_true(codec.payload_slab_capacity() <= 4096)
+
+    # 1c. Oversized permessage-deflate payload (80 KiB uncompressed > 32 KiB threshold)
+    # Use pseudo-random bytes with moderate redundancy (~2-4x compression, below 100:1 bomb cap)
+    var big_def_raw = List[UInt8](capacity=80 * 1024)
+    var prng: UInt32 = 0x12345678
+    for _ in range(80 * 1024):
+        prng = prng * 1664525 + 1013904223
+        big_def_raw.append(UInt8((prng >> 24) & 0x3F) + UInt8(32))
+    var def_enc = RawDeflateStreamEncoder(level=6)
+    var comp = BytesMut(capacity=8192)
+    def_enc.compress_message_sync_flush(
+        Span(big_def_raw), comp, no_context_takeover=True
+    )
+    var wire3 = BytesMut(capacity=8192)
+    WsFrameCodec.encode_frame(
+        wire3,
+        True,
+        WS_OPCODE_BINARY,
+        comp.as_span(),
+        Optional(mk.copy()),
+        rsv1=True,
+    )
+    codec.feed(wire3.as_span())
+    var m3 = codec.next_message().value().copy()
+    assert_true(m3.is_binary())
+    assert_equal(len(m3.data), 80 * 1024)
+    _ = m3^
+    assert_true(codec.decomp_slab_capacity() <= 4096)
+
+    # 1d. Explicit shrink_buffers() keeps normal codec functional
+    codec.shrink_buffers()
+    var small_wire = BytesMut(capacity=64)
+    WsFrameCodec.encode_frame(
+        small_wire,
+        True,
+        WS_OPCODE_TEXT,
+        "ok-after-shrink".as_bytes(),
+        Optional(mk.copy()),
+    )
+    codec.feed(small_wire.as_span())
+    var m4 = codec.next_message().value().copy()
+    assert_equal(m4.as_text(), "ok-after-shrink")
+
+    # 2. P1-21b: _validate_selected_protocol inspects ALL Sec-WebSocket-Protocol headers
+    var offered = List[String]()
+    offered.append(String("chat.v1"))
+    offered.append(String("echo"))
+
+    # 2a. Single matching header accepted
+    var h_ok = HeaderMap()
+    h_ok.append(HeaderId.SEC_WEBSOCKET_PROTOCOL, "chat.v1")
+    var r_ok = Response(status=StatusCode.OK, headers=h_ok^, body=Body.empty())
+    assert_equal(_validate_selected_protocol(r_ok, offered).value(), "chat.v1")
+
+    # 2b. Duplicate identical Sec-WebSocket-Protocol headers rejected
+    var h_dup_same = HeaderMap()
+    h_dup_same.append(HeaderId.SEC_WEBSOCKET_PROTOCOL, "chat.v1")
+    h_dup_same.append(HeaderId.SEC_WEBSOCKET_PROTOCOL, "chat.v1")
+    var r_dup_same = Response(
+        status=StatusCode.OK, headers=h_dup_same^, body=Body.empty()
+    )
+    var dup_same_rejected = False
+    try:
+        _ = _validate_selected_protocol(r_dup_same, offered)
+    except err:
+        assert_equal(err.code, WsErrorCode.HANDSHAKE_FAILED)
+        dup_same_rejected = True
+    assert_true(dup_same_rejected)
+
+    # 2c. Duplicate conflicting Sec-WebSocket-Protocol headers rejected
+    var h_dup_diff = HeaderMap()
+    h_dup_diff.append(HeaderId.SEC_WEBSOCKET_PROTOCOL, "chat.v1")
+    h_dup_diff.append(HeaderId.SEC_WEBSOCKET_PROTOCOL, "echo")
+    var r_dup_diff = Response(
+        status=StatusCode.OK, headers=h_dup_diff^, body=Body.empty()
+    )
+    var dup_diff_rejected = False
+    try:
+        _ = _validate_selected_protocol(r_dup_diff, offered)
+    except err:
+        assert_equal(err.code, WsErrorCode.HANDSHAKE_FAILED)
+        dup_diff_rejected = True
+    assert_true(dup_diff_rejected)
+
+    # 2d. Comma-joined multiple values in single header rejected
+    var h_comma = HeaderMap()
+    h_comma.append(HeaderId.SEC_WEBSOCKET_PROTOCOL, "chat.v1, echo")
+    var r_comma = Response(
+        status=StatusCode.OK, headers=h_comma^, body=Body.empty()
+    )
+    var comma_rejected = False
+    try:
+        _ = _validate_selected_protocol(r_comma, offered)
+    except err:
+        assert_equal(err.code, WsErrorCode.HANDSHAKE_FAILED)
+        comma_rejected = True
+    assert_true(comma_rejected)
+
+    # 2e. Empty Sec-WebSocket-Protocol header rejected
+    var h_empty = HeaderMap()
+    h_empty.append(HeaderId.SEC_WEBSOCKET_PROTOCOL, "   ")
+    var r_empty = Response(
+        status=StatusCode.OK, headers=h_empty^, body=Body.empty()
+    )
+    var empty_rejected = False
+    try:
+        _ = _validate_selected_protocol(r_empty, offered)
+    except err:
+        assert_equal(err.code, WsErrorCode.HANDSHAKE_FAILED)
+        empty_rejected = True
+    assert_true(empty_rejected)
 
 
 def main() raises:

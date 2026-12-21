@@ -73,7 +73,16 @@ struct WsReadTransport(Deinitable, Movable):
             if self._h2:
                 self._h2.unsafe_take().close_with(io, timeout, stop_token)
         elif self._h1:
-            self._h1.unsafe_take().close(io)
+            var h1 = self._h1.unsafe_take()
+            if stop_token.stop_requested():
+                h1^.abort(io)
+                return
+            if case .some(t) = timeout:
+                if t.as_ns() == 0:
+                    h1^.abort(io)
+                    return
+                h1.set_io_timeout(timeout)
+            h1^.close(io)
 
     def abort[I: Io](deinit self, mut io: I):
         if self._is_h2:
@@ -151,7 +160,16 @@ struct WsWriteTransport(Deinitable, Movable):
             if self._h2:
                 self._h2.unsafe_take().close_with(io, timeout, stop_token)
         elif self._h1:
-            self._h1.unsafe_take().close(io)
+            var h1 = self._h1.unsafe_take()
+            if stop_token.stop_requested():
+                h1^.abort(io)
+                return
+            if case .some(t) = timeout:
+                if t.as_ns() == 0:
+                    h1^.abort(io)
+                    return
+                h1.set_io_timeout(timeout)
+            h1^.close(io)
 
     def abort[I: Io](deinit self, mut io: I):
         if self._is_h2:
@@ -277,7 +295,16 @@ struct WsTransport(Deinitable, Movable):
             if self._h2:
                 self._h2.unsafe_take().close_with(io, timeout, stop_token)
         elif self._h1:
-            self._h1.unsafe_take().close(io, timeout)
+            var h1 = self._h1.unsafe_take()
+            if stop_token.stop_requested():
+                h1^.abort(io)
+                return
+            if case .some(t) = timeout:
+                if t.as_ns() == 0:
+                    h1^.abort(io)
+                    return
+                h1.set_io_timeout(timeout)
+            h1^.close(io, timeout)
 
     def abort[I: Io](deinit self, mut io: I):
         if self._is_h2:

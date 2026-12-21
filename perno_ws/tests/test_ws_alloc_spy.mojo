@@ -1,6 +1,6 @@
 """Steady-state `alloc_spy == 0` verification for `perno_ws` (uncompressed & RFC 7692 `permessage-deflate`)."""
 
-from std.collections import Array, Span
+from std.collections import Array, List, Span
 from std.ffi import OwnedDLHandle
 from std.os import getenv
 from std.testing import TestSuite, assert_equal, assert_true
@@ -10,9 +10,11 @@ from perno_compress.spi import RawDeflateStreamEncoder
 from perno_ws import (
     NegotiatedPerMessageDeflate,
     PerMessageDeflateConfig,
+    WsCloseCode,
     WsConfig,
+    WsMessage,
 )
-from perno_ws.spi import WS_OPCODE_TEXT, WsFrameCodec
+from perno_ws.spi import WS_OPCODE_BINARY, WS_OPCODE_TEXT, WsFrameCodec
 
 
 def test_ws_codec_alloc_spy_zero_plain_and_deflate() raises:
@@ -134,6 +136,63 @@ def test_ws_codec_alloc_spy_zero_plain_and_deflate() raises:
             f_count(),
             UInt64(0),
             "permessage-deflate WsFrameCodec steady-state must hit 0 allocs",
+        )
+
+    # 3. After an oversized message triggers peak buffer shrinking back to 4 KiB,
+    #    steady-state small messages AND Close frame encoding MUST return to 0 allocs!
+    var shrink_cfg = WsConfig(max_retained_buffer_bytes=32 * 1024)
+    var shrink_codec = WsFrameCodec(config=shrink_cfg, is_server=True)
+    var big = List[UInt8](capacity=64 * 1024)
+    big.resize(64 * 1024, UInt8(ord("Z")))
+    var big_wire = BytesMut(capacity=70 * 1024)
+    WsFrameCodec.encode_frame(
+        big_wire, True, WS_OPCODE_BINARY, Span(big), Optional(mk.copy())
+    )
+    shrink_codec.feed(big_wire.as_span())
+    var big_msg = shrink_codec.next_message().value().copy()
+    assert_equal(len(big_msg.data), 64 * 1024)
+    _ = big_msg^
+    assert_true(shrink_codec.rx_capacity() <= 4096)
+    assert_true(shrink_codec.payload_slab_capacity() <= 4096)
+
+    # Warm up steady state after shrink, then verify 0 allocs
+    for _ in range(4):
+        wire.clear()
+        WsFrameCodec.encode_frame(
+            wire, True, WS_OPCODE_TEXT, payload.as_bytes(), Optional(mk.copy())
+        )
+        shrink_codec.feed(wire.as_span())
+        var mo = shrink_codec.next_message()
+        var m = mo.unsafe_take()
+        _ = m^
+        _ = mo^
+
+    if spy_active:
+        var f_reset = dl.get_function[NoneType]("perno_alloc_spy_thread_reset")
+        var f_count = dl.get_function[UInt64]("perno_alloc_spy_thread_count")
+        var close_msg = WsMessage.close(WsCloseCode.NORMAL, "bye")
+        f_reset()
+        for _ in range(64):
+            wire.clear()
+            WsFrameCodec.encode_frame(
+                wire,
+                True,
+                WS_OPCODE_TEXT,
+                payload.as_bytes(),
+                Optional(mk.copy()),
+            )
+            shrink_codec.feed(wire.as_span())
+            var mo = shrink_codec.next_message()
+            var m = mo.unsafe_take()
+            assert_equal(len(m.data), payload.byte_length())
+            _ = m^
+            _ = mo^
+            wire.clear()
+            WsFrameCodec.encode_message(wire, close_msg, Optional(mk.copy()))
+        assert_equal(
+            f_count(),
+            UInt64(0),
+            "post-shrink steady-state & Close encoding must hit 0 allocs",
         )
     _ = dl^
 

@@ -35,6 +35,7 @@ from perno.spi import (
 from perno_http import (
     Body,
     BodyChannel,
+    BodyStream,
     ClientConnection,
     DateCache,
     H2SettingsConfig,
@@ -65,6 +66,9 @@ from perno_tls import (
     TlsServerConfig,
 )
 from perno_ws import (
+    ClosingWebSocket,
+    ClosingWsReadHalf,
+    ClosingWsWriteHalf,
     NegotiatedPerMessageDeflate,
     PerMessageDeflateConfig,
     WebSocket,
@@ -81,8 +85,13 @@ from perno_ws import (
     WsWriteHalf,
 )
 from perno_ws.spi import (
+    WS_OPCODE_CLOSE,
+    WS_OPCODE_PING,
+    WS_OPCODE_TEXT,
     WsFrameCodec,
     WsServerHandshake,
+    WsTransport,
+    compute_ws_accept,
     validate_h1_ws_upgrade,
     validate_h2_ws_connect,
 )
@@ -1679,6 +1688,541 @@ def test_ws_v02_verifier_guards_dst() raises:
         return True
 
     assert_true(sim_run(_entry, seed=47, strict_fds=True).into_value())
+
+
+# ===-----------------------------------------------------------------------===#
+# Test 7: Wave 2 Regressions (P1-17 Split Control Frames, P1-18 Linear Guards
+#         & Close Drain > 32 Frames & H1 close_with, P1-21b 2xx & Dup Proto,
+#         P1-22 WsClient Cached TlsConnector Reuse)
+# ===-----------------------------------------------------------------------===#
+
+
+struct _RawWsPeerArg(Deinitable, Movable):
+    var listener: TcpListener
+    var mode: Int
+    var result_out: MutPointer[Int, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        var listener: TcpListener,
+        mode: Int,
+        result_out: MutPointer[Int, MutUntrackedOrigin],
+    ):
+        self.listener = listener^
+        self.mode = mode
+        self.result_out = result_out
+
+    def into_parts(
+        deinit self,
+    ) -> Tuple[TcpListener, Int, MutPointer[Int, MutUntrackedOrigin]]:
+        return (self.listener^, self.mode, self.result_out)
+
+
+def _extract_ws_key_from_raw_req(req_bytes: Span[UInt8, _]) -> String:
+    var s = String(from_utf8_lossy=req_bytes)
+    var lines = s.split("\r\n")
+    for i in range(len(lines)):
+        var line = String(lines[i])
+        if line.lower().startswith("sec-websocket-key:"):
+            return String(line[byte=18:].strip())
+    return String()
+
+
+def _raw_ws_peer_server[I: Io](mut io: I, var arg: _RawWsPeerArg) raises:
+    """Raw RFC 6455 server for testing split control frames, >32 drain, and dup protocol headers.
+
+    mode 0: Send PING("sp-ping"), expect PONG("sp-ping"), send 2 data frames while client writes,
+            then initiate CLOSE(1000) and expect CLOSE(1000) echo -> sets result_out = 100.
+    mode 1: Send invalid masked server frame -> expect client to emit CLOSE(1002) -> sets result_out = 1002.
+    mode 2: Queue 45 small text frames + CLOSE(1000) after client sends CLOSE -> sets result_out = 45.
+    mode 3: Return 101 with duplicate Sec-WebSocket-Protocol headers -> sets result_out = 3.
+    """
+    var listener, mode, result_out = arg^.into_parts()
+    try:
+        var peer = listener.accept(io)
+        var req_buf = Array[UInt8, 2048](fill=UInt8(0))
+        var n_req = peer.read(io, Span(req_buf))
+        var key = _extract_ws_key_from_raw_req(
+            Span(req_buf).unsafe_subspan(offset=0, length=n_req)
+        )
+        var acc = compute_ws_accept(key.as_bytes())
+        var resp: String
+        if mode == 3:
+            resp = String(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Accept: "
+                ),
+                acc,
+                (
+                    "\r\n"
+                    "Sec-WebSocket-Protocol: chat.v1\r\n"
+                    "Sec-WebSocket-Protocol: echo\r\n\r\n"
+                ),
+            )
+            _ = peer.send_all(io, resp.as_bytes())
+            result_out[] = 3
+            peer^.close(io)
+        else:
+            resp = String(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Accept: "
+                ),
+                acc,
+                "\r\n\r\n",
+            )
+            _ = peer.send_all(io, resp.as_bytes())
+
+            var codec = WsFrameCodec(config=WsConfig(), is_server=True)
+            var wire = BytesMut(capacity=1024)
+            var rx = Array[UInt8, 1024](fill=UInt8(0))
+
+            if mode == 0:
+                # Send PING while split client reader is listening
+                wire.clear()
+                WsFrameCodec.encode_frame(
+                    wire, True, WS_OPCODE_PING, "sp-ping".as_bytes(), None
+                )
+                _ = peer.send_all(io, wire.as_span())
+
+                # Wait for client's PONG("sp-ping") and client's text message ("from-wh")
+                var got_pong = False
+                var got_text = False
+                while not (got_pong and got_text):
+                    var r = peer.read(io, Span(rx))
+                    if r <= 0:
+                        break
+                    codec.feed(Span(rx).unsafe_subspan(offset=0, length=r))
+                    while True:
+                        var mo = codec.next_message()
+                        if not mo:
+                            break
+                        var m = mo.unsafe_take()
+                        if (
+                            m.is_pong()
+                            and String(from_utf8_lossy=m.data.as_span())
+                            == "sp-ping"
+                        ):
+                            got_pong = True
+                        elif m.is_text() and m.as_text() == "from-wh":
+                            got_text = True
+
+                # Server initiates CLOSE(1000) and expects client WsReadHalf to echo CLOSE(1000)
+                wire.clear()
+                WsFrameCodec.encode_message(
+                    wire, WsMessage.close(WsCloseCode.NORMAL, "srv-close"), None
+                )
+                _ = peer.send_all(io, wire.as_span())
+
+                var got_close_echo = False
+                while not got_close_echo:
+                    var r = peer.read(io, Span(rx))
+                    if r <= 0:
+                        break
+                    codec.feed(Span(rx).unsafe_subspan(offset=0, length=r))
+                    while True:
+                        var mo = codec.next_message()
+                        if not mo:
+                            break
+                        var m = mo.unsafe_take()
+                        if m.is_close() and m.close_code == WsCloseCode.NORMAL:
+                            got_close_echo = True
+                            break
+                if got_pong and got_text and got_close_echo:
+                    result_out[] = 100
+            elif mode == 1:
+                # Send illegal MASKED server frame to client -> client WsReadHalf must emit CLOSE(1002)!
+                var mk: Array[UInt8, 4] = [0x12, 0x34, 0x56, 0x78]
+                wire.clear()
+                WsFrameCodec.encode_frame(
+                    wire,
+                    True,
+                    WS_OPCODE_TEXT,
+                    "illegal".as_bytes(),
+                    Optional(mk^),
+                )
+                _ = peer.send_all(io, wire.as_span())
+
+                while True:
+                    var r = peer.read(io, Span(rx))
+                    if r <= 0:
+                        break
+                    codec.feed(Span(rx).unsafe_subspan(offset=0, length=r))
+                    var mo = codec.next_message()
+                    if mo:
+                        var m = mo.unsafe_take()
+                        if m.is_close():
+                            result_out[] = Int(m.close_code)
+                            break
+            elif mode == 2:
+                # Send 45 small queued frames + CLOSE(1000) before reading client's CLOSE
+                for i in range(45):
+                    wire.clear()
+                    WsFrameCodec.encode_frame(
+                        wire,
+                        True,
+                        WS_OPCODE_TEXT,
+                        String("q", i).as_bytes(),
+                        None,
+                    )
+                    _ = peer.send_all(io, wire.as_span())
+                wire.clear()
+                WsFrameCodec.encode_message(
+                    wire, WsMessage.close(WsCloseCode.NORMAL, "after-45"), None
+                )
+                _ = peer.send_all(io, wire.as_span())
+                # Wait for client's CLOSE(1000)
+                while True:
+                    var r = peer.read(io, Span(rx))
+                    if r <= 0:
+                        break
+                    codec.feed(Span(rx).unsafe_subspan(offset=0, length=r))
+                    var mo = codec.next_message()
+                    if mo and mo.value().is_close():
+                        result_out[] = 45
+                        break
+
+            peer^.close(io)
+    except:
+        pass
+    listener^.close(io)
+
+
+struct _SplitConcurrentPingWriterArg(Deinitable, Movable):
+    var wh: WsWriteHalf
+
+    def __init__(out self, var wh: WsWriteHalf):
+        self.wh = wh^
+
+    def into_wh(deinit self) -> WsWriteHalf:
+        return self.wh^
+
+
+def _split_concurrent_ping_writer[
+    I: Io
+](mut io: I, var arg: _SplitConcurrentPingWriterArg) raises:
+    var wh = arg^.into_wh()
+    with wh^.closing(io) as w:
+        w.send_text(io, "from-wh")
+        # Stay open briefly so WsReadHalf can echo peer's CLOSE(1000)
+        io.sleep(Duration.ms(30))
+        # After peer's CLOSE was echoed by WsReadHalf, data send MUST fail with CLOSED!
+        var closed_err = False
+        try:
+            w.send_text(io, "must-fail-after-peer-close")
+        except err:
+            assert_equal(err.code, WsErrorCode.CLOSED)
+            closed_err = True
+        assert_true(closed_err)
+
+
+def test_wave2_split_control_linear_guards_drain_2xx_and_tls_cache_dst() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        # 1. P1-17: Split full-duplex auto_pong + peer CLOSE echo + data-after-close rejection
+        var peer_res0: Int = 0
+        var l0 = TcpListener.bind(io, SockAddr.localhost(0))
+        var p0 = l0.local_addr().port()
+        var grp0 = IoGroup.for_io(io)
+        grp0.spawn(
+            io,
+            _RawWsPeerArg(
+                l0^,
+                0,
+                Pointer(to=peer_res0).unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            _raw_ws_peer_server[FiberIo[SimProactor]],
+        )
+        var cli_h1 = WsClient(
+            WsClientConfig(
+                ws=WsConfig(auto_pong=True),
+                transport_mode=WsTransportMode.H1_ONLY,
+            )
+        )
+        var ws0 = cli_h1.connect(io, String("ws://127.0.0.1:", p0, "/split"))
+        var rh0, wh0 = ws0^.into_split(io)
+        var sub0 = IoGroup.for_io(io)
+        sub0.spawn(
+            io,
+            _SplitConcurrentPingWriterArg(wh0^),
+            _split_concurrent_ping_writer[FiberIo[SimProactor]],
+            usable_stack_bytes=128 * 1024,
+        )
+        with rh0^.closing(io) as r0:
+            var m_ping = r0.recv(io).value().copy()
+            assert_true(m_ping.is_ping())
+            assert_equal(
+                String(from_utf8_lossy=m_ping.data.as_span()), "sp-ping"
+            )
+            var m_close = r0.recv(io).value().copy()
+            assert_true(m_close.is_close())
+            assert_equal(m_close.close_code, WsCloseCode.NORMAL)
+        _ = sub0^.wait_all(io)
+        _ = grp0^.wait_all(io)
+        assert_equal(peer_res0, 100)
+
+        # 2. P1-17: Split full-duplex protocol-error CLOSE(1002) emission on WsReadHalf.recv
+        var peer_res1: Int = 0
+        var l1 = TcpListener.bind(io, SockAddr.localhost(0))
+        var p1 = l1.local_addr().port()
+        var grp1 = IoGroup.for_io(io)
+        grp1.spawn(
+            io,
+            _RawWsPeerArg(
+                l1^,
+                1,
+                Pointer(to=peer_res1).unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            _raw_ws_peer_server[FiberIo[SimProactor]],
+        )
+        var ws1 = cli_h1.connect(io, String("ws://127.0.0.1:", p1, "/badframe"))
+        var rh1, wh1 = ws1^.into_split(io)
+        var proto_err = False
+        try:
+            _ = rh1.recv(io)
+        except err:
+            assert_equal(err.code, WsErrorCode.PROTOCOL_ERROR)
+            assert_equal(err.close_code.value(), WsCloseCode.PROTOCOL_ERROR)
+            proto_err = True
+        assert_true(proto_err)
+        rh1^.close(io)
+        wh1^.close(io)
+        _ = grp1^.wait_all(io)
+        assert_equal(peer_res1, Int(WsCloseCode.PROTOCOL_ERROR))
+
+        # 3. P1-18: WebSocket.close drains >32 queued frames (45 frames!) before peer CLOSE
+        var peer_res2: Int = 0
+        var l2 = TcpListener.bind(io, SockAddr.localhost(0))
+        var p2 = l2.local_addr().port()
+        var grp2 = IoGroup.for_io(io)
+        grp2.spawn(
+            io,
+            _RawWsPeerArg(
+                l2^,
+                2,
+                Pointer(to=peer_res2).unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            _raw_ws_peer_server[FiberIo[SimProactor]],
+        )
+        var ws2 = cli_h1.connect(io, String("ws://127.0.0.1:", p2, "/drain45"))
+        # Use ClosingWebSocket linear guard (`with ws2^.closing(io) as h:`)!
+        with ws2^.closing(io) as h2:
+            assert_false(h2.is_h2())
+        _ = grp2^.wait_all(io)
+        assert_equal(peer_res2, 45)
+
+        # 4. P1-18: H1 WsReadHalf/WsWriteHalf close_with honors stop_token & timeout
+        var srv_s = HttpServer(ServerConfig())
+        var svc_s = _WsEchoService(PerMessageDeflateConfig())
+        var upg_s = _WsH1UpgradeHandler(PerMessageDeflateConfig())
+        var dc_s = DateCache()
+        var l_s = TcpListener.bind(io, SockAddr.localhost(0))
+        var p_s = l_s.local_addr().port()
+        var stop_s = StopSource()
+        var tok_s = stop_s.token()
+        var grp_s = IoGroup.for_io(io)
+        grp_s.spawn(
+            io,
+            _PlainSrvArg[SimProactor](
+                Pointer(to=srv_s).unsafe_origin_cast[MutUntrackedOrigin](),
+                l_s^,
+                Pointer(to=svc_s).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=upg_s).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=dc_s).unsafe_origin_cast[MutUntrackedOrigin](),
+                tok_s,
+            ),
+            _plain_srv_entry[SimProactor],
+            usable_stack_bytes=256 * 1024,
+        )
+        try:
+            var ws_cw = cli_h1.connect(
+                io, String("ws://127.0.0.1:", p_s, "/echo")
+            )
+            var rh_cw, wh_cw = ws_cw^.into_split(io)
+            var already_stopped_src = StopSource()
+            _ = already_stopped_src.request_stop(io.worker())
+            var stopped_tok = already_stopped_src.token()
+            wh_cw^.close_with(io, Optional(Duration.ms(50)), stopped_tok)
+            rh_cw^.close_with(io, Optional(Duration.ms(0)), StopToken())
+
+            # ClosingWebSocket explicit .close() and .abort()
+            var ws_cl = cli_h1.connect(
+                io, String("ws://127.0.0.1:", p_s, "/echo")
+            )
+            var g_cl = ws_cl^.closing(io)
+            g_cl^.close(WsCloseCode.NORMAL, "explicit")
+
+            var ws_ab = cli_h1.connect(
+                io, String("ws://127.0.0.1:", p_s, "/echo")
+            )
+            var g_ab = ws_ab^.closing(io)
+            g_ab^.abort()
+        except err:
+            _ = stop_s.request_stop(io.worker())
+            _ = grp_s^.wait_all(io)
+            raise Error(String(err))
+        _ = stop_s.request_stop(io.worker())
+        _ = grp_s^.wait_all(io)
+
+        # 5. P1-21b: Duplicate Sec-WebSocket-Protocol headers rejected over H1 101
+        var peer_res3: Int = 0
+        var l3 = TcpListener.bind(io, SockAddr.localhost(0))
+        var p3 = l3.local_addr().port()
+        var grp3 = IoGroup.for_io(io)
+        grp3.spawn(
+            io,
+            _RawWsPeerArg(
+                l3^,
+                3,
+                Pointer(to=peer_res3).unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            _raw_ws_peer_server[FiberIo[SimProactor]],
+        )
+        var protos_dup = List[String]()
+        protos_dup.append(String("chat.v1"))
+        protos_dup.append(String("echo"))
+        var cli_dup = WsClient(
+            WsClientConfig(
+                transport_mode=WsTransportMode.H1_ONLY,
+                protocols=protos_dup^,
+            )
+        )
+        var dup_rejected = False
+        try:
+            var _ws_dup = cli_dup.connect(
+                io, String("ws://127.0.0.1:", p3, "/dup-proto")
+            )
+            _ws_dup^.abort(io)
+        except err:
+            assert_equal(err.code, WsErrorCode.HANDSHAKE_FAILED)
+            dup_rejected = True
+        assert_true(dup_rejected)
+        _ = grp3^.wait_all(io)
+        assert_equal(peer_res3, 3)
+
+        # 6. P1-21b: WsClient._finish_h2_connect accepts any 2xx (201 Created, 204 No Content)
+        var tx_201, _body_201 = BodyChannel.open(io, capacity=4)
+        var h2_201 = H2StreamIo.from_server_parts(
+            BodyStream.from_chunks(List[Bytes]()), tx_201^, None
+        )
+        var resp_201 = Response(
+            status=StatusCode.CREATED,
+            version=Version.HTTP_2_0,
+            body=Body.empty(),
+        )
+        var ws_201 = cli_h1._finish_h2_connect(
+            io, resp_201, Optional(h2_201^), StopToken()
+        )
+        assert_true(ws_201.is_h2())
+        ws_201^.abort(io)
+
+        var tx_204, _body_204 = BodyChannel.open(io, capacity=4)
+        var h2_204 = H2StreamIo.from_server_parts(
+            BodyStream.from_chunks(List[Bytes]()), tx_204^, None
+        )
+        var resp_204 = Response(
+            status=StatusCode.NO_CONTENT,
+            version=Version.HTTP_2_0,
+            body=Body.empty(),
+        )
+        var ws_204 = cli_h1._finish_h2_connect(
+            io, resp_204, Optional(h2_204^), StopToken()
+        )
+        assert_true(ws_204.is_h2())
+        ws_204^.abort(io)
+
+        # 7. P1-22: WsClient caches shard-local TlsConnector + SessionCache across connects
+        var alpn_h2 = List[String]()
+        alpn_h2.append(String("h2"))
+        var acceptor, connector = _make_tls_acceptor_and_connector(
+            alpn_h2, alpn_h2
+        )
+        var h2_cfg = H2SettingsConfig()
+        h2_cfg.enable_connect_protocol = True
+        var srv_tls = HttpServer(ServerConfig(h2=h2_cfg))
+        var ws_grp_tls = IoGroup.for_io(io)
+        var svc_tls = _H2WsService[SimProactor](
+            Pointer(to=ws_grp_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+            PerMessageDeflateConfig(),
+        )
+        var upg_tls = _WsH1UpgradeHandler(PerMessageDeflateConfig())
+        var dc_tls = DateCache()
+        var l_tls = TcpListener.bind(io, SockAddr.localhost(0))
+        var p_tls = l_tls.local_addr().port()
+        var stop_tls = StopSource()
+        var tok_tls = stop_tls.token()
+        var grp_tls = IoGroup.for_io(io)
+        grp_tls.spawn(
+            io,
+            _TlsH2SrvArg[SimProactor](
+                Pointer(to=srv_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+                l_tls^,
+                Pointer(to=acceptor).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=upg_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=dc_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+                tok_tls,
+            ),
+            _tls_h2_srv_entry[SimProactor],
+            usable_stack_bytes=256 * 1024,
+        )
+        try:
+            var cli_tls = WsClient(
+                WsClientConfig(
+                    transport_mode=WsTransportMode.H2_ONLY,
+                    tls_connector=Optional(connector.copy()),
+                )
+            )
+            assert_false(cli_tls.has_cached_tls())
+            assert_equal(cli_tls.tls_connector_builds(), UInt64(0))
+
+            var url_tls = String("wss://127.0.0.1:", p_tls, "/cache-test")
+            for iter in range(3):
+                var ws_c = cli_tls.connect(io, url_tls)
+                ws_c.send_text(io, String("cached-", iter))
+                assert_equal(
+                    ws_c.recv(io).value().as_text(),
+                    String("echo:cached-", iter),
+                )
+                ws_c^.close(io)
+
+            # Connector MUST be built ONCE and reused across all 3 connects!
+            assert_true(cli_tls.has_cached_tls())
+            assert_equal(cli_tls.tls_connector_builds(), UInt64(1))
+            assert_true(cli_tls.tls_session_cache_len() >= 1)
+
+            # Copying WsClient MUST isolate the shard-local cache!
+            var cli_copy = cli_tls.copy()
+            assert_false(cli_copy.has_cached_tls())
+            assert_equal(cli_copy.tls_connector_builds(), UInt64(0))
+        except err:
+            _ = stop_tls.request_stop(io.worker())
+            _ = grp_tls^.wait_all(io)
+            _ = ws_grp_tls^.wait_all(io)
+            raise err^
+        _ = stop_tls.request_stop(io.worker())
+        _ = grp_tls^.wait_all(io)
+        _ = ws_grp_tls^.wait_all(io)
+
+        _ = tok_s^
+        _ = tok_tls^
+        _ = srv_s^
+        _ = svc_s^
+        _ = upg_s^
+        _ = dc_s^
+        _ = srv_tls^
+        _ = svc_tls^
+        _ = upg_tls^
+        _ = dc_tls^
+        _ = acceptor^
+        _ = connector^
+        return True
+
+    assert_true(sim_run(_entry, seed=48, strict_fds=True).into_value())
 
 
 def main() raises:
