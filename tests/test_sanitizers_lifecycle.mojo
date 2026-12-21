@@ -21,7 +21,6 @@ from std.memory import (
     dealloc,
 )
 from std.sys import CompilationTarget
-from std.sys.defines import get_defined_bool, get_defined_int
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 from std.time import sleep
 
@@ -636,10 +635,9 @@ def test_multishard_serve_all_shards_shared_make_service_and_h2_client() raises:
     comptime P = KqueueProactor if CompilationTarget.is_macos() else EpollProactor
     var backend = OpenSsl3Backend()
     _run_multishard_tsan_pass[P](backend, use_tls=False, num_shards=2)
-    # Single-shard TLS 1.3 H2 pass keeps `enable_tickets=True` even under TSan
-    # to cover TLS 1.3 NewSessionTicket + SessionCache + split H2 reader/writer fibers.
+    # Both single-shard and multi-shard TLS 1.3 H2 passes keep `enable_tickets=True`
+    # under TSan to cover TLS 1.3 NewSessionTicket + SessionCache + concurrent shards.
     _run_multishard_tsan_pass[P](backend, use_tls=True, num_shards=1)
-    # Multi-shard TLS 1.3 H2 pass exercises concurrent accept/serve across 2 shards.
     _run_multishard_tsan_pass[P](backend, use_tls=True, num_shards=2)
     _ = backend^
 
@@ -751,14 +749,6 @@ def _run_multishard_tsan_pass[
     var scfg = ServerConfig()
     var cli_conn: Optional[TlsConnector]
     if use_tls:
-        comptime IS_TSAN = (
-            get_defined_int["__SANITIZE_THREAD", 0]() != 0
-            or get_defined_bool["PERNO_SANITIZE_THREAD", False]()
-        )
-        # Pinned perno-tls (`5deeb586`) races in `perno_tls::context::_ticket_key_evp_cb`
-        # under TSan only when >=2 server shards concurrently share one copied `TlsAcceptor`;
-        # single-shard (`num_shards=1`) keeps `enable_tickets=True` under TSan.
-        var use_tickets = True if (num_shards <= 1 or not IS_TSAN) else False
         var chain = server_chain_pem()
         var alpn = List[String]()
         alpn.append(String("h2"))
@@ -770,7 +760,7 @@ def _run_multishard_tsan_pass[
                     SERVER_KEY_PEM.as_bytes(),
                     Optional(backend.copy()),
                 ),
-                enable_tickets=use_tickets,
+                enable_tickets=True,
                 tls_config=TlsConfig(
                     preset=TlsProtocolPreset.TLS_1_3_ONLY,
                     alpn_protocols=alpn.copy(),
@@ -849,6 +839,81 @@ def _run_multishard_tsan_pass[
         assert_equal(req_cnt.load[ordering=Ordering.acquire](), expected)
         _ = coord^
         _ = srv^
+
+
+struct _ExtCaptureThreadArg(not Movable):
+    var ext: Optional[Extensions]
+    var counter: MutPointer[_ExtCounter, MutUntrackedOrigin]
+    var round_idx: Int
+
+    def __init__(
+        out self,
+        var ext: Extensions,
+        counter: MutPointer[_ExtCounter, MutUntrackedOrigin],
+        round_idx: Int,
+    ):
+        self.ext = Optional(ext^)
+        self.counter = counter
+        self.round_idx = round_idx
+
+
+def _ext_capture_worker(
+    raw: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var arg = raw.unsafe_bitcast[_ExtCaptureThreadArg]()
+    var ext = arg[].ext.unsafe_take()
+    var cp = arg[].counter
+    var r = arg[].round_idx
+    _ = ext.insert(_TrackedExtA(String("tsan-", r), cp))
+    _ = ext.insert(_TrackedExtB(8, cp))
+    var removed_b = ext.remove[_TrackedExtB]()
+    _ = removed_b^
+    _ = ext^
+    return MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+
+
+def test_extensions_upgrade_capture_cross_thread_tsan() raises:
+    var ctr = _ExtCounter()
+    var cp = Pointer(to=ctr).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    for r in range(80):
+        var ext = Extensions()
+        var cap = ext._create_upgrade_capture()
+        var arg = _ExtCaptureThreadArg(ext^, cp, r)
+        var th = Thread.spawn(
+            _ext_capture_worker,
+            Pointer(to=arg)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        if (r & 1) == 0:
+            # Ordered handoff: worker drops ext -> main reclaims uniquely
+            assert_equal(th.join(), Int32(0))
+            var recovered = cap^.try_into_unique_extensions()
+            assert_equal(recovered.len(), 1)
+            assert_equal(
+                recovered.get[_TrackedExtA]().value()[].tag,
+                String("tsan-", r),
+            )
+            _ = recovered^
+        else:
+            # Concurrent race: main calls try_into_unique_extensions while worker
+            # is mutating/dropping ext -> zero TSan races, zero leaks!
+            var maybe_ext = cap^.try_into_unique_extensions()
+            if not maybe_ext.is_empty():
+                assert_equal(
+                    maybe_ext.get[_TrackedExtA]().value()[].tag,
+                    String("tsan-", r),
+                )
+            _ = maybe_ext^
+            assert_equal(th.join(), Int32(0))
+        _ = arg^
+
+    assert_equal(
+        ctr.constructed.load[ordering=Ordering.acquire](),
+        ctr.destroyed.load[ordering=Ordering.acquire](),
+    )
+    assert_true(ctr.constructed.load[ordering=Ordering.acquire]() >= 160)
 
 
 def main() raises:

@@ -613,13 +613,30 @@ struct H1ClientConn(
 
             if case .some(var bstream) = req.body.take_stream():
                 while True:
-                    var chunk_opt = bstream.next_chunk(io)
+                    var chunk_opt: Optional[Bytes]
+                    try:
+                        var tmo_chunk = _remaining_timeout(io, deadline_ns)
+                        chunk_opt = bstream.next_chunk(
+                            io,
+                            timeout=tmo_chunk,
+                            stop_token=stop_token,
+                        )
+                    except err:
+                        bstream.abort()
+                        box[].errored = True
+                        raise err^
                     if not chunk_opt:
                         break
                     var chunk = chunk_opt.unsafe_take()
                     if len(chunk) == 0:
                         continue
-                    var tmo2 = _remaining_timeout(io, deadline_ns)
+                    var tmo2: Optional[Duration]
+                    try:
+                        tmo2 = _remaining_timeout(io, deadline_ns)
+                    except err:
+                        bstream.abort()
+                        box[].errored = True
+                        raise err^
                     try:
                         if has_explicit_cl:
                             box[].stream.unsafe_value().write_all(
@@ -657,7 +674,13 @@ struct H1ClientConn(
                 if not Bool(early_resp_write_err) and not has_explicit_cl:
                     var tr_opt = bstream.take_trailers()
                     H1Encoder.encode_chunk_end(box[].wbuf, tr_opt)
-                    var tmo3 = _remaining_timeout(io, deadline_ns)
+                    var tmo3: Optional[Duration]
+                    try:
+                        tmo3 = _remaining_timeout(io, deadline_ns)
+                    except err:
+                        box[].wbuf.reset_after_write()
+                        box[].errored = True
+                        raise err^
                     try:
                         _ = (
                             box[]

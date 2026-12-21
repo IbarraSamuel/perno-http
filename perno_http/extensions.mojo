@@ -60,7 +60,7 @@ struct _ExtensionsBox(Defaultable, Deinitable, Movable):
     def __init__(out self, *, deinit move: Self):
         self.entries = move.entries^
         self.refcount = Atomic[Int64](
-            move.refcount.load[ordering=Ordering.relaxed]()
+            move.refcount.load[ordering=Ordering.acquire]()
         )
 
     def clear(mut self):
@@ -71,6 +71,70 @@ struct _ExtensionsBox(Defaultable, Deinitable, Movable):
     def __deinit__(deinit self):
         for i in range(len(self.entries)):
             self.entries[i].drop_fn(self.entries[i].ptr)
+
+
+struct _ExtensionsUpgradeCapture(Deinitable, Movable):
+    """Non-`Send`, non-`Copyable` shard-local capture handle for H1 upgrade handoff.
+
+    Holds an atomic reference to `_ExtensionsBox` without exposing any read or
+    write access to its entries. After `Service.call` returns,
+    `try_into_unique_extensions()` checks `refcount.load(acquire) == 1` to
+    reclaim exclusive ownership only once the `Request`'s `Extensions` has been
+    destroyed (establishing release-acquire happens-before even if `Extensions`
+    was sent to and dropped on another thread).
+    """
+
+    var _box: Optional[MutPointer[_ExtensionsBox, MutUntrackedOrigin]]
+
+    @inline(.always)
+    def __init__(out self):
+        self._box = None
+
+    @doc_hidden
+    @inline(.always)
+    def __init__(
+        out self,
+        *,
+        _box: Optional[MutPointer[_ExtensionsBox, MutUntrackedOrigin]],
+    ):
+        self._box = _box
+
+    def __deinit__(deinit self):
+        if case .some(box_ptr) = self._box:
+            var prev = box_ptr[].refcount.fetch_sub[
+                ordering=Ordering.acquire_release
+            ](Int64(1))
+            if prev == Int64(1):
+                _ = box_ptr.unsafe_take_pointee()
+                dealloc(
+                    Allocation[_ExtensionsBox](
+                        unsafe_owned_ptr=box_ptr,
+                        layout=Layout[_ExtensionsBox].single(),
+                    )
+                )
+
+    def try_into_unique_extensions(deinit self) -> Extensions:
+        """Converts to a uniquely-owned `Extensions` if no other owner remains.
+
+        Returns an empty `Extensions` (and releases this capture's reference) if
+        the request's `Extensions` is still alive elsewhere (e.g. moved to a
+        background task), guaranteeing zero unsynchronized aliasing.
+        """
+        if case .some(box_ptr) = self._box:
+            if box_ptr[].refcount.load[ordering=Ordering.acquire]() == Int64(1):
+                return Extensions(_box=Optional(box_ptr))
+            var prev = box_ptr[].refcount.fetch_sub[
+                ordering=Ordering.acquire_release
+            ](Int64(1))
+            if prev == Int64(1):
+                _ = box_ptr.unsafe_take_pointee()
+                dealloc(
+                    Allocation[_ExtensionsBox](
+                        unsafe_owned_ptr=box_ptr,
+                        layout=Layout[_ExtensionsBox].single(),
+                    )
+                )
+        return Extensions()
 
 
 struct Extensions(Defaultable, Deinitable, Movable, Send):
@@ -96,12 +160,18 @@ struct Extensions(Defaultable, Deinitable, Movable, Send):
     ):
         self._box = _box
 
-    def _share_ref(mut self) -> Self:
-        """Creates a second `Extensions` handle sharing the same refcounted box.
+    @inline(.always)
+    def _has_box(self) -> Bool:
+        return Bool(self._box)
+
+    def _create_upgrade_capture(mut self) -> _ExtensionsUpgradeCapture:
+        """Creates a non-`Send` capture handle that can only reclaim the box once unique.
         """
         var ptr = self._ensure_box()
-        _ = ptr[].refcount.fetch_add[ordering=Ordering.relaxed](Int64(1))
-        return Self(_box=Optional(ptr))
+        _ = ptr[].refcount.fetch_add[ordering=Ordering.acquire_release](
+            Int64(1)
+        )
+        return _ExtensionsUpgradeCapture(_box=Optional(ptr))
 
     def __deinit__(deinit self):
         if case .some(box_ptr) = self._box:

@@ -54,6 +54,7 @@ from perno_http.spi.h2_frame import (
 from perno_http.spi.hpack import HpackEncoder, HpackPseudoHeaders
 from perno_http.spi.simd_scan import H2_CLIENT_PREFACE
 from perno_http.status import StatusCode
+from perno_http.uri import Uri
 
 
 def _setup_open_server_codec(
@@ -876,6 +877,161 @@ def test_h2_stream_map_recently_reset_window_refund_exhaustion_and_rfc9113() rai
     assert_true(srv_p.step(p6_rx, 6000, pseudo, hdrs, ev, ctrl))
     assert_equal(ev.kind, H2StepEventKind.STREAM_ERROR)
     assert_equal(ev.error_code, H2ErrorCode.PROTOCOL_ERROR)
+
+
+def test_h2_recent_reset_cap_over_64_concurrent_streams() raises:
+    # 1. SERVER: reset > 64 concurrent streams (e.g. 100 of 128 default max) and
+    #    verify in-flight DATA frames for ALL of them (including stream 1) are
+    #    tolerated without spurious GOAWAY(STREAM_CLOSED).
+    var scfg = H2Config()
+    scfg.max_concurrent_streams = 128
+    var srv = _setup_open_server_codec(scfg)
+    var enc = HpackEncoder()
+    var pseudo = HpackPseudoHeaders()
+    var hdrs = HeaderMap()
+    var ev = H2StepEvent()
+    var ctrl = BytesMut()
+
+    var req = Request(
+        method=Method.POST,
+        uri=Uri.from_static("https://reset.example/upload"),
+        body=Body.empty(),
+    )
+    var num_streams = 100
+    for i in range(num_streams):
+        var sid = UInt32(1 + i * 2)
+        var hb = BytesMut(capacity=128)
+        enc.encode_request(req, True, hb, auto_content_length=False)
+        var wire = BytesMut(capacity=256)
+        encode_headers_and_continuations(wire, sid, hb.as_span(), False)
+        ctrl.clear()
+        assert_true(srv.step(wire, UInt64(1000 + i), pseudo, hdrs, ev, ctrl))
+        assert_equal(ev.kind, H2StepEventKind.HEADERS)
+        assert_equal(ev.stream_id, sid)
+
+    assert_equal(srv.active_stream_count(), num_streams)
+
+    # Locally reset all 100 streams concurrently
+    for i in range(num_streams):
+        var sid = UInt32(1 + i * 2)
+        ctrl.clear()
+        srv.mark_local_rst_stream(sid, H2ErrorCode.CANCEL, ctrl)
+    assert_equal(srv.active_stream_count(), 0)
+
+    # Feed delayed in-flight DATA frames for ALL 100 reset streams (oldest first!)
+    for i in range(num_streams):
+        var sid = UInt32(1 + i * 2)
+        var dwire = BytesMut(capacity=32)
+        encode_data_frame_header(dwire, sid, 4, True)
+        dwire.extend("late".as_bytes())
+        ctrl.clear()
+        assert_true(srv.step(dwire, UInt64(2000 + i), pseudo, hdrs, ev, ctrl))
+        assert_equal(ev.kind, H2StepEventKind.NONE)
+        assert_false(srv.is_connection_closed())
+
+    # Fresh stream after >64 resets still succeeds cleanly
+    var fresh_sid = UInt32(1 + num_streams * 2)
+    var fhb = BytesMut(capacity=128)
+    enc.encode_request(req, True, fhb, auto_content_length=False)
+    var fwire = BytesMut(capacity=256)
+    encode_headers_and_continuations(fwire, fresh_sid, fhb.as_span(), True)
+    ctrl.clear()
+    assert_true(srv.step(fwire, UInt64(3000), pseudo, hdrs, ev, ctrl))
+    assert_equal(ev.kind, H2StepEventKind.HEADERS)
+    assert_equal(ev.stream_id, fresh_sid)
+
+    # 2. CLIENT: scale above 256 (max_concurrent_streams=200 -> cap >= 400),
+    #    reset 160 streams, verify delayed response HEADERS for stream 1 is ignored
+    #    cleanly without GOAWAY(PROTOCOL_ERROR).
+    var ccfg = H2Config()
+    ccfg.max_concurrent_streams = 200
+    var cli = H2Codec(role=H2Role.CLIENT, config=ccfg)
+    var s_init = BytesMut(capacity=32)
+    var s_arr: Array[H2Setting, 1] = [
+        H2Setting(H2SettingId.MAX_CONCURRENT_STREAMS, UInt32(256))
+    ]
+    encode_settings_frame(s_init, Span(s_arr))
+    ctrl.clear()
+    assert_true(cli.step(s_init, UInt64(100), pseudo, hdrs, ev, ctrl))
+    assert_equal(ev.kind, H2StepEventKind.SETTINGS_RECEIVED)
+
+    var cli_num = 160
+    var sids = List[UInt32](capacity=cli_num)
+    for _ in range(cli_num):
+        sids.append(cli.open_client_stream(end_stream=True))
+    for i in range(cli_num):
+        ctrl.clear()
+        cli.mark_local_rst_stream(sids[i], H2ErrorCode.CANCEL, ctrl)
+
+    var resp_enc = HpackEncoder()
+    var resp_obj = Response(status=StatusCode.OK)
+    var rhb = BytesMut(capacity=64)
+    resp_enc.encode_response(resp_obj, rhb, auto_content_length=False)
+    var rwire = BytesMut(capacity=128)
+    encode_headers_and_continuations(rwire, sids[0], rhb.as_span(), True)
+    ctrl.clear()
+    assert_true(cli.step(rwire, UInt64(200), pseudo, hdrs, ev, ctrl))
+    assert_equal(ev.kind, H2StepEventKind.NONE)
+    assert_false(cli.is_connection_closed())
+
+
+def test_h2_header_block_buf_shrinks_after_oversized_continuation() raises:
+    var cfg = H2Config()
+    cfg.max_header_block_bytes = 65536
+    cfg.max_header_list_size = 65536
+    cfg.max_continuation_frames = 8
+    var srv = _setup_open_server_codec(cfg)
+    var enc = HpackEncoder(
+        max_table_size=4096, use_huffman=False, use_dynamic_table=False
+    )
+    var pseudo = HpackPseudoHeaders()
+    var hdrs = HeaderMap()
+    var ev = H2StepEvent()
+    var ctrl = BytesMut()
+
+    # Build a >20 KiB header block split across HEADERS + CONTINUATION frames
+    var big_val = BytesMut(capacity=4096)
+    for _ in range(4096):
+        big_val.push(UInt8(ord("a")))
+    var big_val_bytes = big_val^.freeze()
+
+    var req = Request(
+        method=Method.GET,
+        uri=Uri.from_static("https://shrink.example/big"),
+    )
+    for idx in range(6):
+        req.headers.append(
+            Bytes.copy_from(String("x-big-", idx).as_bytes()),
+            big_val_bytes.copy(),
+        )
+    var hb = BytesMut(capacity=32768)
+    enc.encode_request(req, True, hb, auto_content_length=False)
+    assert_true(len(hb) > 20000)
+
+    # Split into HEADERS (8192B, no END_HEADERS) + CONTINUATIONs (8192B chunks)
+    var wire = BytesMut(capacity=len(hb) + 64)
+    encode_headers_and_continuations(
+        wire, UInt32(1), hb.as_span(), end_stream=True, max_frame_size=8192
+    )
+
+    var got_headers = False
+    while len(wire) > 0:
+        ctrl.clear()
+        if not srv.step(wire, UInt64(5000), pseudo, hdrs, ev, ctrl):
+            break
+        if ev.kind == H2StepEventKind.HEADERS:
+            got_headers = True
+            assert_equal(ev.stream_id, UInt32(1))
+    assert_true(got_headers)
+    # _header_block_buf grew past 16 KiB during CONTINUATION assembly and must
+    # shrink back to baseline 4096 once the header block completes!
+    assert_true(
+        srv._header_block_buf.capacity() <= 4096,
+        (
+            "H2Codec._header_block_buf must shrink back to baseline after"
+            " oversized CONTINUATION"
+        ),
+    )
 
 
 def main() raises:

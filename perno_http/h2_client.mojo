@@ -106,6 +106,19 @@ def _parse_status_bytes(b: Bytes) raises HttpError -> StatusCode:
     return StatusCode.from_u16(code)
 
 
+def _h2_remaining_timeout[
+    I: Io
+](mut io: I, deadline_ns: Optional[UInt64]) raises HttpError -> Optional[
+    Duration
+]:
+    guard case .some(dl) = deadline_ns else:
+        return None
+    var now = io.io_now_ns()
+    if now >= dl:
+        raise HttpError.simple(HttpErrorCode.TIMEOUT, "H2 request timed out")
+    return Optional(Duration(dl - now))
+
+
 def _await_notify_with_deadline[
     I: Io
 ](
@@ -1606,20 +1619,31 @@ struct H2ClientConn(
             try:
                 if req.body.is_stream():
                     if case .some(var bstream) = req.body.take_stream():
-                        while True:
-                            var chunk_opt = bstream.next_chunk(io)
-                            if not chunk_opt:
-                                break
-                            var chunk = chunk_opt.unsafe_take()
-                            if len(chunk) > 0:
-                                self._send_data_bytes(
+                        try:
+                            while True:
+                                var tmo_chunk = _h2_remaining_timeout(
+                                    io, deadline_ns
+                                )
+                                var chunk_opt = bstream.next_chunk(
                                     io,
-                                    sid,
-                                    chunk^,
-                                    end_stream=False,
-                                    deadline_ns=deadline_ns,
+                                    timeout=tmo_chunk,
                                     stop_token=stop_token,
                                 )
+                                if not chunk_opt:
+                                    break
+                                var chunk = chunk_opt.unsafe_take()
+                                if len(chunk) > 0:
+                                    self._send_data_bytes(
+                                        io,
+                                        sid,
+                                        chunk^,
+                                        end_stream=False,
+                                        deadline_ns=deadline_ns,
+                                        stop_token=stop_token,
+                                    )
+                        except err:
+                            bstream.abort()
+                            raise err^
                         if case .some(tr_ptr) = bstream.trailers():
                             core[].hpack_scratch.clear()
                             core[].codec.hpack_encoder.encode_headers_map(
@@ -1871,7 +1895,7 @@ struct H2ClientConn(
         ).unsafe_take_pointee()
         Pointer(to=slot[].response_headers).unsafe_write(HeaderMap())
 
-        if status == StatusCode.OK:
+        if status.is_success():
             var bstream: BodyStream
             if slot[].response_end_stream or not Bool(slot[].caller_bslot):
                 bstream = BodyStream.from_chunks(List[Bytes]())

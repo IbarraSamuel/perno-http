@@ -881,6 +881,18 @@ struct HeaderMap(
         self._inline_len = 0
         self._overflow.clear()
 
+    def copy_from(mut self, other: Self):
+        """Copies all entries from `other`, reusing existing overflow capacity.
+        """
+        self.clear()
+        self._inline_len = other._inline_len
+        var dst = self._inline_base_ptr()
+        var src = other._inline_base_ptr()
+        for i in range(other._inline_len):
+            dst.unsafe_offset(i).unsafe_write(src.unsafe_offset(i)[].copy())
+        for i in range(len(other._overflow)):
+            self._overflow.append(other._overflow[i].copy())
+
     @inline(.always)
     def entry_at(self, idx: Int) -> HeaderEntry:
         debug_assert(0 <= idx < len(self), "HeaderMap index out of bounds")

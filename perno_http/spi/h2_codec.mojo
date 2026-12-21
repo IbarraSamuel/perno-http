@@ -475,7 +475,10 @@ comptime _CONN_WAIT_INITIAL_SETTINGS: UInt8 = 1
 comptime _CONN_OPEN: UInt8 = 2
 comptime _CONN_CLOSED: UInt8 = 3
 
-comptime _RECENT_RESET_CAP: Int = 64
+comptime _MIN_RECENT_RESET_CAP: Int = 256
+comptime _MAX_RECENT_RESET_CAP: Int = 4096
+comptime _HEADER_BLOCK_BASELINE_CAP: Int = 4096
+comptime _HEADER_BLOCK_MAX_RETAINED_CAP: Int = 16384
 
 
 struct H2Codec(Deinitable, Movable):
@@ -507,7 +510,7 @@ struct H2Codec(Deinitable, Movable):
     var _stream_index: H2StreamIndexMap
     var last_peer_stream_id: UInt32
     var next_local_stream_id: UInt32
-    var _recent_resets: Array[UInt32, _RECENT_RESET_CAP]
+    var _recent_resets: List[UInt32]
     var _recent_reset_pos: Int
 
     # Header block / CONTINUATION assembly (CVE-2024-27316)
@@ -571,7 +574,13 @@ struct H2Codec(Deinitable, Movable):
         self._stream_index = H2StreamIndexMap(initial_buckets=256)
         self.last_peer_stream_id = 0
         self.next_local_stream_id = 1 if role == H2Role.CLIENT else 2
-        self._recent_resets = Array[UInt32, _RECENT_RESET_CAP](fill=UInt32(0))
+        var reset_cap = Int(config.max_concurrent_streams) * 2
+        if reset_cap < _MIN_RECENT_RESET_CAP:
+            reset_cap = _MIN_RECENT_RESET_CAP
+        if reset_cap > _MAX_RECENT_RESET_CAP:
+            reset_cap = _MAX_RECENT_RESET_CAP
+        self._recent_resets = List[UInt32](capacity=reset_cap)
+        self._recent_resets.resize(reset_cap, UInt32(0))
         self._recent_reset_pos = 0
 
         self._in_header_block = False
@@ -579,7 +588,7 @@ struct H2Codec(Deinitable, Movable):
         self._header_end_stream = False
         self._header_ignore_reset = False
         self._continuation_count = 0
-        self._header_block_buf = BytesMut(capacity=4096)
+        self._header_block_buf = BytesMut(capacity=_HEADER_BLOCK_BASELINE_CAP)
 
         self._flood_window_start_ns = 0
         self._rst_count = 0
@@ -645,15 +654,47 @@ struct H2Codec(Deinitable, Movable):
         return Optional(self._streams[idx].send_window)
 
     def _record_local_reset(mut self, stream_id: UInt32):
+        var cap = len(self._recent_resets)
+        if cap == 0:
+            return
         self._recent_resets[self._recent_reset_pos] = stream_id
-        self._recent_reset_pos = (
-            self._recent_reset_pos + 1
-        ) % _RECENT_RESET_CAP
+        self._recent_reset_pos += 1
+        if self._recent_reset_pos >= cap:
+            self._recent_reset_pos = 0
 
     def _was_recently_reset(self, stream_id: UInt32) -> Bool:
-        for i in range(_RECENT_RESET_CAP):
-            if self._recent_resets[i] == stream_id and stream_id != 0:
+        if stream_id == 0:
+            return False
+        for i in range(len(self._recent_resets)):
+            if self._recent_resets[i] == stream_id:
                 return True
+        return False
+
+    def _reset_header_block_buf(mut self):
+        self._header_block_buf.clear()
+        if (
+            self._header_block_buf.reclaim_if_unique()
+            and self._header_block_buf.capacity()
+            > _HEADER_BLOCK_MAX_RETAINED_CAP
+        ):
+            self._header_block_buf = BytesMut(
+                capacity=_HEADER_BLOCK_BASELINE_CAP
+            )
+
+    def shrink_header_block_if_oversized(mut self) -> Bool:
+        """Shrinks `_header_block_buf` back to baseline when idle and above high-water mark.
+        """
+        if self._in_header_block or len(self._header_block_buf) > 0:
+            return False
+        if (
+            self._header_block_buf.reclaim_if_unique()
+            and self._header_block_buf.capacity()
+            > _HEADER_BLOCK_MAX_RETAINED_CAP
+        ):
+            self._header_block_buf = BytesMut(
+                capacity=_HEADER_BLOCK_BASELINE_CAP
+            )
+            return True
         return False
 
     def _remove_stream_at(mut self, idx: Int):
@@ -1979,7 +2020,7 @@ struct H2Codec(Deinitable, Movable):
             self._header_end_stream = end_stream
             self._header_ignore_reset = ignore_reset
             self._continuation_count = 0
-            self._header_block_buf.clear()
+            self._reset_header_block_buf()
             self._header_block_buf.extend(frag.as_span())
             return True
 
@@ -2013,6 +2054,7 @@ struct H2Codec(Deinitable, Movable):
 
         self._continuation_count += 1
         if self._continuation_count > self.config.max_continuation_frames:
+            self._reset_header_block_buf()
             return self._emit_conn_error(
                 H2ErrorCode.ENHANCE_YOUR_CALM, out_event, out_ctrl
             )
@@ -2020,6 +2062,7 @@ struct H2Codec(Deinitable, Movable):
             len(self._header_block_buf) + len(frag)
             > self.config.max_header_block_bytes
         ):
+            self._reset_header_block_buf()
             return self._emit_conn_error(
                 H2ErrorCode.ENHANCE_YOUR_CALM, out_event, out_ctrl
             )
@@ -2044,7 +2087,8 @@ struct H2Codec(Deinitable, Movable):
             out_ctrl,
             ignore_reset=ignore_reset,
         )
-        self._header_block_buf.clear()
+        _ = block_bytes^
+        self._reset_header_block_buf()
         return ok
 
     def _finish_header_block(

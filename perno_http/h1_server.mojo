@@ -39,7 +39,7 @@ from perno_http.connection_info import ArcConnectionInfo
 from perno_http.date_cache import DateCache
 from perno_http.error import HttpError, HttpErrorCode
 from perno_http.experimental import HttpRuntimeStats
-from perno_http.extensions import Extensions
+from perno_http.extensions import Extensions, _ExtensionsUpgradeCapture
 from perno_http.headers import HeaderId, HeaderMap
 from perno_http.method import Method
 from perno_http.request import Request
@@ -451,6 +451,10 @@ def serve_h1_connection_with_slab[
     )
     var parser = H1Parser(config.limits.to_h1_limits(), is_request=True)
     var headers = HeaderMap()
+    var saved_upgrade_headers = HeaderMap()
+    var spare_upgrade_ext = Extensions()
+    comptime if U != NoopUpgradeHandler:
+        _ = spare_upgrade_ext._ensure_box()
     var body_state = _H1ServerBodyState(
         Pointer(to=parser).unsafe_origin_cast[MutUntrackedOrigin]()
     )
@@ -703,13 +707,17 @@ def serve_h1_connection_with_slab[
             var may_upgrade = head.is_upgrade or is_connect_req
 
             # Preserve req.headers and req.extensions for UpgradeHandler.on_upgrade
-            # with zero overhead on non-upgrade requests.
-            var saved_upgrade_headers = HeaderMap()
+            # with zero heap allocations on non-upgrade requests or NoopUpgradeHandler.
             var req_extensions = Extensions()
-            var saved_upgrade_extensions = Extensions()
-            if may_upgrade:
-                saved_upgrade_headers = headers.copy()
-                saved_upgrade_extensions = req_extensions._share_ref()
+            var upgrade_capture = _ExtensionsUpgradeCapture()
+            comptime if U != NoopUpgradeHandler:
+                if may_upgrade:
+                    saved_upgrade_headers.copy_from(headers)
+                    if not spare_upgrade_ext._has_box():
+                        _ = spare_upgrade_ext._ensure_box()
+                    req_extensions = spare_upgrade_ext^
+                    spare_upgrade_ext = Extensions()
+                    upgrade_capture = req_extensions._create_upgrade_capture()
 
             var req = Request(
                 method=head.method.copy(),
@@ -735,6 +743,9 @@ def serve_h1_connection_with_slab[
                     lease_io_errored = lease_flags[1]
                 resp = rebind_var[Response](raw_resp^)
             except svc_err:
+                comptime if U != NoopUpgradeHandler:
+                    if may_upgrade:
+                        saved_upgrade_headers.clear()
                 if used_stream_lease:
                     _ = lease_guard.end_active()
                 if wbuf.total_len() > 0:
@@ -851,7 +862,7 @@ def serve_h1_connection_with_slab[
                     uri=head.uri.copy(),
                     version=head.version,
                     headers=saved_upgrade_headers^,
-                    extensions=saved_upgrade_extensions^,
+                    extensions=upgrade_capture^.try_into_unique_extensions(),
                     connection_info=Optional(conn_info.copy()),
                 )
                 try:
@@ -861,6 +872,16 @@ def serve_h1_connection_with_slab[
                 except:
                     pass
                 return
+
+            comptime if U != NoopUpgradeHandler:
+                if may_upgrade:
+                    saved_upgrade_headers.clear()
+                    var reclaimed = (
+                        upgrade_capture^.try_into_unique_extensions()
+                    )
+                    if reclaimed._has_box():
+                        reclaimed.clear()
+                        spare_upgrade_ext = reclaimed^
 
             var resp_wants_close = _response_wants_close(resp)
             # RFC 9112 §6.1: Never emit Transfer-Encoding: chunked to HTTP/1.0 peers

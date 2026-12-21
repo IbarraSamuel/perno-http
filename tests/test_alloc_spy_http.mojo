@@ -10,8 +10,10 @@ TLS 1.3 paths across >= 500 request/response rounds after connection warmup:
   4. TLS 1.3 ALPN `h2` (`HttpClient` + `HttpServer`)
 """
 
+from std.benchmark import keep
 from std.collections import Array, List
-from std.memory import MutPointer, Pointer
+from std.ffi import c_size_t, external_call
+from std.memory import MutOpaquePointer, MutPointer, Pointer
 from std.testing import TestSuite, assert_equal, assert_true
 
 from perno import (
@@ -56,6 +58,7 @@ from perno_http import (
     Response,
     ServerConfig,
     StatusCode,
+    UpgradeHandler,
     UpgradedIo,
     Uri,
     http_service_fn,
@@ -203,6 +206,31 @@ def test_alloc_spy_probe_interception() raises:
         "alloc_spy must intercept heap allocations when active",
     )
     _ = probe^
+
+    # P1-30a: Both 40-byte Mojo List allocations and direct 40-byte C mallocs
+    # originating outside libcrypto/libssl MUST NOT be exempted as WPACKET!
+    spy.reset()
+    var probe40 = List[UInt8](capacity=40)
+    probe40.append(UInt8(40))
+    keep(probe40.unsafe_ptr())
+    assert_true(
+        spy.non_wpacket_count() > UInt64(0),
+        "40-byte Mojo List allocation must be caught by non_wpacket_count()",
+    )
+    _ = probe40^
+
+    spy.reset()
+    for _ in range(16):
+        var raw40 = external_call[
+            "malloc", Optional[MutOpaquePointer[MutUntrackedOrigin]]
+        ](c_size_t(40))
+        keep(raw40)
+        if case .some(p) = raw40:
+            external_call["free", NoneType](p)
+    assert_true(
+        spy.non_wpacket_count() >= UInt64(16),
+        "40-byte non-OpenSSL malloc must never be exempted as WPACKET_SUB",
+    )
 
 
 def _run_plain_h1_keepalive[
@@ -789,6 +817,161 @@ def _run_upgraded_io_split_and_h1_batch_parse[
     return rt.run_fiber(_entry)
 
 
+struct _CustomUpgradeHandlerForAllocSpy(
+    Copyable, Defaultable, Deinitable, Movable, UpgradeHandler
+):
+    def __init__(out self):
+        pass
+
+    def on_upgrade[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        var upgraded: UpgradedIo,
+        var req: Request,
+        var resp: Response,
+        stop_token: StopToken,
+    ) raises:
+        _ = req^
+        _ = resp^
+        _ = stop_token
+        upgraded^.close(io)
+
+
+def _alloc_srv_entry_custom_upgrade[
+    P: Proactor
+](mut io: FiberIo[P], var a: _AllocSrvArg) raises:
+    var srvp = a.srv
+    var svcp = a.svc
+    var dcp = a.dc
+    var tok = a.tok.copy()
+    srvp[].serve_listener(
+        io,
+        a^.into_listener(),
+        svcp[],
+        dcp[],
+        _CustomUpgradeHandlerForAllocSpy(),
+        tok,
+        usable_stack_bytes=256 * 1024,
+    )
+
+
+def _run_h1_connection_upgrade_non_upgrade_200[
+    P: Proactor
+](
+    mut rt: Runtime[P],
+    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+    use_custom_handler: Bool,
+) raises -> Bool:
+    def _entry(
+        mut io: FiberIo[P],
+    ) raises {var spy_ptr, var use_custom_handler} -> Bool:
+        var srv = HttpServer(ServerConfig())
+        var svc = http_service_fn(_zero_alloc_handler)
+        var dc = DateCache()
+        var listener = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr = listener.local_addr()
+        var stop_src = StopSource()
+        var tok = stop_src.token()
+        var grp = IoGroup.for_io(io)
+
+        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+
+        if use_custom_handler:
+            grp.spawn(
+                io,
+                _AllocSrvArg(srv_ptr, listener^, svc_ptr, dc_ptr, tok),
+                _alloc_srv_entry_custom_upgrade[P],
+                usable_stack_bytes=256 * 1024,
+            )
+        else:
+            grp.spawn(
+                io,
+                _AllocSrvArg(srv_ptr, listener^, svc_ptr, dc_ptr, tok),
+                _alloc_srv_entry[P],
+                usable_stack_bytes=256 * 1024,
+            )
+
+        var tcp = TcpStream.connect(io, addr)
+        with tcp^.closing(io) as conn:
+            var normal_req = Bytes.from_static(
+                "GET /h1 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            var upgrade_req = Bytes.from_static(
+                "GET /h1 HTTP/1.1\r\nHost: localhost\r\nConnection:"
+                " upgrade\r\nUpgrade: websocket\r\n\r\n"
+            )
+            var rx = Array[UInt8, 1024](fill=UInt8(0))
+
+            def _drain_one_ok(
+                mut io3: FiberIo[P],
+                mut s: TcpStream,
+                mut buf: Array[UInt8, 1024],
+            ) raises:
+                var w1 = UInt8(0)
+                var w2 = UInt8(0)
+                var w3 = UInt8(0)
+                var w4 = UInt8(0)
+                while True:
+                    var n = s.read(io3, Span(buf))
+                    assert_true(n > 0)
+                    for i in range(n):
+                        var b = buf[i]
+                        if (
+                            w1 == UInt8(10)
+                            and w2 == UInt8(13)
+                            and w3 == UInt8(10)
+                            and w4 == UInt8(ord("o"))
+                            and b == UInt8(ord("k"))
+                        ):
+                            return
+                        w1 = w2
+                        w2 = w3
+                        w3 = w4
+                        w4 = b
+
+            # Warm up with normal requests (NO Connection: upgrade) so even the
+            # very first Connection: upgrade request is measured under alloc_spy!
+            for _ in range(8):
+                _ = conn[].send_all(io, normal_req.as_span())
+                _drain_one_ok(io, conn[], rx)
+
+            if spy_ptr[].active:
+                spy_ptr[].reset()
+
+            for _ in range(200):
+                _ = conn[].send_all(io, upgrade_req.as_span())
+                _drain_one_ok(io, conn[], rx)
+
+            if spy_ptr[].active:
+                var cnt = spy_ptr[].count()
+                var tcnt = spy_ptr[].thread_count()
+                if cnt != UInt64(0) or tcnt != UInt64(0):
+                    spy_ptr[].dump_recent()
+                assert_equal(
+                    cnt,
+                    UInt64(0),
+                    (
+                        "Connection: upgrade returning 200 OK must hit"
+                        " alloc_spy == 0"
+                    ),
+                )
+                assert_equal(tcnt, UInt64(0))
+
+        _ = stop_src.request_stop(io.worker())
+        _ = grp^.wait_all(io)
+        _ = tok^
+        _ = srv^
+        _ = svc^
+        _ = dc^
+        return True
+
+    return rt.run_fiber(_entry)
+
+
 struct _HttpAllocSpyApp(RuntimeApp):
     comptime Result = Bool
     var mode: Int
@@ -813,7 +996,17 @@ struct _HttpAllocSpyApp(RuntimeApp):
             return _run_tls_h1[P](rt, self.spy_ptr)
         elif self.mode == 4:
             return _run_tls_h2[P](rt, self.spy_ptr)
-        return _run_upgraded_io_split_and_h1_batch_parse[P](rt, self.spy_ptr)
+        elif self.mode == 5:
+            return _run_upgraded_io_split_and_h1_batch_parse[P](
+                rt, self.spy_ptr
+            )
+        elif self.mode == 6:
+            return _run_h1_connection_upgrade_non_upgrade_200[P](
+                rt, self.spy_ptr, use_custom_handler=False
+            )
+        return _run_h1_connection_upgrade_non_upgrade_200[P](
+            rt, self.spy_ptr, use_custom_handler=True
+        )
 
 
 def test_alloc_spy_plain_h1_keepalive() raises:
@@ -861,6 +1054,16 @@ def test_alloc_spy_upgraded_io_into_split_and_h1_batch_parse() raises:
     var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
     var app = _HttpAllocSpyApp(5, spy_ptr)
     assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
+    _ = spy
+
+
+def test_alloc_spy_h1_connection_upgrade_non_upgrade_200() raises:
+    var spy = AllocSpy()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var app_noop = _HttpAllocSpyApp(6, spy_ptr)
+    assert_true(with_default_runtime(app_noop, RuntimeConfig(num_p_shards=1)))
+    var app_custom = _HttpAllocSpyApp(7, spy_ptr)
+    assert_true(with_default_runtime(app_custom, RuntimeConfig(num_p_shards=1)))
     _ = spy
 
 

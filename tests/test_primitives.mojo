@@ -48,7 +48,7 @@ from perno_http.date_cache import (
     parse_http_date,
 )
 from perno_http.error import H2ErrorCode, HttpError, HttpErrorCode
-from perno_http.extensions import Extensions
+from perno_http.extensions import Extensions, _ExtensionsUpgradeCapture
 from perno_http.headers import HeaderEntry, HeaderId, HeaderMap
 from perno_http.method import Method
 from perno_http.request import Request, RequestBuilder
@@ -1112,6 +1112,145 @@ def test_body_channel_backpressure_trailers_fail_and_peer_stop() raises:
         _ = hm_copied^
 
     _ = sim_run(_entry, seed=101, strict_fds=True)
+
+
+@fieldwise_init
+struct _CapTagInt(Copyable, Deinitable, Movable, Send):
+    var val: Int
+
+
+@fieldwise_init
+struct _CapTagStr(Copyable, Deinitable, Movable, Send):
+    var val: String
+
+
+def test_extensions_upgrade_capture_soundness_and_non_send() raises:
+    comptime assert conforms_to(Extensions, Send), "Extensions must be Send"
+    comptime assert not conforms_to(
+        _ExtensionsUpgradeCapture, Send
+    ), "_ExtensionsUpgradeCapture must NOT be Send"
+    comptime assert not conforms_to(
+        _ExtensionsUpgradeCapture, Copyable
+    ), "_ExtensionsUpgradeCapture must NOT be Copyable"
+
+    # 1. Unique reclaim after Extensions owner drops: recovers inserted values
+    var ext = Extensions()
+    var cap = ext._create_upgrade_capture()
+    _ = ext.insert(_CapTagInt(42))
+    _ = ext.insert(_CapTagStr(String("upgraded")))
+    _ = ext^
+    var recovered = cap^.try_into_unique_extensions()
+    assert_equal(recovered.len(), 2)
+    assert_equal(recovered.get[_CapTagInt]().value()[].val, 42)
+    assert_equal(recovered.get[_CapTagStr]().value()[].val, "upgraded")
+    _ = recovered^
+
+    # 2. Non-unique fallback when Extensions owner is still alive: returns empty
+    #    Extensions without aliasing, and original Extensions remains intact.
+    var ext2 = Extensions()
+    var cap2 = ext2._create_upgrade_capture()
+    _ = ext2.insert(_CapTagInt(99))
+    var not_unique = cap2^.try_into_unique_extensions()
+    assert_true(not_unique.is_empty())
+    assert_equal(ext2.len(), 1)
+    assert_equal(ext2.get[_CapTagInt]().value()[].val, 99)
+    _ = ext2.insert(_CapTagStr(String("still-owned")))
+    assert_equal(ext2.get[_CapTagStr]().value()[].val, "still-owned")
+    _ = not_unique^
+    _ = ext2^
+
+
+def test_slab_and_write_buf_peak_shrink_and_steady_state_zero_alloc() raises:
+    # 1. ConnReadSlab shrinks back to slab_size after oversized growth when idle
+    var slab = ConnReadSlab(
+        slab_size=4096,
+        min_read_chunk=1024,
+        max_retained_capacity=8192,
+    )
+    assert_equal(slab.capacity(), 4096)
+    slab.prepare_read(32768)
+    assert_true(slab.capacity() >= 32768)
+    slab.commit_read(16384)
+    slab.consume(16384)
+    assert_equal(slab.readable_len(), 0)
+    # Next idle prepare_read shrinks back to baseline slab_size
+    slab.prepare_read()
+    assert_equal(slab.capacity(), 4096)
+
+    # Retained slice prevents premature shrink until slice drops
+    slab.prepare_read(32768)
+    slab.commit_read(32768)
+    var held = slab.split_to(32768)
+    assert_equal(slab.readable_len(), 0)
+    assert_false(slab.shrink_if_oversized())
+    _ = held^
+    assert_true(slab.shrink_if_oversized())
+    assert_equal(slab.capacity(), 4096)
+
+    # 2. ConnWriteBuf shrinks back to scratch_size after oversized write
+    var wbuf = ConnWriteBuf(
+        scratch_size=4096,
+        chain_capacity=8,
+        max_retained_scratch=16384,
+    )
+    assert_equal(wbuf.scratch.capacity(), 4096)
+    wbuf.prepare_scratch(32768)
+    for _ in range(256):
+        wbuf.scratch.extend(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            .as_bytes()
+        )
+    assert_true(wbuf.scratch.capacity() >= 16384)
+    wbuf.finish_scratch_into_chain()
+    wbuf.reset_after_write()
+    assert_equal(wbuf.scratch.capacity(), 4096)
+
+    # 3. Steady-state small messages hit alloc_spy == 0 (no spurious shrink/alloc)
+    var spy = AllocSpy()
+    var msg = Bytes.from_static("hello steady state payload 0123456789")
+    for _ in range(16):
+        slab.prepare_read(len(msg))
+        slab.writable_span().unsafe_subspan(
+            offset=0, length=len(msg)
+        ).copy_from(msg.as_span())
+        slab.commit_read(len(msg))
+        var part = slab.split_to(len(msg))
+        wbuf.scratch.extend(part.as_span())
+        wbuf.finish_scratch_into_chain()
+        wbuf.reset_after_write()
+        _ = part^
+
+    if spy.active:
+        spy.reset()
+
+    for _ in range(200):
+        slab.prepare_read(len(msg))
+        slab.writable_span().unsafe_subspan(
+            offset=0, length=len(msg)
+        ).copy_from(msg.as_span())
+        slab.commit_read(len(msg))
+        var part = slab.split_to(len(msg))
+        wbuf.scratch.extend(part.as_span())
+        wbuf.finish_scratch_into_chain()
+        wbuf.reset_after_write()
+        _ = part^
+
+    if spy.active:
+        var cnt = spy.count()
+        var tcnt = spy.thread_count()
+        if cnt != 0 or tcnt != 0:
+            spy.dump_recent()
+        assert_equal(
+            cnt,
+            UInt64(0),
+            (
+                "ConnReadSlab/ConnWriteBuf steady-state after shrink must hit"
+                " alloc_spy == 0"
+            ),
+        )
+        assert_equal(tcnt, UInt64(0))
+    _ = wbuf^
+    _ = slab^
 
 
 def main() raises:

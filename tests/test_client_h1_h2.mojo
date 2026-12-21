@@ -39,6 +39,7 @@ from perno_tls import (
 from perno_http import (
     ArcConnectionInfo,
     Body,
+    BodyChannel,
     BodyStream,
     ClientBuilder,
     ClientConfig,
@@ -2398,6 +2399,226 @@ def test_wave3_client_probe_idle_healthy_dst_and_live() raises:
     # B. Live OS proactor (kqueue / epoll / io_uring)
     var app = _ProbeIdleLiveApp()
     assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
+
+
+struct _StopLaterArg(Copyable, Deinitable, Movable):
+    var ss: MutPointer[StopSource, MutUntrackedOrigin]
+    var delay_ms: Int
+
+    def __init__(
+        out self,
+        ss: MutPointer[StopSource, MutUntrackedOrigin],
+        delay_ms: Int,
+    ):
+        self.ss = ss
+        self.delay_ms = delay_ms
+
+
+def _stop_later_fiber(
+    mut io: FiberIo[SimProactor], var arg: _StopLaterArg
+) raises:
+    io.sleep(Duration.ms(arg.delay_ms))
+    _ = arg.ss[].request_stop(io.worker())
+
+
+struct _StreamSrvArg(Deinitable, Movable):
+    var listener: TcpListener
+    var stop_tok: StopToken
+
+    def __init__(out self, var listener: TcpListener, stop_tok: StopToken):
+        self.listener = listener^
+        self.stop_tok = stop_tok.copy()
+
+    def into_parts(deinit self) -> Tuple[TcpListener, StopToken]:
+        return (self.listener^, self.stop_tok^)
+
+
+def _stream_echo_handler(var req: Request) -> Response:
+    var p = String(from_utf8_lossy=req.uri.path_span())
+    _ = req^
+    return Response(
+        status=StatusCode.OK, body=Body.full(Bytes.copy_from(p.as_bytes()))
+    )
+
+
+def _run_stream_srv(
+    mut io: FiberIo[SimProactor], var arg: _StreamSrvArg
+) raises:
+    var listener, tok = arg^.into_parts()
+    var srv = HttpServer(ServerConfig())
+    var svc = http_service_fn(_stream_echo_handler)
+    var dc = DateCache()
+    srv.serve_listener(io, listener^, svc, dc, tok)
+
+
+def test_streaming_client_body_timeout_and_stop_h1_and_h2() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        var listener = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr = listener.local_addr()
+        var srv_ss = StopSource()
+        var sgrp = IoGroup.for_io(io)
+        sgrp.spawn(
+            io,
+            _StreamSrvArg(listener^, srv_ss.token()),
+            _run_stream_srv,
+            usable_stack_bytes=256 * 1024,
+        )
+
+        var url_post = String("http://127.0.0.1:", addr.port(), "/upload")
+        var url_get = String("http://127.0.0.1:", addr.port(), "/ping")
+
+        try:
+            # 1. HTTP/1.1 streaming body timeout on stalled producer
+            var cli_h1 = (
+                ClientBuilder()
+                .no_tls()
+                .http1_only()
+                .request_timeout(Optional(Duration.ms(25)))
+                .build_local(io)
+            )
+            with cli_h1^.closing(io) as c1:
+                var tx1, body1 = BodyChannel.open(io, capacity=2)
+                var req1 = Request(
+                    method=Method.POST,
+                    uri=Uri.parse(Bytes.copy_from(url_post.as_bytes())),
+                    body=body1^,
+                )
+                var got_h1_tmo = False
+                try:
+                    _ = c1.send(io, req1^)
+                except err:
+                    got_h1_tmo = err.code == HttpErrorCode.TIMEOUT
+                assert_true(got_h1_tmo)
+                assert_true(tx1.is_closed())
+                _ = tx1^
+
+                # 2. HTTP/1.1 streaming body stop_token on stalled producer
+                var tx2, body2 = BodyChannel.open(io, capacity=2)
+                var req2 = Request(
+                    method=Method.POST,
+                    uri=Uri.parse(Bytes.copy_from(url_post.as_bytes())),
+                    body=body2^,
+                )
+                var stop2 = StopSource()
+                var g2 = IoGroup.for_io(io)
+                g2.spawn(
+                    io,
+                    _StopLaterArg(
+                        Pointer(to=stop2).unsafe_origin_cast[
+                            MutUntrackedOrigin
+                        ](),
+                        15,
+                    ),
+                    _stop_later_fiber,
+                )
+                var got_h1_stop = False
+                try:
+                    _ = c1.send(io, req2^, stop_token=stop2.token())
+                except err:
+                    got_h1_stop = err.code == HttpErrorCode.STOPPED
+                _ = g2^.wait_all(io)
+                assert_true(got_h1_stop)
+                assert_true(tx2.is_closed())
+                _ = tx2^
+                _ = stop2^
+
+                # Subsequent H1 request still succeeds on a fresh connection
+                var ok_h1 = c1.get(io, url_get)
+                assert_equal(ok_h1.status, StatusCode.OK)
+                assert_equal(
+                    String(
+                        from_utf8_lossy=ok_h1.take_body().collect(io).as_span()
+                    ),
+                    "/ping",
+                )
+
+            # 3. HTTP/2 streaming body timeout on stalled producer
+            var cli_h2 = (
+                ClientBuilder()
+                .no_tls()
+                .http2_prior_knowledge()
+                .request_timeout(Optional(Duration.ms(25)))
+                .build_local(io)
+            )
+            with cli_h2^.closing(io) as c2:
+                var tx3, body3 = BodyChannel.open(io, capacity=2)
+                var req3 = Request(
+                    method=Method.POST,
+                    uri=Uri.parse(Bytes.copy_from(url_post.as_bytes())),
+                    body=body3^,
+                )
+                var got_h2_tmo = False
+                try:
+                    _ = c2.send(io, req3^)
+                except err:
+                    got_h2_tmo = err.code == HttpErrorCode.TIMEOUT
+                assert_true(got_h2_tmo)
+                assert_true(tx3.is_closed())
+                _ = tx3^
+
+                # H2 connection remains healthy after RST_STREAM(CANCEL)
+                var ok_h2_1 = c2.get(io, url_get)
+                assert_equal(ok_h2_1.status, StatusCode.OK)
+                assert_equal(
+                    String(
+                        from_utf8_lossy=ok_h2_1.take_body()
+                        .collect(io)
+                        .as_span()
+                    ),
+                    "/ping",
+                )
+
+                # 4. HTTP/2 streaming body stop_token on stalled producer
+                var tx4, body4 = BodyChannel.open(io, capacity=2)
+                var req4 = Request(
+                    method=Method.POST,
+                    uri=Uri.parse(Bytes.copy_from(url_post.as_bytes())),
+                    body=body4^,
+                )
+                var stop4 = StopSource()
+                var g4 = IoGroup.for_io(io)
+                g4.spawn(
+                    io,
+                    _StopLaterArg(
+                        Pointer(to=stop4).unsafe_origin_cast[
+                            MutUntrackedOrigin
+                        ](),
+                        15,
+                    ),
+                    _stop_later_fiber,
+                )
+                var got_h2_stop = False
+                try:
+                    _ = c2.send(io, req4^, stop_token=stop4.token())
+                except err:
+                    got_h2_stop = err.code == HttpErrorCode.STOPPED
+                _ = g4^.wait_all(io)
+                assert_true(got_h2_stop)
+                assert_true(tx4.is_closed())
+                _ = tx4^
+                _ = stop4^
+
+                # H2 connection still healthy after stop_token RST_STREAM(CANCEL)
+                var ok_h2_2 = c2.get(io, url_get)
+                assert_equal(ok_h2_2.status, StatusCode.OK)
+                assert_equal(
+                    String(
+                        from_utf8_lossy=ok_h2_2.take_body()
+                        .collect(io)
+                        .as_span()
+                    ),
+                    "/ping",
+                )
+        except err:
+            _ = srv_ss.request_stop(io.worker())
+            _ = sgrp^.wait_all(io)
+            raise err^
+
+        _ = srv_ss.request_stop(io.worker())
+        _ = sgrp^.wait_all(io)
+        return True
+
+    assert_true(sim_run(_entry, seed=111, strict_fds=True).into_value())
 
 
 def main() raises:

@@ -421,7 +421,8 @@ struct _ExtConnectEchoService(Copyable, Deinitable, Movable, Service):
                 )
 
             var r = Response(
-                status=StatusCode.OK,
+                status=StatusCode.CREATED if path
+                == "/created" else StatusCode.OK,
                 version=Version.HTTP_2_0,
                 body=resp_body^,
             )
@@ -641,6 +642,41 @@ def test_rfc8441_extended_connect_h2_stream_io_dst() raises:
             assert_equal(eof_n, 0)
             rh^.close(io)
             wh^.close(io)
+
+            # 1b. Non-200 2xx (201 Created) Extended CONNECT per RFC 8441 / RFC 9110
+            var req_201 = Request(
+                method=Method.CONNECT,
+                uri=Uri.from_static("http://chat.local/created"),
+            )
+            var resp_201, sio_201_opt = c.open_extended_connect(
+                io, req_201^, "websocket"
+            )
+            assert_equal(resp_201.status, StatusCode.CREATED)
+            assert_true(Bool(sio_201_opt))
+            var sio_201 = sio_201_opt.unsafe_take()
+            var bn_201 = sio_201.read_with(io, Span(rbuf))
+            assert_equal(
+                String(
+                    from_utf8_lossy=Span(rbuf).unsafe_subspan(
+                        offset=0, length=bn_201
+                    )
+                ),
+                "websocket:/created@chat.local",
+            )
+            sio_201.write_all(io, "ping-201".as_bytes())
+            var en_201 = sio_201.read_with(io, Span(rbuf))
+            assert_equal(
+                String(
+                    from_utf8_lossy=Span(rbuf).unsafe_subspan(
+                        offset=0, length=en_201
+                    )
+                ),
+                "ping-201",
+            )
+            sio_201.shutdown_write(io)
+            var eof_201 = sio_201.read_with(io, Span(rbuf))
+            assert_equal(eof_201, 0)
+            sio_201^.close(io)
 
             # 2. Rejected Extended CONNECT (403 Forbidden -> None H2StreamIo + readable error body)
             var rej_req = Request(

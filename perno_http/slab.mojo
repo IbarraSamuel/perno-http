@@ -16,14 +16,19 @@ struct ConnReadSlab(Defaultable, Deinitable, Movable):
 
     comptime DEFAULT_SLAB_SIZE: Int = 65536
     comptime DEFAULT_MIN_READ_CHUNK: Int = 4096
+    comptime DEFAULT_MAX_RETAINED_FACTOR: Int = 2
 
     var buf: BytesMut
     var slab_size: Int
     var min_read_chunk: Int
+    var max_retained_capacity: Int
 
     def __init__(out self):
         self.slab_size = Self.DEFAULT_SLAB_SIZE
         self.min_read_chunk = Self.DEFAULT_MIN_READ_CHUNK
+        self.max_retained_capacity = (
+            Self.DEFAULT_SLAB_SIZE * Self.DEFAULT_MAX_RETAINED_FACTOR
+        )
         self.buf = BytesMut(capacity=Self.DEFAULT_SLAB_SIZE)
 
     def __init__(
@@ -31,19 +36,40 @@ struct ConnReadSlab(Defaultable, Deinitable, Movable):
         *,
         slab_size: Int = Self.DEFAULT_SLAB_SIZE,
         min_read_chunk: Int = Self.DEFAULT_MIN_READ_CHUNK,
+        max_retained_capacity: Int = 0,
     ):
         var sz = slab_size if slab_size > 0 else Self.DEFAULT_SLAB_SIZE
         var chunk = min_read_chunk if min_read_chunk > 0 else 1024
         if chunk > sz:
             chunk = sz
+        var max_ret = (
+            max_retained_capacity if max_retained_capacity
+            >= sz else sz * Self.DEFAULT_MAX_RETAINED_FACTOR
+        )
         self.slab_size = sz
         self.min_read_chunk = chunk
+        self.max_retained_capacity = max_ret
         self.buf = BytesMut(capacity=sz)
 
     @inline(.always)
-    def prepare_read(mut self):
-        """Ensures at least `min_read_chunk` spare bytes (reclaiming slab in-place if refcount == 1).
+    def shrink_if_oversized(mut self) -> Bool:
+        """Shrinks the backing block to `slab_size` when idle, unique, and oversized.
         """
+        if (
+            len(self.buf) == 0
+            and self.buf.reclaim_if_unique()
+            and self.buf.capacity() > self.max_retained_capacity
+        ):
+            self.buf = BytesMut(capacity=self.slab_size)
+            return True
+        return False
+
+    @inline(.always)
+    def prepare_read(mut self):
+        """Ensures at least `min_read_chunk` spare bytes (reclaiming or shrinking if idle).
+        """
+        if len(self.buf) == 0:
+            _ = self.shrink_if_oversized()
         if self.buf.spare_capacity() < self.min_read_chunk:
             _ = self.buf.reclaim_if_unique()
             if self.buf.spare_capacity() < self.min_read_chunk:
@@ -52,6 +78,8 @@ struct ConnReadSlab(Defaultable, Deinitable, Movable):
     @inline(.always)
     def prepare_read(mut self, min_bytes: Int):
         var need = min_bytes if min_bytes > 0 else 1
+        if len(self.buf) == 0 and need <= self.slab_size:
+            _ = self.shrink_if_oversized()
         if self.buf.spare_capacity() < need:
             _ = self.buf.reclaim_if_unique()
             if self.buf.spare_capacity() < need:
@@ -105,6 +133,7 @@ struct ConnReadSlab(Defaultable, Deinitable, Movable):
     @inline(.always)
     def clear(mut self):
         self.buf.clear()
+        _ = self.shrink_if_oversized()
 
 
 struct ConnWriteBuf(Defaultable, Deinitable, Movable):
@@ -114,18 +143,23 @@ struct ConnWriteBuf(Defaultable, Deinitable, Movable):
     via `write_chain`, and calls `reset_after_write()` (`chain.clear()` +
     `scratch.clear()`). Because `chain.clear()` retains `List[Bytes]` capacity
     and drops segment refs, `scratch` regains `refcount == 1` and recycles in
-    place (`alloc_spy == 0`).
+    place (`alloc_spy == 0`). When an oversized message grows `scratch` past
+    `max_retained_scratch`, `reset_after_write()` shrinks it back to
+    `scratch_size` to avoid permanent peak RSS retention.
     """
 
     comptime DEFAULT_SCRATCH_SIZE: Int = 16384
     comptime DEFAULT_CHAIN_CAP: Int = 16
+    comptime DEFAULT_MAX_RETAINED_SCRATCH: Int = 65536
 
     var chain: BufChain
     var scratch: BytesMut
     var scratch_size: Int
+    var max_retained_scratch: Int
 
     def __init__(out self):
         self.scratch_size = Self.DEFAULT_SCRATCH_SIZE
+        self.max_retained_scratch = Self.DEFAULT_MAX_RETAINED_SCRATCH
         self.chain = BufChain(capacity=Self.DEFAULT_CHAIN_CAP)
         self.scratch = BytesMut(capacity=Self.DEFAULT_SCRATCH_SIZE)
 
@@ -134,12 +168,33 @@ struct ConnWriteBuf(Defaultable, Deinitable, Movable):
         *,
         scratch_size: Int = Self.DEFAULT_SCRATCH_SIZE,
         chain_capacity: Int = Self.DEFAULT_CHAIN_CAP,
+        max_retained_scratch: Int = 0,
     ):
         var sz = scratch_size if scratch_size > 0 else Self.DEFAULT_SCRATCH_SIZE
         var cc = chain_capacity if chain_capacity > 0 else 4
+        var default_max = sz * 4
+        if default_max < Self.DEFAULT_MAX_RETAINED_SCRATCH:
+            default_max = Self.DEFAULT_MAX_RETAINED_SCRATCH
+        var max_ret = (
+            max_retained_scratch if max_retained_scratch >= sz else default_max
+        )
         self.scratch_size = sz
+        self.max_retained_scratch = max_ret
         self.chain = BufChain(capacity=cc)
         self.scratch = BytesMut(capacity=sz)
+
+    @inline(.always)
+    def shrink_if_oversized(mut self) -> Bool:
+        """Shrinks `scratch` back to `scratch_size` when empty, unique, and oversized.
+        """
+        if (
+            len(self.scratch) == 0
+            and self.scratch.reclaim_if_unique()
+            and self.scratch.capacity() > self.max_retained_scratch
+        ):
+            self.scratch = BytesMut(capacity=self.scratch_size)
+            return True
+        return False
 
     @inline(.always)
     def prepare_scratch(mut self, min_bytes: Int):
@@ -162,10 +217,12 @@ struct ConnWriteBuf(Defaultable, Deinitable, Movable):
 
     @inline(.always)
     def reset_after_write(mut self):
-        """Clears `chain` (retaining vector capacity) and reclaims `scratch` in place.
+        """Clears `chain` (retaining vector capacity) and reclaims or shrinks `scratch`.
         """
         self.chain.clear()
         self.scratch.clear()
+        if self.shrink_if_oversized():
+            return
         _ = self.scratch.reclaim_if_unique()
         if self.scratch.spare_capacity() < self.scratch_size:
             self.scratch.reserve(self.scratch_size)
