@@ -13,7 +13,15 @@ and verifies:
 
 from std.atomic import Atomic, Ordering
 from std.collections import List
-from std.memory import MutOpaquePointer, MutPointer, Pointer
+from std.memory import (
+    Allocation,
+    Layout,
+    MutOpaquePointer,
+    MutPointer,
+    Pointer,
+    alloc,
+    dealloc,
+)
 from std.os import getenv, mkdir, remove, rmdir
 from std.os.path import exists
 from std.subprocess import run
@@ -23,30 +31,46 @@ from std.time import sleep
 
 from perno import (
     FiberIo,
+    Runtime,
     RuntimeConfig,
     SockAddr,
     StopToken,
+    TcpStream,
 )
 from perno.bytes import Bytes
-from perno.core.traits import Send
-from perno.io.traits import Io
-from perno.sched.runtime import EpollProactor, KqueueProactor, Proactor, Runtime
 from perno.service import Service
+from perno.spi import (
+    EpollProactor,
+    Io,
+    KqueueProactor,
+    Proactor,
+    Send,
+    WaitNode,
+    WorkerHandle,
+)
 from perno.sys.thread import Thread
 from perno_tls import (
     CertKeyPair,
+    MaybeTlsStream,
+    RootCertStore,
     TlsAcceptor,
+    TlsClientConfig,
     TlsConfig,
+    TlsConnector,
     TlsProtocolPreset,
     TlsServerConfig,
 )
 
 from perno_http import (
     Body,
+    BodyChannel,
     BodyStream,
+    ClientConnection,
+    H2SettingsConfig,
     HeaderId,
     HeaderMap,
     HttpError,
+    HttpErrorCode,
     HttpServer,
     Method,
     Request,
@@ -54,7 +78,10 @@ from perno_http import (
     ServerConfig,
     SharedMakeService,
     StatusCode,
+    Uri,
 )
+from perno_http._compat import forget_deinit
+from perno_http.spi import H2ExtendedConnectProtocol, H2StreamIo
 from tests.support.test_certs import (
     CA_CERT_PEM,
     SERVER_KEY_PEM,
@@ -210,7 +237,7 @@ struct _InteropService(Copyable, Deinitable, Movable, Send, Service):
 struct _InteropServerCtx[P: Proactor](not Movable):
     var use_tls: Bool
     var enable_h1: Bool
-    var rt_ptr: Optional[MutPointer[Runtime[Self.P], MutUntrackedOrigin]]
+    var rt_ptr: Optional[MutPointer[Runtime[Self.P], MutUnsafeUntrackedOrigin]]
     var bound_addr: SockAddr
     var ready: Atomic[UInt8]
     var failed: Atomic[UInt8]
@@ -226,8 +253,8 @@ struct _InteropServerCtx[P: Proactor](not Movable):
 
 def _interop_server_worker[
     P: Proactor
-](arg_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> MutOpaquePointer[
-    MutUntrackedOrigin
+](arg_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> MutOpaquePointer[
+    MutUnsafeUntrackedOrigin
 ]:
     var ctx = arg_opaque.unsafe_bitcast[_InteropServerCtx[P]]()
     try:
@@ -255,7 +282,7 @@ def _interop_server_worker[
             RuntimeConfig(num_p_shards=1, enable_heartbeat=False)
         ) as rt:
             ctx[].rt_ptr = Optional(
-                Pointer(to=rt[]).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=rt[]).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var make = SharedMakeService(_InteropService())
             var srv = HttpServer(scfg^)
@@ -265,12 +292,12 @@ def _interop_server_worker[
                 make,
                 on_bound=Optional(
                     Pointer(to=ctx[].bound_addr).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 ),
                 ready_flag=Optional(
                     Pointer(to=ctx[].ready).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 ),
             )
@@ -278,12 +305,14 @@ def _interop_server_worker[
     except:
         ctx[].failed.store[ordering=Ordering.release](UInt8(1))
         ctx[].ready.store[ordering=Ordering.release](UInt8(2))
-    return MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+    return MutOpaquePointer[MutUnsafeUntrackedOrigin].unsafe_dangling()
 
 
 def _wait_ready[
     P: Proactor
-](ctx: MutPointer[_InteropServerCtx[P], MutUntrackedOrigin]) raises -> UInt16:
+](
+    ctx: MutPointer[_InteropServerCtx[P], MutUnsafeUntrackedOrigin]
+) raises -> UInt16:
     for _ in range(500):
         var st = ctx[].ready.load[ordering=Ordering.acquire]()
         if st == 1:
@@ -297,7 +326,7 @@ def _wait_ready[
 def _stop_server[
     P: Proactor
 ](
-    ctx: MutPointer[_InteropServerCtx[P], MutUntrackedOrigin],
+    ctx: MutPointer[_InteropServerCtx[P], MutUnsafeUntrackedOrigin],
     var thr: Thread,
 ) raises:
     if case .some(rtp) = ctx[].rt_ptr:
@@ -309,7 +338,10 @@ def _stop_server[
 
 def _stop_server_quiet[
     P: Proactor
-](ctx: MutPointer[_InteropServerCtx[P], MutUntrackedOrigin], var thr: Thread,):
+](
+    ctx: MutPointer[_InteropServerCtx[P], MutUnsafeUntrackedOrigin],
+    var thr: Thread,
+):
     if case .some(rtp) = ctx[].rt_ptr:
         rtp[].request_stop()
     _ = thr.join()
@@ -348,7 +380,7 @@ def test_curl_http11_h2c_and_tls13_alpn_interop() raises:
         # 1. Plaintext server (H1.1 + h2c prior knowledge)
         var plain_ctx = _InteropServerCtx[P](use_tls=False)
         var plain_ptr = Pointer(to=plain_ctx).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var plain_thr = Thread.spawn(
             _interop_server_worker[P],
@@ -443,7 +475,7 @@ def test_curl_http11_h2c_and_tls13_alpn_interop() raises:
         # 2. TLS 1.3 ALPN server (`h2` + `http/1.1`)
         var tls_ctx = _InteropServerCtx[P](use_tls=True)
         var tls_ptr = Pointer(to=tls_ctx).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var tls_thr = Thread.spawn(
             _interop_server_worker[P],
@@ -519,7 +551,7 @@ def test_h2spec_rfc9113_conformance_plain_and_tls() raises:
     # 1. Plaintext h2c (pure h2c prior-knowledge so invalid preface tests RFC 9113 §3.5)
     var plain_ctx = _InteropServerCtx[P](use_tls=False, enable_h1=False)
     var plain_ptr = Pointer(to=plain_ctx).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     var plain_thr = Thread.spawn(
         _interop_server_worker[P],
@@ -537,7 +569,9 @@ def test_h2spec_rfc9113_conformance_plain_and_tls() raises:
 
     # 2. TLS 1.3 ALPN h2
     var tls_ctx = _InteropServerCtx[P](use_tls=True)
-    var tls_ptr = Pointer(to=tls_ctx).unsafe_origin_cast[MutUntrackedOrigin]()
+    var tls_ptr = Pointer(to=tls_ctx).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var tls_thr = Thread.spawn(
         _interop_server_worker[P],
         tls_ptr.unsafe_bitcast[NoneType](),
@@ -550,6 +584,375 @@ def test_h2spec_rfc9113_conformance_plain_and_tls() raises:
         assert_true(", 0 failed" in out_tls, out_tls)
     finally:
         _stop_server_quiet(tls_ptr, tls_thr^)
+    assert_equal(tls_ctx.failed.load[ordering=Ordering.acquire](), UInt8(0))
+
+
+# ===-----------------------------------------------------------------------===#
+# Live RFC 8441 Extended CONNECT Interop (Plain h2c + TLS 1.3 ALPN h2)
+# ===-----------------------------------------------------------------------===#
+
+
+@fieldwise_init
+struct _ExtConnectServerCtx[P: Proactor](not Movable):
+    var use_tls: Bool
+    var rt_ptr: Optional[MutPointer[Runtime[Self.P], MutUnsafeUntrackedOrigin]]
+    var bound_addr: SockAddr
+    var ready: Atomic[UInt8]
+    var failed: Atomic[UInt8]
+
+    def __init__(out self, use_tls: Bool):
+        self.use_tls = use_tls
+        self.rt_ptr = None
+        self.bound_addr = SockAddr()
+        self.ready = Atomic[UInt8](0)
+        self.failed = Atomic[UInt8](0)
+
+
+struct _ExtConnectEchoBox(Deinitable, not Movable):
+    var wait_node: WaitNode
+    var sio: Optional[H2StreamIo]
+    var proto_hdr: Bytes
+
+    def __init__(out self, var sio: H2StreamIo, var proto_hdr: Bytes):
+        self.wait_node = WaitNode()
+        self.sio = Optional(sio^)
+        self.proto_hdr = proto_hdr^
+
+    @staticmethod
+    def allocate(
+        var sio: H2StreamIo, var proto_hdr: Bytes
+    ) -> MutPointer[Self, MutUnsafeUntrackedOrigin]:
+        var a = alloc(Layout[Self].single())
+        var ptr = a^.unsafe_leak()
+        var s_ptr = Pointer(to=sio).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var p_ptr = Pointer(to=proto_hdr).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+
+        def _mk() {imm s_ptr, imm p_ptr} -> _ExtConnectEchoBox:
+            return _ExtConnectEchoBox(
+                s_ptr.unsafe_take_pointee(), p_ptr.unsafe_take_pointee()
+            )
+
+        ptr.unsafe_write(init_with=_mk)
+        ptr[].wait_node.resume_fn = _ext_connect_free_on_done
+        forget_deinit(sio^)
+        forget_deinit(proto_hdr^)
+        return ptr
+
+    @staticmethod
+    def free_box(ptr: MutPointer[Self, MutUnsafeUntrackedOrigin]):
+        ptr.unsafe_deinit_pointee()
+        dealloc(
+            Allocation[Self](
+                unsafe_owned_ptr=ptr,
+                layout=Layout[Self].single(),
+            )
+        )
+
+
+def _ext_connect_free_on_done(
+    wn: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
+    mut worker: WorkerHandle,
+):
+    _ = worker
+    var box = wn.unsafe_bitcast[_ExtConnectEchoBox]()
+    _ExtConnectEchoBox.free_box(box)
+
+
+def _ext_connect_echo_fiber[
+    I: Io
+](
+    io_opaque: MutPointer[NoneType, MutUnsafeUntrackedOrigin],
+    arg_opaque: MutPointer[NoneType, MutUnsafeUntrackedOrigin],
+):
+    ref io = io_opaque.unsafe_bitcast[I]()[]
+    var arg = arg_opaque.unsafe_bitcast[_ExtConnectEchoBox]()
+    var sio = arg[].sio.unsafe_take()
+    var proto_hdr = arg[].proto_hdr.copy()
+    var buf = List[UInt8](capacity=256)
+    buf.resize(256, UInt8(0))
+    try:
+        sio.write_all(io, proto_hdr.as_span())
+        while True:
+            var n = sio.read(io, Span(buf))
+            if n <= 0:
+                break
+            sio.write_all(io, Span(buf).unsafe_subspan(offset=0, length=n))
+    except:
+        pass
+    try:
+        sio^.close(io)
+    except:
+        pass
+
+
+@fieldwise_init
+struct _ExtConnectInteropService(Copyable, Deinitable, Movable, Send, Service):
+    comptime Request = Request
+    comptime Response = Response
+    comptime Error = HttpError
+
+    def call[
+        I: Io
+    ](
+        mut self, mut io: I, var req: Request, tok: StopToken
+    ) raises HttpError -> Response:
+        _ = tok
+        if req.method == Method.CONNECT:
+            if case .some(ext) = req.extensions.get[
+                H2ExtendedConnectProtocol
+            ]():
+                var proto = Bytes.copy_from(ext[].as_span())
+                var in_opt = req.body.take_stream()
+                if in_opt:
+                    var tx, resp_body = BodyChannel.open(io, capacity=8)
+                    var sio = H2StreamIo.from_server_parts(
+                        in_opt.unsafe_take(), tx^
+                    )
+                    var box = _ExtConnectEchoBox.allocate(sio^, proto^)
+                    var wn_ptr = Pointer(to=box[].wait_node).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ]()
+                    try:
+                        io.io_spawn_raw(
+                            _ext_connect_echo_fiber[I],
+                            box.unsafe_bitcast[NoneType](),
+                            wn_ptr,
+                        )
+                    except:
+                        _ExtConnectEchoBox.free_box(box)
+                        resp_body^.abort()
+                        _ = req^
+                        raise HttpError.simple(
+                            HttpErrorCode.INTERNAL_ERROR, "spawn failed"
+                        )
+                    _ = req^
+                    var resp = Response(status=StatusCode.OK, body=resp_body^)
+                    resp.headers.append("x-rfc8441", "enabled")
+                    return resp^
+        _ = req^
+        return Response(status=StatusCode.BAD_REQUEST)
+
+
+def _ext_connect_server_worker[
+    P: Proactor
+](arg_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> MutOpaquePointer[
+    MutUnsafeUntrackedOrigin
+]:
+    var ctx = arg_opaque.unsafe_bitcast[_ExtConnectServerCtx[P]]()
+    try:
+        var scfg = ServerConfig()
+        scfg.h2 = H2SettingsConfig()
+        scfg.h2.enable_connect_protocol = True
+        if ctx[].use_tls:
+            var alpn = List[String]()
+            alpn.append(String("h2"))
+            var acc = TlsAcceptor(
+                TlsServerConfig(
+                    CertKeyPair.from_pem_bytes(
+                        server_chain_pem().as_bytes(),
+                        SERVER_KEY_PEM.as_bytes(),
+                    ),
+                    tls_config=TlsConfig(
+                        preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                        alpn_protocols=alpn^,
+                    ),
+                )
+            )
+            scfg.tls_acceptor = Optional(acc^)
+
+        with Runtime[P](
+            RuntimeConfig(num_p_shards=1, enable_heartbeat=False)
+        ) as rt:
+            ctx[].rt_ptr = Optional(
+                Pointer(to=rt[]).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+            )
+            var srv = HttpServer(scfg^)
+            srv.serve_all_shards(
+                rt[],
+                SockAddr.loopback(0),
+                _ExtConnectInteropService(),
+                on_bound=Optional(
+                    Pointer(to=ctx[].bound_addr).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ]()
+                ),
+                ready_flag=Optional(
+                    Pointer(to=ctx[].ready).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ]()
+                ),
+            )
+            ctx[].rt_ptr = None
+    except:
+        ctx[].failed.store[ordering=Ordering.release](UInt8(1))
+        ctx[].ready.store[ordering=Ordering.release](UInt8(2))
+    return MutOpaquePointer[MutUnsafeUntrackedOrigin].unsafe_dangling()
+
+
+def _wait_ext_ready[
+    P: Proactor
+](
+    ctx: MutPointer[_ExtConnectServerCtx[P], MutUnsafeUntrackedOrigin]
+) raises -> UInt16:
+    for _ in range(500):
+        var st = ctx[].ready.load[ordering=Ordering.acquire]()
+        if st == 1:
+            return ctx[].bound_addr.port()
+        if st == 2:
+            raise Error("RFC 8441 server failed during startup")
+        sleep(0.01)
+    raise Error("timed out waiting for RFC 8441 server")
+
+
+def test_live_rfc8441_extended_connect_h2c_and_tls13_interop() raises:
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else EpollProactor
+
+    # 1. Plaintext h2c RFC 8441 Extended CONNECT over live OS sockets
+    var h2c_ctx = _ExtConnectServerCtx[P](use_tls=False)
+    var h2c_ptr = Pointer(to=h2c_ctx).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var h2c_thr = Thread.spawn(
+        _ext_connect_server_worker[P],
+        h2c_ptr.unsafe_bitcast[NoneType](),
+    )
+    try:
+        var port = _wait_ext_ready(h2c_ptr)
+
+        def _h2c_client(mut io: FiberIo[P]) raises {port} -> Bool:
+            var sock = TcpStream.connect(io, SockAddr.loopback(port))
+            var conn = ClientConnection.handshake_h2(
+                io, MaybeTlsStream.plain(sock^), is_https=False
+            )
+            with conn^.closing(io) as cc:
+                assert_true(cc.wait_peer_settings(io))
+                assert_true(cc.peer_enable_connect_protocol())
+                var url = String("http://127.0.0.1:", port, "/ws")
+                var req = Request(
+                    method=Method.CONNECT,
+                    uri=Uri.parse(Bytes.copy_from(url.as_bytes())),
+                )
+                var resp, sio_opt = cc.open_extended_connect(
+                    io, req^, "websocket"
+                )
+                assert_equal(resp.status, StatusCode.OK)
+                assert_true(Bool(sio_opt))
+                var sio = sio_opt.unsafe_take()
+                var buf = List[UInt8](capacity=128)
+                buf.resize(128, UInt8(0))
+                var n0 = sio.read(io, Span(buf))
+                assert_equal(
+                    String(
+                        from_utf8_lossy=Span(buf).unsafe_subspan(
+                            offset=0, length=n0
+                        )
+                    ),
+                    "websocket",
+                )
+                sio.write_all(io, "live-rfc8441-h2c".as_bytes())
+                var n1 = sio.read(io, Span(buf))
+                assert_equal(
+                    String(
+                        from_utf8_lossy=Span(buf).unsafe_subspan(
+                            offset=0, length=n1
+                        )
+                    ),
+                    "live-rfc8441-h2c",
+                )
+                sio^.close(io)
+            return True
+
+        with Runtime[P](
+            RuntimeConfig(num_p_shards=1, enable_heartbeat=False)
+        ) as crt:
+            assert_true(crt[].run_fiber(_h2c_client))
+    finally:
+        if case .some(rtp) = h2c_ptr[].rt_ptr:
+            rtp[].request_stop()
+        _ = h2c_thr.join()
+    assert_equal(h2c_ctx.failed.load[ordering=Ordering.acquire](), UInt8(0))
+
+    # 2. Live TLS 1.3 ALPN h2 RFC 8441 Extended CONNECT
+    var tls_ctx = _ExtConnectServerCtx[P](use_tls=True)
+    var tls_ptr = Pointer(to=tls_ctx).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var tls_thr = Thread.spawn(
+        _ext_connect_server_worker[P],
+        tls_ptr.unsafe_bitcast[NoneType](),
+    )
+    try:
+        var tport = _wait_ext_ready(tls_ptr)
+
+        def _tls_client(mut io: FiberIo[P]) raises {tport} -> Bool:
+            var roots = RootCertStore.empty()
+            _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
+            var alpn = List[String]()
+            alpn.append(String("h2"))
+            var tc = TlsConnector(
+                TlsClientConfig(
+                    root_store=Optional(roots^),
+                    tls_config=TlsConfig(
+                        preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                        alpn_protocols=alpn^,
+                    ),
+                )
+            )
+            var sock = TcpStream.connect(io, SockAddr.loopback(tport))
+            var tls = tc.connect(io, sock^, "localhost")
+            var conn = ClientConnection.handshake_h2(
+                io, MaybeTlsStream.tls(tls^), is_https=True
+            )
+            with conn^.closing(io) as cc:
+                assert_true(cc.wait_peer_settings(io))
+                assert_true(cc.peer_enable_connect_protocol())
+                var url = String("https://localhost:", tport, "/ws-tls")
+                var req = Request(
+                    method=Method.CONNECT,
+                    uri=Uri.parse(Bytes.copy_from(url.as_bytes())),
+                )
+                var resp, sio_opt = cc.open_extended_connect(
+                    io, req^, "websocket"
+                )
+                assert_equal(resp.status, StatusCode.OK)
+                assert_true(Bool(sio_opt))
+                var sio = sio_opt.unsafe_take()
+                var buf = List[UInt8](capacity=128)
+                buf.resize(128, UInt8(0))
+                var n0 = sio.read(io, Span(buf))
+                assert_equal(
+                    String(
+                        from_utf8_lossy=Span(buf).unsafe_subspan(
+                            offset=0, length=n0
+                        )
+                    ),
+                    "websocket",
+                )
+                sio.write_all(io, "live-rfc8441-tls".as_bytes())
+                var n1 = sio.read(io, Span(buf))
+                assert_equal(
+                    String(
+                        from_utf8_lossy=Span(buf).unsafe_subspan(
+                            offset=0, length=n1
+                        )
+                    ),
+                    "live-rfc8441-tls",
+                )
+                sio^.close(io)
+            return True
+
+        with Runtime[P](
+            RuntimeConfig(num_p_shards=1, enable_heartbeat=False)
+        ) as crt:
+            assert_true(crt[].run_fiber(_tls_client))
+    finally:
+        if case .some(rtp) = tls_ptr[].rt_ptr:
+            rtp[].request_stop()
+        _ = tls_thr.join()
     assert_equal(tls_ctx.failed.load[ordering=Ordering.acquire](), UInt8(0))
 
 

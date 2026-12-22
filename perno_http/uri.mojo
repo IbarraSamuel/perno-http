@@ -1165,13 +1165,13 @@ def parse_query_pairs(
 ) raises HttpError -> List[QueryPair]:
     """Parses and percent-decodes `&`-delimited query parameters."""
     var out = List[QueryPair]()
-    var q_imm = Span[UInt8, ImmUntrackedOrigin](
+    var q_imm = Span[UInt8, ImmUnsafeUntrackedOrigin](
         unsafe_ptr=query.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         length=len(query),
     )
-    var it = QueryPairIter[ImmUntrackedOrigin](q_imm)
+    var it = QueryPairIter[ImmUnsafeUntrackedOrigin](q_imm)
     while True:
         var pair_opt = it.next()
         if not pair_opt:

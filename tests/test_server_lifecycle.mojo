@@ -14,47 +14,57 @@ from std.sys import CompilationTarget
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 from std.time import sleep
 
-from perno import sim_run
-from perno.bytes import Bytes
-from perno.core.duration import Duration
-from perno.core.stop import StopSource, StopToken
-from perno.core.traits import Send, Sync
-from perno.fiber.executor import CoreShard, FiberExecutor
-from perno.io.tcp import SockAddr, TcpListener, TcpStream
-from perno.io.traits import Io, IoGroup
-from perno.sched.runtime import (
-    EpollProactor,
+from perno import (
+    Duration,
     FiberIo,
-    KqueueProactor,
-    Proactor,
+    IoGroup,
     Runtime,
     RuntimeConfig,
-    SimProactor,
+    SockAddr,
+    StopSource,
+    StopToken,
+    TcpListener,
+    TcpStream,
+    sim_run,
 )
+from perno.bytes import Bytes
 from perno.service import Layer, Service
-from perno.sync.primitives import LocalNotify
+from perno.spi import (
+    CoreShard,
+    EpollProactor,
+    FiberExecutor,
+    Io,
+    KqueueProactor,
+    LocalNotify,
+    Proactor,
+    Send,
+    SimProactor,
+    Sync,
+)
 from perno.sys.thread import Thread, pthread_self
-from perno_tls.acceptor import TlsAcceptor
-from perno_tls.certs import CertKeyPair, RootCertStore
-from perno_tls.config import (
+from perno_tls import (
+    CertKeyPair,
+    RootCertStore,
+    TlsAcceptor,
     TlsClientConfig,
     TlsConfig,
+    TlsConnector,
     TlsProtocolPreset,
     TlsServerConfig,
 )
-from perno_tls.connector import TlsConnector
 
 from perno_http._compat import rebind_var
 from perno_http.body import Body
 from perno_http.connection_info import ArcConnectionInfo
 from perno_http.date_cache import DateCache
 from perno_http.error import HttpError
+from perno_http.experimental import HttpRuntimeStats
 from perno_http.extensions import Extensions
 from perno_http.headers import HeaderId
 from perno_http.request import Request
 from perno_http.response import Response
 from perno_http.server import ClosingHttpConnection, HttpServer
-from perno_http.server_config import ServerConfig
+from perno_http.server_config import ServerConfig, UpgradeHandler
 from perno_http.service import (
     LayeredMakeService,
     MakeService,
@@ -62,6 +72,7 @@ from perno_http.service import (
     http_service_fn,
 )
 from perno_http.status import StatusCode
+from perno_http.upgrade import UpgradedIo
 from tests.support.test_certs import (
     CA_CERT_PEM,
     SERVER_KEY_PEM,
@@ -110,13 +121,13 @@ struct _ShardLocalBox(Deinitable, Movable):
     var shard_id: Int
     var owner_tid: Int
     var shutdown_called: Bool
-    var tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin]
+    var tracker: MutPointer[_LifecycleTracker, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         shard_id: Int,
         owner_tid: Int,
-        tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin],
+        tracker: MutPointer[_LifecycleTracker, MutUnsafeUntrackedOrigin],
     ):
         self.refcount = 1
         self.in_flight = 0
@@ -133,9 +144,11 @@ struct _ShardLocalService(Copyable, Deinitable, Movable, Service):
     comptime Response = Response
     comptime Error = HttpError
 
-    var _box: Optional[MutPointer[_ShardLocalBox, MutUntrackedOrigin]]
+    var _box: Optional[MutPointer[_ShardLocalBox, MutUnsafeUntrackedOrigin]]
 
-    def __init__(out self, box: MutPointer[_ShardLocalBox, MutUntrackedOrigin]):
+    def __init__(
+        out self, box: MutPointer[_ShardLocalBox, MutUnsafeUntrackedOrigin]
+    ):
         self._box = Optional(box)
 
     def __init__(out self, *, copy: Self):
@@ -246,10 +259,11 @@ struct _ShardLocalService(Copyable, Deinitable, Movable, Service):
 struct _ShardLocalMakeService(MakeService, Movable, Sync):
     comptime Svc = _ShardLocalService
 
-    var tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin]
+    var tracker: MutPointer[_LifecycleTracker, MutUnsafeUntrackedOrigin]
 
     def __init__(
-        out self, tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin]
+        out self,
+        tracker: MutPointer[_LifecycleTracker, MutUnsafeUntrackedOrigin],
     ):
         self.tracker = tracker
 
@@ -273,16 +287,16 @@ struct _ShardLocalMakeService(MakeService, Movable, Sync):
 
 
 struct _ClientThreadArg[P: Proactor](not Movable):
-    var rt_ptr: MutPointer[Runtime[Self.P], MutUntrackedOrigin]
-    var bound_addr_ptr: MutPointer[SockAddr, MutUntrackedOrigin]
-    var ready_ptr: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var rt_ptr: MutPointer[Runtime[Self.P], MutUnsafeUntrackedOrigin]
+    var bound_addr_ptr: MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
+    var ready_ptr: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
     var ok_count: Atomic[Int]
 
     def __init__(
         out self,
-        rt_ptr: MutPointer[Runtime[Self.P], MutUntrackedOrigin],
-        bound_addr_ptr: MutPointer[SockAddr, MutUntrackedOrigin],
-        ready_ptr: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+        rt_ptr: MutPointer[Runtime[Self.P], MutUnsafeUntrackedOrigin],
+        bound_addr_ptr: MutPointer[SockAddr, MutUnsafeUntrackedOrigin],
+        ready_ptr: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
     ):
         self.rt_ptr = rt_ptr
         self.bound_addr_ptr = bound_addr_ptr
@@ -293,13 +307,13 @@ struct _ClientThreadArg[P: Proactor](not Movable):
 struct _CliTaskArg[P: Proactor](Deinitable, Movable):
     var cid: Int
     var addr: SockAddr
-    var ok_count: MutPointer[Atomic[Int], MutUntrackedOrigin]
+    var ok_count: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         cid: Int,
         addr: SockAddr,
-        ok_count: MutPointer[Atomic[Int], MutUntrackedOrigin],
+        ok_count: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin],
     ):
         self.cid = cid
         self.addr = addr.copy()
@@ -333,15 +347,15 @@ def _cli_task_entry[
 
 def _client_driver_entry[
     P: Proactor
-](arg_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> MutOpaquePointer[
-    MutUntrackedOrigin
+](arg_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> MutOpaquePointer[
+    MutUnsafeUntrackedOrigin
 ]:
     var arg = arg_opaque.unsafe_bitcast[_ClientThreadArg[P]]()
     while arg[].ready_ptr[].load[ordering=Ordering.acquire]() == 0:
         sleep(0.0005)
     var addr = arg[].bound_addr_ptr[].copy()
     var ok_ptr = Pointer(to=arg[].ok_count).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
 
     try:
@@ -364,7 +378,7 @@ def _client_driver_entry[
         pass
 
     arg[].rt_ptr[].request_stop()
-    return MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+    return MutOpaquePointer[MutUnsafeUntrackedOrigin].unsafe_dangling()
 
 
 def test_multishard_serve_all_shards_and_nonsend_make_service_teardown() raises:
@@ -374,22 +388,24 @@ def test_multishard_serve_all_shards_and_nonsend_make_service_teardown() raises:
     ) as rt:
         var tracker = _LifecycleTracker()
         var make = _ShardLocalMakeService(
-            Pointer(to=tracker).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=tracker).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var srv = HttpServer(ServerConfig())
         var bound_addr = SockAddr()
         var ready = Atomic[UInt8](0)
 
         var cli_arg = _ClientThreadArg[P](
-            Pointer(to=rt[]).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=rt[]).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=bound_addr).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
+            Pointer(to=ready).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
         var th = Thread.spawn(
             _client_driver_entry[P],
             Pointer(to=cli_arg)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
 
         srv.serve_all_shards(
@@ -397,10 +413,12 @@ def test_multishard_serve_all_shards_and_nonsend_make_service_teardown() raises:
             SockAddr.localhost(0),
             make,
             on_bound=Optional(
-                Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=bound_addr).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
             ),
             ready_flag=Optional(
-                Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=ready).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             ),
         )
         _ = th.join()
@@ -550,16 +568,16 @@ struct _ConnInfoAndExtService(Copyable, Deinitable, Movable, Service):
 
 struct _PlainAcceptArg(Deinitable, Movable):
     var l: TcpListener
-    var svc: MutPointer[_ConnInfoAndExtService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
-    var cfg: MutPointer[ServerConfig, MutUntrackedOrigin]
+    var svc: MutPointer[_ConnInfoAndExtService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
+    var cfg: MutPointer[ServerConfig, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         var l: TcpListener,
-        svc: MutPointer[_ConnInfoAndExtService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
-        cfg: MutPointer[ServerConfig, MutUntrackedOrigin],
+        svc: MutPointer[_ConnInfoAndExtService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
+        cfg: MutPointer[ServerConfig, MutUnsafeUntrackedOrigin],
     ):
         self.l = l^
         self.svc = svc
@@ -589,18 +607,18 @@ def _plain_accept_entry(
 
 struct _TlsAcceptArg(Deinitable, Movable):
     var l: TcpListener
-    var acc: MutPointer[TlsAcceptor, MutUntrackedOrigin]
-    var svc: MutPointer[_ConnInfoAndExtService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
-    var cfg: MutPointer[ServerConfig, MutUntrackedOrigin]
+    var acc: MutPointer[TlsAcceptor, MutUnsafeUntrackedOrigin]
+    var svc: MutPointer[_ConnInfoAndExtService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
+    var cfg: MutPointer[ServerConfig, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         var l: TcpListener,
-        acc: MutPointer[TlsAcceptor, MutUntrackedOrigin],
-        svc: MutPointer[_ConnInfoAndExtService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
-        cfg: MutPointer[ServerConfig, MutUntrackedOrigin],
+        acc: MutPointer[TlsAcceptor, MutUnsafeUntrackedOrigin],
+        svc: MutPointer[_ConnInfoAndExtService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
+        cfg: MutPointer[ServerConfig, MutUnsafeUntrackedOrigin],
     ):
         self.l = l^
         self.acc = acc
@@ -642,9 +660,15 @@ def test_closing_http_connection_conn_info_and_extensions() raises:
         var listener = TcpListener.bind(io, SockAddr.localhost(0))
         var addr = listener.local_addr()
         var grp = IoGroup.for_io(io)
-        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
-        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
-        var cfg_ptr = Pointer(to=cfg).unsafe_origin_cast[MutUntrackedOrigin]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var cfg_ptr = Pointer(to=cfg).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         grp.spawn(
             io,
@@ -715,7 +739,9 @@ def test_closing_http_connection_conn_info_and_extensions() raises:
         var tl = TcpListener.bind(io, SockAddr.localhost(0))
         var taddr = tl.local_addr()
         var tgrp = IoGroup.for_io(io)
-        var acc_ptr = Pointer(to=acc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var acc_ptr = Pointer(to=acc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         tgrp.spawn(
             io,
             _TlsAcceptArg(tl^, acc_ptr, svc_ptr, dc_ptr, cfg_ptr),
@@ -765,7 +791,7 @@ struct _SlowDrainH1Service(Copyable, Deinitable, Movable, Service):
     comptime Response = Response
     comptime Error = HttpError
 
-    var entered: MutPointer[LocalNotify, MutUntrackedOrigin]
+    var entered: MutPointer[LocalNotify, MutUnsafeUntrackedOrigin]
     var hold_ms: Int
 
     def call[
@@ -787,18 +813,18 @@ struct _SlowDrainH1Service(Copyable, Deinitable, Movable, Service):
 
 
 struct _H1SrvSpawnArg(Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var listener: TcpListener
-    var svc: MutPointer[_SlowDrainH1Service, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[_SlowDrainH1Service, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var listener: TcpListener,
-        svc: MutPointer[_SlowDrainH1Service, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[_SlowDrainH1Service, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -839,7 +865,8 @@ def test_h2c_sniff_stop_and_header_read_timeout() raises:
         var srv = HttpServer(cfg^)
         var n_dummy = LocalNotify()
         var svc = _SlowDrainH1Service(
-            Pointer(to=n_dummy).unsafe_origin_cast[MutUntrackedOrigin](), 0
+            Pointer(to=n_dummy).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            0,
         )
         var dc = DateCache()
         var listener = TcpListener.bind(io, SockAddr.localhost(0))
@@ -850,10 +877,10 @@ def test_h2c_sniff_stop_and_header_read_timeout() raises:
         grp.spawn(
             io,
             _H1SrvSpawnArg(
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 listener^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _h1_drain_srv_entry,
@@ -888,7 +915,8 @@ def test_h2c_sniff_stop_and_header_read_timeout() raises:
         var srv = HttpServer(cfg^)
         var n_dummy = LocalNotify()
         var svc = _SlowDrainH1Service(
-            Pointer(to=n_dummy).unsafe_origin_cast[MutUntrackedOrigin](), 0
+            Pointer(to=n_dummy).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            0,
         )
         var dc = DateCache()
         var listener = TcpListener.bind(io, SockAddr.localhost(0))
@@ -899,10 +927,10 @@ def test_h2c_sniff_stop_and_header_read_timeout() raises:
         grp.spawn(
             io,
             _H1SrvSpawnArg(
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 listener^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _h1_drain_srv_entry,
@@ -938,7 +966,8 @@ def test_h1_inflight_response_finishes_on_stop_drain() raises:
         var srv = HttpServer(cfg^)
         var entered = LocalNotify()
         var svc = _SlowDrainH1Service(
-            Pointer(to=entered).unsafe_origin_cast[MutUntrackedOrigin](), 25
+            Pointer(to=entered).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            25,
         )
         var dc = DateCache()
         var listener = TcpListener.bind(io, SockAddr.localhost(0))
@@ -949,10 +978,10 @@ def test_h1_inflight_response_finishes_on_stop_drain() raises:
         grp.spawn(
             io,
             _H1SrvSpawnArg(
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 listener^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _h1_drain_srv_entry,
@@ -1008,13 +1037,13 @@ struct _ShardTagService[S: Service](
 
     var _inner: Self.S
     var _shard_idx: Int
-    var _tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin]
+    var _tracker: MutPointer[_LifecycleTracker, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         var inner: Self.S,
         shard_idx: Int,
-        tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin],
+        tracker: MutPointer[_LifecycleTracker, MutUnsafeUntrackedOrigin],
     ):
         self._inner = inner^
         self._shard_idx = shard_idx
@@ -1047,10 +1076,11 @@ struct _ShardTagService[S: Service](
 struct _ShardTagLayer(Copyable, Deinitable, Layer, Movable, Send, Sync):
     comptime Wrapped[S: Service] = _ShardTagService[S]
 
-    var tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin]
+    var tracker: MutPointer[_LifecycleTracker, MutUnsafeUntrackedOrigin]
 
     def __init__(
-        out self, tracker: MutPointer[_LifecycleTracker, MutUntrackedOrigin]
+        out self,
+        tracker: MutPointer[_LifecycleTracker, MutUnsafeUntrackedOrigin],
     ):
         self.tracker = tracker
 
@@ -1099,15 +1129,15 @@ def _layered_cli_task_entry[
 
 def _layered_client_driver_entry[
     P: Proactor
-](arg_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> MutOpaquePointer[
-    MutUntrackedOrigin
+](arg_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> MutOpaquePointer[
+    MutUnsafeUntrackedOrigin
 ]:
     var arg = arg_opaque.unsafe_bitcast[_ClientThreadArg[P]]()
     while arg[].ready_ptr[].load[ordering=Ordering.acquire]() == 0:
         sleep(0.0005)
     var addr = arg[].bound_addr_ptr[].copy()
     var ok_ptr = Pointer(to=arg[].ok_count).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
 
     try:
@@ -1130,22 +1160,22 @@ def _layered_client_driver_entry[
         pass
 
     arg[].rt_ptr[].request_stop()
-    return MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+    return MutOpaquePointer[MutUnsafeUntrackedOrigin].unsafe_dangling()
 
 
 struct _SingleShardSrvArg(Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var listener: TcpListener
-    var svc: MutPointer[_ShardLocalService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[_ShardLocalService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var listener: TcpListener,
-        svc: MutPointer[_ShardLocalService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[_ShardLocalService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -1183,7 +1213,7 @@ def test_wave3_layered_make_service_shard_idx_and_single_shard_shutdown() raises
     ) as rt:
         var tracker = _LifecycleTracker()
         var tracker_ptr = Pointer(to=tracker).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var layered: LayeredMakeService[
             _ShardLocalMakeService, _ShardTagLayer
@@ -1195,15 +1225,17 @@ def test_wave3_layered_make_service_shard_idx_and_single_shard_shutdown() raises
         var ready = Atomic[UInt8](0)
 
         var cli_arg = _ClientThreadArg[P](
-            Pointer(to=rt[]).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=rt[]).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=bound_addr).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
+            Pointer(to=ready).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
         var th = Thread.spawn(
             _layered_client_driver_entry[P],
             Pointer(to=cli_arg)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
 
         srv.serve_all_shards(
@@ -1211,10 +1243,12 @@ def test_wave3_layered_make_service_shard_idx_and_single_shard_shutdown() raises
             SockAddr.localhost(0),
             layered,
             on_bound=Optional(
-                Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=bound_addr).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
             ),
             ready_flag=Optional(
-                Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=ready).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             ),
         )
         _ = th.join()
@@ -1257,7 +1291,7 @@ def test_wave3_layered_make_service_shard_idx_and_single_shard_shutdown() raises
     def _single_entry(mut io: FiberIo[SimProactor]) raises -> Bool:
         var tracker = _LifecycleTracker()
         var make = _ShardLocalMakeService(
-            Pointer(to=tracker).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=tracker).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var svc = make.make_service(0)
         var srv = HttpServer(ServerConfig())
@@ -1270,10 +1304,10 @@ def test_wave3_layered_make_service_shard_idx_and_single_shard_shutdown() raises
         grp.spawn(
             io,
             _SingleShardSrvArg(
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 listener^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _single_shard_srv_entry,
@@ -1328,6 +1362,462 @@ def test_wave3_layered_make_service_shard_idx_and_single_shard_shutdown() raises
         return True
 
     assert_true(sim_run(_single_entry, seed=45, strict_fds=True).into_value())
+
+
+# ===-----------------------------------------------------------------------===#
+# P2-1b / P2-3: ServerConfig.capture_connection_info & capture_tls_connection_info
+# ===-----------------------------------------------------------------------===#
+
+
+@fieldwise_init
+struct _ConnInfoInspectSvc(Copyable, Deinitable, Movable, Send, Service):
+    comptime Request = Request
+    comptime Response = Response
+    comptime Error = HttpError
+
+    def call[
+        I: Io
+    ](
+        mut self, mut io: I, var req: Request, tok: StopToken
+    ) raises HttpError -> Response:
+        _ = io
+        _ = tok
+        var summary = String("ci=none")
+        if case .some(ref ci) = req.connection_info:
+            var has_tls = "1" if Bool(ci.tls()) else "0"
+            var is_tls = "1" if ci.is_tls() else "0"
+            var alpn = String("none")
+            if case .some(ref a) = ci.alpn():
+                alpn = a
+            var lport = Int(ci.local_addr().port())
+            summary = String(
+                "ci=some,is_tls=",
+                is_tls,
+                ",has_tls=",
+                has_tls,
+                ",alpn=",
+                alpn,
+                ",lport_nz=",
+                "1" if lport > 0 else "0",
+            )
+        _ = req^
+        return Response(
+            status=StatusCode.OK,
+            body=Body.full(Bytes.copy_from(summary.as_bytes())),
+        )
+
+
+struct _ConnInfoSrvArg(Deinitable, Movable):
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
+    var listener: TcpListener
+    var svc: MutPointer[_ConnInfoInspectSvc, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
+    var tok: StopToken
+
+    def __init__(
+        out self,
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
+        var listener: TcpListener,
+        svc: MutPointer[_ConnInfoInspectSvc, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
+        tok: StopToken,
+    ):
+        self.srv = srv
+        self.listener = listener^
+        self.svc = svc
+        self.dc = dc
+        self.tok = tok.copy()
+
+    def into_listener(deinit self) -> TcpListener:
+        return self.listener^
+
+
+def _conn_info_srv_entry(
+    mut io: FiberIo[SimProactor], var a: _ConnInfoSrvArg
+) raises:
+    var srvp = a.srv
+    var svcp = a.svc
+    var dcp = a.dc
+    var tok = a.tok.copy()
+    srvp[].serve_listener(
+        io,
+        a^.into_listener(),
+        svcp[],
+        dcp[],
+        tok,
+        usable_stack_bytes=256 * 1024,
+    )
+
+
+def _run_conn_info_mode(
+    use_tls: Bool,
+    capture_ci: Bool,
+    capture_tls_ci: Bool,
+) raises -> String:
+    def _entry(
+        mut io: FiberIo[SimProactor],
+    ) raises {use_tls, capture_ci, capture_tls_ci} -> String:
+        var cfg = ServerConfig(
+            capture_connection_info=capture_ci,
+            capture_tls_connection_info=capture_tls_ci,
+        )
+        if use_tls:
+            var alpn = List[String]()
+            alpn.append(String("http/1.1"))
+            var acc = TlsAcceptor(
+                TlsServerConfig(
+                    CertKeyPair.from_pem_bytes(
+                        server_chain_pem().as_bytes(),
+                        SERVER_KEY_PEM.as_bytes(),
+                    ),
+                    tls_config=TlsConfig(
+                        preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                        alpn_protocols=alpn^,
+                    ),
+                )
+            )
+            cfg.tls_acceptor = Optional(acc^)
+
+        var srv = HttpServer(cfg^)
+        var svc = _ConnInfoInspectSvc()
+        var dc = DateCache()
+        var listener = TcpListener.bind(io, SockAddr.localhost(0))
+        var addr = listener.local_addr()
+        var stop_src = StopSource()
+        var tok = stop_src.token()
+        var grp = IoGroup.for_io(io)
+        grp.spawn(
+            io,
+            _ConnInfoSrvArg(
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                listener^,
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                tok,
+            ),
+            _conn_info_srv_entry,
+            usable_stack_bytes=256 * 1024,
+        )
+
+        var wire: String
+        if use_tls:
+            var roots = RootCertStore.empty()
+            _ = roots.add_pem_bytes(CA_CERT_PEM.as_bytes())
+            var alpn_c = List[String]()
+            alpn_c.append(String("http/1.1"))
+            var conn = TlsConnector(
+                TlsClientConfig(
+                    root_store=Optional(roots^),
+                    tls_config=TlsConfig(
+                        preset=TlsProtocolPreset.TLS_1_3_ONLY,
+                        alpn_protocols=alpn_c^,
+                    ),
+                )
+            )
+            var tcp = TcpStream.connect(io, addr)
+            var tls = conn.connect(io, tcp^, "localhost")
+            with tls^.closing(io) as client:
+                _ = client[].write_all(
+                    io,
+                    "GET /ci HTTP/1.1\r\nHost: localhost\r\nConnection:"
+                    " close\r\n\r\n".as_bytes(),
+                )
+                var out = List[UInt8]()
+                var buf = List[UInt8](capacity=512)
+                buf.resize(512, UInt8(0))
+                while True:
+                    var n = client[].read(io, Span(buf))
+                    if n <= 0:
+                        break
+                    for i in range(n):
+                        out.append(buf[i])
+                wire = String(from_utf8_lossy=Span(out))
+        else:
+            var c = TcpStream.connect(io, addr)
+            with c^.closing(io) as client:
+                _ = client[].send_all(
+                    io,
+                    "GET /ci HTTP/1.1\r\nHost: localhost\r\nConnection:"
+                    " close\r\n\r\n".as_bytes(),
+                )
+                var out = List[UInt8]()
+                var buf = List[UInt8](capacity=512)
+                buf.resize(512, UInt8(0))
+                while True:
+                    var n = client[].read(io, Span(buf))
+                    if n <= 0:
+                        break
+                    for i in range(n):
+                        out.append(buf[i])
+                wire = String(from_utf8_lossy=Span(out))
+
+        _ = stop_src.request_stop(io.worker())
+        _ = grp^.wait_all(io)
+        _ = srv^
+        _ = svc^
+        _ = dc^
+        _ = tok^
+        return wire^
+
+    return sim_run(_entry, seed=71, strict_fds=True).into_value()
+
+
+def test_capture_connection_info_and_tls_connection_info_flags() raises:
+    # 1. Plaintext default (True): ArcConnectionInfo populated
+    var plain_on = _run_conn_info_mode(
+        use_tls=False, capture_ci=True, capture_tls_ci=True
+    )
+    assert_true(
+        Bool(plain_on.find("ci=some,is_tls=0,has_tls=0,alpn=none,lport_nz=1")),
+        plain_on,
+    )
+
+    # 2. Plaintext capture_connection_info=False: req.connection_info is None
+    var plain_off = _run_conn_info_mode(
+        use_tls=False, capture_ci=False, capture_tls_ci=True
+    )
+    assert_true(Bool(plain_off.find("ci=none")), plain_off)
+
+    # 3. TLS default (True, True): full TlsConnectionInfo populated
+    var tls_full = _run_conn_info_mode(
+        use_tls=True, capture_ci=True, capture_tls_ci=True
+    )
+    assert_true(
+        Bool(
+            tls_full.find("ci=some,is_tls=1,has_tls=1,alpn=http/1.1,lport_nz=1")
+        ),
+        tls_full,
+    )
+
+    # 4. TLS capture_tls_connection_info=False: skips tls.connection_info() but keeps is_tls + alpn!
+    var tls_light = _run_conn_info_mode(
+        use_tls=True, capture_ci=True, capture_tls_ci=False
+    )
+    assert_true(
+        Bool(
+            tls_light.find(
+                "ci=some,is_tls=1,has_tls=0,alpn=http/1.1,lport_nz=1"
+            )
+        ),
+        tls_light,
+    )
+
+    # 5. TLS capture_connection_info=False: req.connection_info is None
+    var tls_off = _run_conn_info_mode(
+        use_tls=True, capture_ci=False, capture_tls_ci=False
+    )
+    assert_true(Bool(tls_off.find("ci=none")), tls_off)
+
+
+# ===-----------------------------------------------------------------------===#
+# P2-15a: HttpServer.serve_all_shards `stats` & `(Service, UpgradeHandler)` Overload
+# ===-----------------------------------------------------------------------===#
+
+
+@fieldwise_init
+struct _UpgradeDemoService(Copyable, Deinitable, Movable, Send, Service):
+    comptime Request = Request
+    comptime Response = Response
+    comptime Error = HttpError
+
+    def call[
+        I: Io
+    ](
+        mut self, mut io: I, var req: Request, tok: StopToken
+    ) raises HttpError -> Response:
+        _ = io
+        _ = tok
+        var is_up = req.headers.contains(HeaderId.UPGRADE)
+        _ = req^
+        if is_up:
+            var resp = Response(status=StatusCode.SWITCHING_PROTOCOLS)
+            resp.headers.append("upgrade", "echo")
+            resp.headers.append("connection", "Upgrade")
+            return resp^
+        return Response(status=StatusCode.OK, body=Body.from_static("plain-ok"))
+
+
+@fieldwise_init
+struct _CountingUpgradeHandler(
+    Copyable, Deinitable, Movable, Send, UpgradeHandler
+):
+    var upgrades: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin]
+
+    def on_upgrade[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        var upgraded: UpgradedIo,
+        var req: Request,
+        var resp: Response,
+        stop_token: StopToken,
+    ) raises:
+        _ = req^
+        _ = resp^
+        _ = stop_token
+        _ = self.upgrades[].fetch_add(1)
+        var buf = List[UInt8](capacity=64)
+        buf.resize(64, UInt8(0))
+        var n = upgraded.read(io, Span(buf))
+        if n > 0:
+            upgraded.write_all(io, Span(buf).unsafe_subspan(offset=0, length=n))
+        try:
+            upgraded.shutdown_write(io)
+        except:
+            pass
+        upgraded^.close(io)
+
+
+def _stats_upgrade_client_entry[
+    P: Proactor
+](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> MutOpaquePointer[
+    MutUnsafeUntrackedOrigin
+]:
+    var arg = raw.unsafe_bitcast[_ClientThreadArg[P]]()
+    while arg[].ready_ptr[].load[ordering=Ordering.acquire]() == 0:
+        sleep(0.002)
+    var target = arg[].bound_addr_ptr[].copy()
+    try:
+        var cli_shard = CoreShard[P]()
+        var cli_exec = FiberExecutor(cli_shard)
+
+        def _cli(mut io: FiberIo[P]) raises {imm target} -> Int:
+            var ok = 0
+            # 1. Two regular H1 requests
+            for _ in range(2):
+                var c = TcpStream.connect(io, target)
+                with c^.closing(io) as s:
+                    _ = s[].send_all(
+                        io,
+                        "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection:"
+                        " close\r\n\r\n".as_bytes(),
+                    )
+                    var out = List[UInt8]()
+                    var buf = List[UInt8](capacity=256)
+                    buf.resize(256, UInt8(0))
+                    while True:
+                        var n: Int
+                        try:
+                            n = s[].read(io, Span(buf))
+                        except:
+                            break
+                        if n <= 0:
+                            break
+                        for i in range(n):
+                            out.append(buf[i])
+                    if Bool(String(from_utf8_lossy=Span(out)).find("plain-ok")):
+                        ok += 1
+
+            # 2. One HTTP/1.1 101 Upgrade request + echo payload
+            var cu = TcpStream.connect(io, target)
+            with cu^.closing(io) as s:
+                _ = s[].send_all(
+                    io,
+                    (
+                        "GET /up HTTP/1.1\r\n"
+                        "Host: localhost\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Upgrade: echo\r\n\r\n"
+                        "ping-up"
+                    ).as_bytes(),
+                )
+                var out = List[UInt8]()
+                var buf = List[UInt8](capacity=256)
+                buf.resize(256, UInt8(0))
+                while True:
+                    var n: Int
+                    try:
+                        n = s[].read(io, Span(buf))
+                    except:
+                        break
+                    if n <= 0:
+                        break
+                    for i in range(n):
+                        out.append(buf[i])
+                    var cur = String(from_utf8_lossy=Span(out))
+                    if Bool(cur.find("101 Switching Protocols")) and Bool(
+                        cur.find("ping-up")
+                    ):
+                        break
+                var wire = String(from_utf8_lossy=Span(out))
+                if Bool(wire.find("101 Switching Protocols")) and Bool(
+                    wire.find("ping-up")
+                ):
+                    ok += 1
+            return ok
+
+        var res = cli_exec.run_fiber(_cli)
+        deinit(cli_exec^)
+        arg[].ok_count.store[ordering=Ordering.release](res)
+    except e:
+        print("_stats_upgrade_client_entry error:", e)
+        arg[].ok_count.store[ordering=Ordering.release](-1)
+    arg[].rt_ptr[].request_stop()
+    return MutOpaquePointer[MutUnsafeUntrackedOrigin].unsafe_dangling()
+
+
+def test_serve_all_shards_stats_and_service_upgrade_overload() raises:
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else EpollProactor
+    with Runtime[P](
+        RuntimeConfig(num_p_shards=2, enable_heartbeat=False)
+    ) as rt:
+        var srv = HttpServer(ServerConfig())
+        var bound_addr = SockAddr()
+        var ready = Atomic[UInt8](0)
+        var upgrades = Atomic[Int](0)
+        var stats = HttpRuntimeStats()
+
+        var cli_arg = _ClientThreadArg[P](
+            Pointer(to=rt[]).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=bound_addr).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
+            Pointer(to=ready).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        )
+        var th = Thread.spawn(
+            _stats_upgrade_client_entry[P],
+            Pointer(to=cli_arg)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        )
+
+        # Exercise the new (Service, UpgradeHandler) + stats overload!
+        srv.serve_all_shards(
+            rt[],
+            SockAddr.localhost(0),
+            _UpgradeDemoService(),
+            _CountingUpgradeHandler(
+                Pointer(to=upgrades).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
+            ),
+            on_bound=Optional(
+                Pointer(to=bound_addr).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
+            ),
+            ready_flag=Optional(
+                Pointer(to=ready).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+            ),
+            stats=Optional(
+                Pointer(to=stats).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+            ),
+        )
+        _ = th.join()
+        _ = th^
+        assert_equal(ready.load[ordering=Ordering.acquire](), UInt8(1))
+        assert_true(bound_addr.port() > 0)
+
+        assert_equal(cli_arg.ok_count.load[ordering=Ordering.acquire](), 3)
+        assert_equal(upgrades.load[ordering=Ordering.acquire](), 1)
+        assert_equal(stats.connections_accepted, UInt64(3))
+        assert_equal(stats.connections_closed, UInt64(3))
+        assert_equal(stats.active_connections, UInt64(0))
+        assert_equal(stats.h1_requests, UInt64(3))
+        assert_equal(stats.upgrades_completed, UInt64(1))
+        assert_true(stats.bytes_read > UInt64(0))
+        assert_true(stats.bytes_written > UInt64(0))
 
 
 def main() raises:

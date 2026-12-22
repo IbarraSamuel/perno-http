@@ -69,10 +69,12 @@ struct _MockCompressedService(Copyable, Deinitable, Movable, Send, Service):
     comptime Error = HttpError
 
     var mode: Int
-    var saw_accept: MutPointer[String, MutUntrackedOrigin]
+    var saw_accept: MutPointer[String, MutUnsafeUntrackedOrigin]
 
     def __init__(
-        out self, mode: Int, saw_accept: MutPointer[String, MutUntrackedOrigin]
+        out self,
+        mode: Int,
+        saw_accept: MutPointer[String, MutUnsafeUntrackedOrigin],
     ):
         self.mode = mode
         self.saw_accept = saw_accept
@@ -169,7 +171,7 @@ def test_client_layer_full_streaming_stacked_and_bombs_sim() raises:
         var expected = _sample_body()
         var saw_ae = String("")
         var saw_ptr = Pointer(to=saw_ae).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         # 1. Body.full across zstd, br, gzip, deflate, identity, stacked (gzip, zstd)
@@ -314,18 +316,18 @@ struct _CompressedServerSvc(Copyable, Deinitable, Movable, Send, Service):
 
 
 struct _SrvArg(Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var listener: TcpListener
-    var svc: MutPointer[_CompressedServerSvc, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[_CompressedServerSvc, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var listener: TcpListener,
-        svc: MutPointer[_CompressedServerSvc, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[_CompressedServerSvc, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -368,10 +370,10 @@ def test_linear_http_client_wrapped_with_decompression_layer_sim() raises:
         grp.spawn(
             io,
             _SrvArg(
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 listener^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _srv_entry[SimProactor],
@@ -435,17 +437,17 @@ struct _EdgeCaseService(Copyable, Deinitable, Movable, Send, Service):
     #   30: Stalled open stream (never sends anything until dropped) -> stores tx in `stalled_tx_out`
     #   31: Partial valid gzip stream that pauses mid-frame -> stores tx in `stalled_tx_out`
     var mode: Int
-    var saw_accept: MutPointer[String, MutUntrackedOrigin]
+    var saw_accept: MutPointer[String, MutUnsafeUntrackedOrigin]
     var stalled_tx_out: Optional[
-        MutPointer[Optional[BodySender], MutUntrackedOrigin]
+        MutPointer[Optional[BodySender], MutUnsafeUntrackedOrigin]
     ]
 
     def __init__(
         out self,
         mode: Int,
-        saw_accept: MutPointer[String, MutUntrackedOrigin],
+        saw_accept: MutPointer[String, MutUnsafeUntrackedOrigin],
         stalled_tx_out: Optional[
-            MutPointer[Optional[BodySender], MutUntrackedOrigin]
+            MutPointer[Optional[BodySender], MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.mode = mode
@@ -576,7 +578,7 @@ def test_client_layer_head_range_empty_corrupt_and_shutdown_sim() raises:
     def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
         var saw_ae = String("")
         var saw_ptr = Pointer(to=saw_ae).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         # 1. HEAD responses pass through untouched (known AND unknown CE, preserving CE & CL)
@@ -726,7 +728,7 @@ def test_client_layer_head_range_empty_corrupt_and_shutdown_sim() raises:
         #    - consumer MUST receive HttpErrorCode.STOPPED, NOT clean EOF
         var stalled_tx: Optional[BodySender] = None
         var stalled_ptr = Pointer(to=stalled_tx).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var svc_stall = (
             _EdgeCaseService(30, saw_ptr, Optional(stalled_ptr))
@@ -769,7 +771,7 @@ def test_client_layer_head_range_empty_corrupt_and_shutdown_sim() raises:
         # 8. Shutdown mid-transfer after consumer read initial decoded bytes -> STOPPED, NOT EOF
         var mid_tx: Optional[BodySender] = None
         var mid_ptr = Pointer(to=mid_tx).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var svc_mid = (
             _EdgeCaseService(31, saw_ptr, Optional(mid_ptr))
@@ -821,7 +823,34 @@ def test_client_layer_head_range_empty_corrupt_and_shutdown_sim() raises:
                 io, Request.get("/pool-br"), StopToken()
             )
             assert_equal(r_pb.take_body().collect(io), expected)
+        assert_equal(
+            svc_pool_br.pooled_decoder_count(ContentEncoding.BROTLI),
+            1,
+            (
+                "default DecompressionClientService must cap pooled Brotli"
+                " decoders at 1"
+            ),
+        )
         svc_pool_br.on_shard_shutdown(io)
+
+        # Custom pool cap (0) + lighter Brotli arena (512 KiB)
+        var svc_br_light = _MockCompressedService(
+            1, saw_ptr
+        ) | DecompressionClientLayer(
+            DecompressionLimits(),
+            max_pooled_brotli_decoders=0,
+            brotli_decoder_arena_bytes=512 * 1024,
+        )
+        var r_pbl = svc_br_light.call(
+            io, Request.get("/pool-br-light"), StopToken()
+        )
+        assert_equal(r_pbl.take_body().collect(io), expected)
+        assert_equal(
+            svc_br_light.pooled_decoder_count(ContentEncoding.BROTLI),
+            0,
+            "max_pooled_brotli_decoders=0 must not retain Brotli decoders",
+        )
+        svc_br_light.on_shard_shutdown(io)
 
         return True
 

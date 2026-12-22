@@ -14,6 +14,8 @@ from std.testing import (
 from perno import (
     Duration,
     FiberIo,
+    IoError,
+    IoGroup,
     SockAddr,
     StopSource,
     StopToken,
@@ -21,12 +23,8 @@ from perno import (
     sim_run,
 )
 from perno.bytes import Bytes, BytesMut
-from perno.core.error import IoError
-from perno.core.traits import Send
-from perno.io.traits import IoGroup
-from perno.proactor import SimProactor
-from perno_tls import MaybeTlsStream
-from perno_tls.error import TlsError
+from perno.spi import Send, SimProactor
+from perno_tls import MaybeTlsStream, TlsError
 from perno_http.body import (
     H1_STEP_EOF,
     H1_STEP_EVENT,
@@ -297,12 +295,12 @@ def test_headers_inline_spill_multivalue_and_clear() raises:
 
 struct _ExtA(Deinitable, Movable, Send):
     var value: Int
-    var drops: Optional[MutPointer[Int, MutUntrackedOrigin]]
+    var drops: Optional[MutPointer[Int, MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
         value: Int,
-        drops: Optional[MutPointer[Int, MutUntrackedOrigin]] = None,
+        drops: Optional[MutPointer[Int, MutUnsafeUntrackedOrigin]] = None,
     ):
         self.value = value
         self.drops = drops
@@ -316,12 +314,12 @@ struct _ExtB(Deinitable, Movable, Send):
     """Identical field layout to `_ExtA` to verify no LLVM ICF key collision."""
 
     var value: Int
-    var drops: Optional[MutPointer[Int, MutUntrackedOrigin]]
+    var drops: Optional[MutPointer[Int, MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
         value: Int,
-        drops: Optional[MutPointer[Int, MutUntrackedOrigin]] = None,
+        drops: Optional[MutPointer[Int, MutUnsafeUntrackedOrigin]] = None,
     ):
         self.value = value
         self.drops = drops
@@ -339,7 +337,9 @@ def test_extensions_size_icf_and_destructors() raises:
     ), "ArcConnectionInfo must be Send"
 
     var drop_count = 0
-    var dp = Pointer(to=drop_count).unsafe_origin_cast[MutUntrackedOrigin]()
+    var dp = Pointer(to=drop_count).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     var exts = Extensions()
     assert_true(exts.is_empty())
@@ -398,16 +398,18 @@ def test_body_and_linear_body() raises:
         var consumed_total = 0
         var aborted_called = False
 
-        def _on_consume(ctx: MutOpaquePointer[MutUntrackedOrigin], n: Int):
+        def _on_consume(
+            ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], n: Int
+        ):
             ctx.unsafe_bitcast[Int]()[] += n
 
-        def _on_abort(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+        def _on_abort(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
             ctx.unsafe_bitcast[Bool]()[] = True
 
         var slot = H2BodySlot.allocate(
             capacity=4,
             ctx=Pointer(to=consumed_total)
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             .unsafe_bitcast[NoneType](),
             on_consume_fn=_on_consume,
             on_abort_fn=None,
@@ -438,7 +440,7 @@ def test_body_and_linear_body() raises:
         var slot2 = H2BodySlot.allocate(
             capacity=4,
             ctx=Pointer(to=aborted_called)
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             .unsafe_bitcast[NoneType](),
             on_consume_fn=None,
             on_abort_fn=_on_abort,
@@ -460,8 +462,8 @@ def test_body_and_linear_body() raises:
 
 
 def _mock_h1_step(
-    state: MutOpaquePointer[MutUntrackedOrigin],
-    slab: MutPointer[ConnReadSlab, MutUntrackedOrigin],
+    state: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    slab: MutPointer[ConnReadSlab, MutUnsafeUntrackedOrigin],
     hit_eof: Bool,
     mut out_ev: Optional[BodyEvent],
 ) -> Int32:
@@ -507,7 +509,7 @@ def test_h1_body_step_fn_mut_event() raises:
     def _sim_h1(mut io: FiberIo[SimProactor]) raises -> Int:
         var dummy_stream = MaybeTlsStream[TcpStream].plain(TcpStream(-1))
         var stream_ptr = Pointer(to=dummy_stream).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         # 1. Mode B (H1ServerStream)
@@ -521,14 +523,14 @@ def test_h1_body_step_fn_mut_event() raises:
         var srv_phase = 0
         var srv_aborted = False
 
-        def _srv_abort(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+        def _srv_abort(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
             _ = ctx
 
         var srv_bs = BodyStream.from_h1_server(
             stream_ptr,
-            Pointer(to=srv_slab).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=srv_slab).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             Pointer(to=srv_phase)
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             .unsafe_bitcast[NoneType](),
             _mock_h1_step,
             abort_fn=_srv_abort,
@@ -561,18 +563,20 @@ def test_h1_body_step_fn_mut_event() raises:
         cli_slab.commit_read(len(payload))
         var cli_state: List[Int] = [0, 0, 0]  # [phase, eof_calls, drop_calls]
 
-        def _cli_eof(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+        def _cli_eof(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
             ctx.unsafe_bitcast[Int]()[unsafe_offset=1] += 1
 
-        def _cli_drop(ctx: MutOpaquePointer[MutUntrackedOrigin], was_eof: Bool):
+        def _cli_drop(
+            ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], was_eof: Bool
+        ):
             if was_eof:
                 ctx.unsafe_bitcast[Int]()[unsafe_offset=2] += 1
 
         var cli_bs = BodyStream.from_h1_client(
             stream_ptr,
-            Pointer(to=cli_slab).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=cli_slab).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             cli_state.unsafe_ptr()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             .unsafe_bitcast[NoneType](),
             _mock_h1_step,
             on_eof_fn=_cli_eof,

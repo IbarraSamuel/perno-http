@@ -1,12 +1,60 @@
-"""Shared versioned SONAME search and symbol-caching helpers for `perno_compress.ffi`."""
+"""Shared versioned SONAME search, singleton slot, and symbol-caching helpers for `perno_compress.ffi`."""
 
-from std.ffi import OwnedDLHandle
+from std.atomic import Atomic
+from std.ffi import OwnedDLHandle, c_int, external_call
 from std.memory import Pointer
 from std.os import getenv
 from std.os.path import exists
 from std.sys import argv
 
+from perno.spi import cpu_relax
 from perno_compress.error import CompressError
+
+
+struct _FfiSingletonSlot(Deinitable, not Movable):
+    """Process-wide mutex-less init lock + atomic pointer slot backed by `std.ffi._Global`.
+    """
+
+    var lock: Atomic[UInt64]
+    var ptr: Atomic[UInt64]
+
+    def __init__(out self):
+        self.lock = Atomic[UInt64](0)
+        self.ptr = Atomic[UInt64](0)
+
+
+def _init_ffi_singleton_slot() -> _FfiSingletonSlot:
+    return _FfiSingletonSlot()
+
+
+@inline(.always)
+def yield_os_thread():
+    """Yields the calling OS thread during cold-start FFI `dlopen` contention.
+    """
+    _ = external_call["sched_yield", c_int]()
+
+
+def acquire_singleton_lock(mut lock: Atomic[UInt64]):
+    """Acquires a cold-start FFI init spinlock with `cpu_relax` + `sched_yield` backoff.
+    """
+    var spins = 0
+    while True:
+        var expected = UInt64(0)
+        if lock.compare_exchange[
+            success_ordering=.acquire, failure_ordering=.relaxed
+        ](expected, UInt64(1)):
+            return
+        while lock.load[ordering=.relaxed]() != UInt64(0):
+            spins += 1
+            if spins < 64:
+                cpu_relax()
+            else:
+                yield_os_thread()
+
+
+@inline(.always)
+def release_singleton_lock(mut lock: Atomic[UInt64]):
+    lock.store[ordering=.release](UInt64(0))
 
 
 def _exe_relative_lib_path(soname: StaticString) -> Optional[String]:

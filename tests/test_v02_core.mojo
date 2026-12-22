@@ -405,7 +405,7 @@ struct _ExtConnectEchoService(Copyable, Deinitable, Movable, Service):
                 String(proto, ":", path, "@", host),
             )
             var wn_ptr = Pointer(to=arg[].wait_node).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             try:
                 io.io_spawn_raw(
@@ -453,16 +453,18 @@ struct _EchoTunnelArg(Deinitable, not Movable):
     @staticmethod
     def allocate(
         var stream_io: H2StreamIo, var banner: String
-    ) -> MutPointer[Self, MutUntrackedOrigin]:
+    ) -> MutPointer[Self, MutUnsafeUntrackedOrigin]:
         from std.memory import Layout, alloc
         from perno_http._compat import forget_deinit
 
         var a = alloc(Layout[Self].single())
         var ptr = a^.unsafe_leak()
         var s_ptr = Pointer(to=stream_io).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var b_ptr = Pointer(to=banner).unsafe_origin_cast[MutUntrackedOrigin]()
+        var b_ptr = Pointer(to=banner).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk() {imm s_ptr, imm b_ptr} -> _EchoTunnelArg:
             return _EchoTunnelArg(
@@ -476,7 +478,7 @@ struct _EchoTunnelArg(Deinitable, not Movable):
         return ptr
 
     @staticmethod
-    def free_box(ptr: MutPointer[Self, MutUntrackedOrigin]):
+    def free_box(ptr: MutPointer[Self, MutUnsafeUntrackedOrigin]):
         from std.memory import Allocation, Layout, dealloc
 
         ptr.unsafe_deinit_pointee()
@@ -489,7 +491,7 @@ struct _EchoTunnelArg(Deinitable, not Movable):
 
 
 def _echo_tunnel_free_on_done(
-    wn: MutPointer[WaitNode, MutUntrackedOrigin],
+    wn: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
 ):
     _ = worker
@@ -500,8 +502,8 @@ def _echo_tunnel_free_on_done(
 def _echo_tunnel_fiber[
     I: Io
 ](
-    io_opaque: MutPointer[NoneType, MutUntrackedOrigin],
-    arg_opaque: MutPointer[NoneType, MutUntrackedOrigin],
+    io_opaque: MutPointer[NoneType, MutUnsafeUntrackedOrigin],
+    arg_opaque: MutPointer[NoneType, MutUnsafeUntrackedOrigin],
 ):
     ref io = io_opaque.unsafe_bitcast[I]()[]
     var arg = arg_opaque.unsafe_bitcast[_EchoTunnelArg]()

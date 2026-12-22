@@ -15,6 +15,8 @@ from std.testing import TestSuite, assert_equal, assert_true
 from perno import (
     Duration,
     FiberIo,
+    IoGroup,
+    Runtime,
     RuntimeConfig,
     SockAddr,
     StopSource,
@@ -24,12 +26,9 @@ from perno import (
     sim_run,
 )
 from perno.bytes import Bytes
-from perno.core.traits import Send
-from perno.io.traits import Io, IoGroup
-from perno.proactor import SimProactor
 from perno.sched import RuntimeApp
 from perno.service import Layer, Service
-from perno.spi import Proactor, Runtime, with_default_runtime
+from perno.spi import Io, Proactor, Send, SimProactor, with_default_runtime
 from perno_tls import MaybeTlsStream
 from perno_http import (
     PERNO_HTTP_VERSION,
@@ -236,18 +235,18 @@ def test_consumer_tiers_primitives_and_extensions() raises:
 
 
 struct _ConsumerSrvArg(Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var listener: TcpListener
-    var svc: MutPointer[_ConsumerService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[_ConsumerService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var listener: TcpListener,
-        svc: MutPointer[_ConsumerService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[_ConsumerService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -278,22 +277,23 @@ def _consumer_srv_entry[
 
 
 struct _ConsumerFnSrvArg(Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var listener: TcpListener
     var svc: MutPointer[
-        type_of(http_service_fn(_consumer_handler)), MutUntrackedOrigin
+        type_of(http_service_fn(_consumer_handler)), MutUnsafeUntrackedOrigin
     ]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var listener: TcpListener,
         svc: MutPointer[
-            type_of(http_service_fn(_consumer_handler)), MutUntrackedOrigin
+            type_of(http_service_fn(_consumer_handler)),
+            MutUnsafeUntrackedOrigin,
         ],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -337,9 +337,15 @@ def test_consumer_sim_proactor_server_client_and_date_cache() raises:
         var tok = stop_src.token()
 
         var grp = IoGroup.for_io(io)
-        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
-        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
-        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         grp.spawn(
             io,
@@ -378,12 +384,12 @@ def test_consumer_sim_proactor_server_client_and_date_cache() raises:
 struct _ConsumerLoopbackApp(RuntimeApp):
     comptime Result = Bool
     var spy_active: Bool
-    var dl_ptr: MutPointer[OwnedDLHandle, MutUntrackedOrigin]
+    var dl_ptr: MutPointer[OwnedDLHandle, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         spy_active: Bool,
-        dl_ptr: MutPointer[OwnedDLHandle, MutUntrackedOrigin],
+        dl_ptr: MutPointer[OwnedDLHandle, MutUnsafeUntrackedOrigin],
     ):
         self.spy_active = spy_active
         self.dl_ptr = dl_ptr
@@ -405,12 +411,14 @@ struct _ConsumerLoopbackApp(RuntimeApp):
 
             var grp = IoGroup.for_io(io)
             var srv_ptr = Pointer(to=srv).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var svc_ptr = Pointer(to=svc).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
-            var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+            var dc_ptr = Pointer(to=dc).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
 
             grp.spawn(
                 io,
@@ -483,7 +491,7 @@ def test_consumer_live_loopback_and_alloc_spy() raises:
             "PERNO_REQUIRE_ALLOC_SPY=1 set but alloc_spy symbols are missing",
         )
 
-    var dl_ptr = Pointer(to=dl).unsafe_origin_cast[MutUntrackedOrigin]()
+    var dl_ptr = Pointer(to=dl).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var app = _ConsumerLoopbackApp(spy_active, dl_ptr)
     assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = dl^
@@ -496,7 +504,7 @@ struct _ConsumerShardService(Copyable, Deinitable, Movable, Service):
     comptime Error = HttpError
 
     var shard_idx: Int
-    var shutdown_ptr: MutPointer[Int, MutUntrackedOrigin]
+    var shutdown_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin]
 
     def call[
         I: Io
@@ -520,9 +528,11 @@ struct _ConsumerShardService(Copyable, Deinitable, Movable, Service):
 struct _ConsumerMakeService(MakeService, Movable):
     comptime Svc = _ConsumerShardService
 
-    var shutdown_ptr: MutPointer[Int, MutUntrackedOrigin]
+    var shutdown_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin]
 
-    def __init__(out self, shutdown_ptr: MutPointer[Int, MutUntrackedOrigin]):
+    def __init__(
+        out self, shutdown_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin]
+    ):
         self.shutdown_ptr = shutdown_ptr
 
     def make_service(mut self, shard_idx: Int) raises -> _ConsumerShardService:
@@ -541,13 +551,13 @@ struct _ConsumerTagService[S: Service](
 
     var _inner: Self.S
     var _shard_idx: Int
-    var _layer_shutdown_ptr: MutPointer[Int, MutUntrackedOrigin]
+    var _layer_shutdown_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         var inner: Self.S,
         shard_idx: Int,
-        layer_shutdown_ptr: MutPointer[Int, MutUntrackedOrigin],
+        layer_shutdown_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin],
     ):
         self._inner = inner^
         self._shard_idx = shard_idx
@@ -568,10 +578,10 @@ struct _ConsumerTagService[S: Service](
 struct _ConsumerTagLayer(Copyable, Deinitable, Layer, Movable):
     comptime Wrapped[S: Service] = _ConsumerTagService[S]
 
-    var _layer_shutdown_ptr: MutPointer[Int, MutUntrackedOrigin]
+    var _layer_shutdown_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin]
 
     def __init__(
-        out self, layer_shutdown_ptr: MutPointer[Int, MutUntrackedOrigin]
+        out self, layer_shutdown_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin]
     ):
         self._layer_shutdown_ptr = layer_shutdown_ptr
 
@@ -601,10 +611,14 @@ def test_consumer_wave3_layered_make_service_and_upgraded_io() raises:
         var layer_sd = 0
         var lms = LayeredMakeService(
             _ConsumerMakeService(
-                Pointer(to=inner_sd).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=inner_sd).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
             ),
             _ConsumerTagLayer(
-                Pointer(to=layer_sd).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=layer_sd).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
             ),
         )
         var wrapped = lms.make_service(3)

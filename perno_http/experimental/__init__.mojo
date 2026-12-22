@@ -69,6 +69,20 @@ struct HttpRuntimeStats(Copyable, Defaultable, Movable, Writable):
     def record_upgrade(mut self):
         self.upgrades_completed += 1
 
+    @inline(.always)
+    def add_from(mut self, other: Self):
+        """Accumulates counters from another shard-local `HttpRuntimeStats`."""
+        self.connections_accepted += other.connections_accepted
+        self.connections_closed += other.connections_closed
+        self.h1_requests += other.h1_requests
+        self.h2_requests += other.h2_requests
+        self.h2_streams_opened += other.h2_streams_opened
+        self.h2_streams_reset += other.h2_streams_reset
+        self.upgrades_completed += other.upgrades_completed
+        self.bytes_read += other.bytes_read
+        self.bytes_written += other.bytes_written
+        self.active_connections += other.active_connections
+
     def write_to(self, mut writer: Some[Writer]):
         writer.write(
             "HttpRuntimeStats(accepted=",

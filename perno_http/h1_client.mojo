@@ -49,10 +49,12 @@ from perno_tls import MaybeTlsStream, TlsConnectionInfo
 
 
 comptime H1PoolReturnFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], MutOpaquePointer[MutUntrackedOrigin]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) thin -> None
 comptime H1PoolEvictFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], MutOpaquePointer[MutUntrackedOrigin]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) thin -> None
 
 
@@ -102,7 +104,7 @@ struct _H1ClientBox(Deinitable, not Movable):
     var last_wrote_to_wire: Bool
     var pool_orphaned: Bool
     var pool_key_idx: Int
-    var pool_ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var pool_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var on_pool_return_fn: Optional[H1PoolReturnFn]
     var on_pool_evict_fn: Optional[H1PoolEvictFn]
 
@@ -135,7 +137,9 @@ struct _H1ClientBox(Deinitable, not Movable):
         self.last_wrote_to_wire = False
         self.pool_orphaned = False
         self.pool_key_idx = -1
-        self.pool_ctx = MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+        self.pool_ctx = MutOpaquePointer[
+            MutUnsafeUntrackedOrigin
+        ].unsafe_dangling()
         self.on_pool_return_fn = None
         self.on_pool_evict_fn = None
 
@@ -146,12 +150,14 @@ struct _H1ClientBox(Deinitable, not Movable):
         now_ns: UInt64,
         limits: H1Limits = H1Limits(),
         max_unread_body_drain_bytes: Int = 65536,
-    ) -> MutPointer[_H1ClientBox, MutUntrackedOrigin]:
+    ) -> MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin]:
         var a = alloc(Layout[_H1ClientBox].single())
         var ptr = a^.unsafe_leak()
-        var s_ptr = Pointer(to=stream).unsafe_origin_cast[MutUntrackedOrigin]()
+        var s_ptr = Pointer(to=stream).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var ci_ptr = Pointer(to=conn_info).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         def _init_box() {
@@ -215,7 +221,7 @@ struct _H1ClientBox(Deinitable, not Movable):
             self.stream.unsafe_value().abort_sync()
 
     @staticmethod
-    def free_box(box_ptr: MutPointer[_H1ClientBox, MutUntrackedOrigin]):
+    def free_box(box_ptr: MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin]):
         box_ptr.unsafe_deinit_pointee()
         dealloc(
             Allocation[_H1ClientBox](
@@ -252,8 +258,8 @@ struct _H1ClientBox(Deinitable, not Movable):
 
 
 def _h1_client_step_fn(
-    state_ptr: MutOpaquePointer[MutUntrackedOrigin],
-    slab_ptr: MutPointer[ConnReadSlab, MutUntrackedOrigin],
+    state_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    slab_ptr: MutPointer[ConnReadSlab, MutUnsafeUntrackedOrigin],
     is_eof: Bool,
     mut out_event: Optional[BodyEvent],
 ) -> Int32:
@@ -267,7 +273,7 @@ def _h1_client_step_fn(
         return H1_STEP_EVENT
 
 
-def _h1_client_on_eof_fn(state_ptr: MutOpaquePointer[MutUntrackedOrigin]):
+def _h1_client_on_eof_fn(state_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var box_ptr = state_ptr.unsafe_bitcast[_H1ClientBox]()
     box_ptr[].body_eof_clean = True
     box_ptr[].in_stream_use = False
@@ -291,7 +297,7 @@ def _h1_client_on_eof_fn(state_ptr: MutOpaquePointer[MutUntrackedOrigin]):
 
 
 def _h1_client_on_drop_fn(
-    state_ptr: MutOpaquePointer[MutUntrackedOrigin], stream_eof: Bool
+    state_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin], stream_eof: Bool
 ):
     _ = stream_eof
     var box_ptr = state_ptr.unsafe_bitcast[_H1ClientBox]()
@@ -394,7 +400,7 @@ def _read_into_slab[
     I: Io
 ](
     mut io: I,
-    box_ptr: MutPointer[_H1ClientBox, MutUntrackedOrigin],
+    box_ptr: MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin],
     deadline_ns: Optional[UInt64],
     stop_token: StopToken,
 ) raises HttpError -> Int:
@@ -431,7 +437,7 @@ struct H1ClientConn(
     """Linear HTTP/1.1 client connection driver over `MaybeTlsStream[TcpStream]`.
     """
 
-    var _box: MutPointer[_H1ClientBox, MutUntrackedOrigin]
+    var _box: MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin]
 
     def __init__[
         I: Io
@@ -455,20 +461,20 @@ struct H1ClientConn(
     @doc_hidden
     @inline(.always)
     def __init__(
-        out self, *, _box: MutPointer[_H1ClientBox, MutUntrackedOrigin]
+        out self, *, _box: MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin]
     ):
         self._box = _box
 
     @inline(.always)
     def into_box(
         deinit self,
-    ) -> MutPointer[_H1ClientBox, MutUntrackedOrigin]:
+    ) -> MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin]:
         var ptr = self._box
         forget_deinit(self^)
         return ptr
 
     @inline(.always)
-    def box_ptr(self) -> MutPointer[_H1ClientBox, MutUntrackedOrigin]:
+    def box_ptr(self) -> MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin]:
         return self._box
 
     @inline(.always)
@@ -502,7 +508,7 @@ struct H1ClientConn(
     @inline(.always)
     def set_pool_hooks(
         self,
-        pool_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        pool_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         pool_key_idx: Int,
         on_return: Optional[H1PoolReturnFn],
         on_evict: Optional[H1PoolEvictFn],
@@ -840,9 +846,9 @@ struct H1ClientConn(
         box[].body_eof_clean = False
         var stream_ptr = Pointer(
             to=box[].stream.unsafe_value()
-        ).unsafe_origin_cast[MutUntrackedOrigin]()
+        ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         var slab_ptr = Pointer(to=box[].slab).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var bstream = BodyStream.from_h1_client(
             stream_ptr,

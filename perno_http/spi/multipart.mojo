@@ -994,11 +994,15 @@ struct _MultipartProducerBox(Deinitable, not Movable):
         var form: MultipartForm,
         var sender: BodySender,
         stop_token: StopToken,
-    ) -> MutPointer[Self, MutUntrackedOrigin]:
+    ) -> MutPointer[Self, MutUnsafeUntrackedOrigin]:
         var a = alloc(Layout[Self].single())
         var ptr = a^.unsafe_leak()
-        var f_ptr = Pointer(to=form).unsafe_origin_cast[MutUntrackedOrigin]()
-        var s_ptr = Pointer(to=sender).unsafe_origin_cast[MutUntrackedOrigin]()
+        var f_ptr = Pointer(to=form).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var s_ptr = Pointer(to=sender).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _init_box() {
             imm f_ptr, imm s_ptr, stop_token
@@ -1016,7 +1020,7 @@ struct _MultipartProducerBox(Deinitable, not Movable):
         return ptr
 
     @staticmethod
-    def free_box(ptr: MutPointer[Self, MutUntrackedOrigin]):
+    def free_box(ptr: MutPointer[Self, MutUnsafeUntrackedOrigin]):
         ptr.unsafe_deinit_pointee()
         dealloc(
             Allocation[Self](
@@ -1027,7 +1031,7 @@ struct _MultipartProducerBox(Deinitable, not Movable):
 
 
 def _multipart_producer_free_on_done(
-    wn: MutPointer[WaitNode, MutUntrackedOrigin],
+    wn: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
 ):
     _ = worker
@@ -1038,8 +1042,8 @@ def _multipart_producer_free_on_done(
 def _multipart_producer_fiber[
     I: Io
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     ref io = io_opaque.unsafe_bitcast[I]()[]
     var box = arg.unsafe_bitcast[_MultipartProducerBox]()
@@ -1281,7 +1285,7 @@ struct MultipartForm(Deinitable, Movable):
         )
         var box = _MultipartProducerBox.allocate(self^, tx^, stop_token)
         var wn_ptr = Pointer(to=box[].wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         try:
             io.io_spawn_raw(

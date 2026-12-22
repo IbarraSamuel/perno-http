@@ -125,12 +125,12 @@ def _is_h2_alpn(alpn: Optional[String]) -> Bool:
 
 
 struct _StatsConnGuard(Deinitable, not Movable):
-    var _stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]]
+    var _stats: Optional[MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]]
 
     @inline(.always)
     def __init__(
         out self,
-        stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]],
+        stats: Optional[MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]],
     ):
         self._stats = stats
         if case .some(sp) = self._stats:
@@ -155,7 +155,9 @@ def serve_connection_stream[
     var upgrade_handler: U,
     conn_info: Optional[ArcConnectionInfo] = None,
     stop_token: StopToken = StopToken(),
-    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
+    stats: Optional[
+        MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
+    ] = None,
 ) raises:
     """Dispatches an already-established `MaybeTlsStream[TcpStream]` to H2 or H1.1.
 
@@ -164,20 +166,20 @@ def serve_connection_stream[
     (`PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n`) without losing pre-read bytes.
     """
     var _stats_guard = _StatsConnGuard(stats)
-    var eff_ci = conn_info.value().copy() if conn_info else ArcConnectionInfo()
     if stream.is_tls():
         var is_h2 = False
         if case .some(alpn) = stream.selected_alpn():
             is_h2 = alpn == "h2"
-        elif eff_ci.is_tls():
-            is_h2 = _is_h2_alpn(eff_ci.alpn())
+        elif case .some(ref ci) = conn_info:
+            if ci.is_tls():
+                is_h2 = _is_h2_alpn(ci.alpn())
 
         if is_h2:
             if config.enable_h2:
                 serve_h2_connection(
                     io,
                     stream^,
-                    eff_ci,
+                    conn_info,
                     svc,
                     date_cache,
                     config,
@@ -191,7 +193,7 @@ def serve_connection_stream[
                 serve_h1_connection(
                     io,
                     stream^,
-                    eff_ci,
+                    conn_info,
                     svc,
                     date_cache,
                     config,
@@ -213,7 +215,7 @@ def serve_connection_stream[
         serve_h2_connection(
             io,
             stream^,
-            eff_ci,
+            conn_info,
             svc,
             date_cache,
             config,
@@ -245,7 +247,7 @@ def serve_connection_stream[
                     serve_h2_connection_with_slab(
                         io,
                         stream^,
-                        eff_ci,
+                        conn_info,
                         slab^,
                         svc,
                         date_cache,
@@ -259,7 +261,7 @@ def serve_connection_stream[
                         serve_h1_connection_with_slab(
                             io,
                             stream^,
-                            eff_ci,
+                            conn_info,
                             slab^,
                             svc,
                             date_cache,
@@ -272,7 +274,7 @@ def serve_connection_stream[
                         serve_h2_connection_with_slab(
                             io,
                             stream^,
-                            eff_ci,
+                            conn_info,
                             slab^,
                             svc,
                             date_cache,
@@ -314,7 +316,7 @@ def serve_connection_stream[
         serve_h1_connection(
             io,
             stream^,
-            eff_ci,
+            conn_info,
             svc,
             date_cache,
             config,
@@ -326,7 +328,7 @@ def serve_connection_stream[
         serve_h2_connection(
             io,
             stream^,
-            eff_ci,
+            conn_info,
             svc,
             date_cache,
             config,
@@ -348,7 +350,9 @@ def serve_connection_stream[
     config: ServerConfig,
     conn_info: Optional[ArcConnectionInfo] = None,
     stop_token: StopToken = StopToken(),
-    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
+    stats: Optional[
+        MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
+    ] = None,
 ) raises:
     """Dispatches a `MaybeTlsStream[TcpStream]` using `NoopUpgradeHandler`."""
     serve_connection_stream(
@@ -377,16 +381,18 @@ def serve_accepted_tcp[
     var upgrade_handler: U,
     peer_addr: Optional[SockAddr] = None,
     stop_token: StopToken = StopToken(),
-    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
+    stats: Optional[
+        MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
+    ] = None,
 ) raises:
-    """Completes optional off-loop TLS handshake on `tcp`, populates `ArcConnectionInfo`, and serves.
+    """Completes optional off-loop TLS handshake on `tcp`, populates `ArcConnectionInfo` if enabled, and serves.
     """
-    var paddr = peer_addr.value().copy() if peer_addr else _safe_peer_addr(
-        io, tcp
-    )
-    var laddr = _safe_local_addr(io, tcp)
-
     if case .some(ref acc) = config.tls_acceptor:
+        var paddr = peer_addr.value().copy() if peer_addr else (
+            _safe_peer_addr(
+                io, tcp
+            ) if config.capture_connection_info else SockAddr()
+        )
         var inc = TlsIncoming(
             tcp^, paddr, acc.copy(), config.tls_handshake_timeout
         )
@@ -397,8 +403,14 @@ def serve_accepted_tcp[
             # TlsIncoming.handshake closes `tcp` on any handshake error/timeout/stop.
             return
         var alpn_h2 = False
+        var sel_alpn_str: Optional[String] = None
         if case .some(proto) = tls.selected_alpn():
             alpn_h2 = proto == "h2"
+            if (
+                config.capture_connection_info
+                and not config.capture_tls_connection_info
+            ):
+                sel_alpn_str = Optional(String(proto))
         if (alpn_h2 and not config.enable_h2) or (
             not alpn_h2 and not config.enable_h1
         ):
@@ -407,12 +419,20 @@ def serve_accepted_tcp[
             except:
                 pass
             return
-        var tls_info: Optional[TlsConnectionInfo] = None
-        try:
-            tls_info = Optional(tls.connection_info())
-        except:
-            pass
-        var ci = ArcConnectionInfo.create(paddr, laddr, tls_info^)
+        var ci_opt: Optional[ArcConnectionInfo] = None
+        if config.capture_connection_info:
+            var laddr = _safe_tls_local_addr(io, tls)
+            var tls_info: Optional[TlsConnectionInfo] = None
+            if config.capture_tls_connection_info:
+                try:
+                    tls_info = Optional(tls.connection_info())
+                except:
+                    pass
+            ci_opt = Optional(
+                ArcConnectionInfo.create(
+                    paddr, laddr, tls_info^, is_tls=True, alpn=sel_alpn_str
+                )
+            )
         serve_connection_stream(
             io,
             MaybeTlsStream[TcpStream].tls(tls^),
@@ -420,13 +440,19 @@ def serve_accepted_tcp[
             date_cache,
             config,
             upgrade_handler^,
-            Optional(ci^),
+            ci_opt,
             stop_token,
             stats,
         )
         return
 
-    var ci = ArcConnectionInfo.create(paddr, laddr, None)
+    var ci_opt: Optional[ArcConnectionInfo] = None
+    if config.capture_connection_info:
+        var paddr = peer_addr.value().copy() if peer_addr else _safe_peer_addr(
+            io, tcp
+        )
+        var laddr = _safe_local_addr(io, tcp)
+        ci_opt = Optional(ArcConnectionInfo.create(paddr, laddr, None))
     serve_connection_stream(
         io,
         MaybeTlsStream[TcpStream].plain(tcp^),
@@ -434,7 +460,7 @@ def serve_accepted_tcp[
         date_cache,
         config,
         upgrade_handler^,
-        Optional(ci^),
+        ci_opt,
         stop_token,
         stats,
     )
@@ -453,9 +479,11 @@ def serve_accepted_tls[
     config: ServerConfig,
     var upgrade_handler: U,
     stop_token: StopToken = StopToken(),
-    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
+    stats: Optional[
+        MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
+    ] = None,
 ) raises:
-    """Completes `TlsIncoming.handshake` inside the connection fiber, populates `ArcConnectionInfo`, and serves.
+    """Completes `TlsIncoming.handshake` inside the connection fiber, populates `ArcConnectionInfo` if enabled, and serves.
     """
     var tls: TlsStream[TcpStream]
     try:
@@ -463,8 +491,14 @@ def serve_accepted_tls[
     except:
         return
     var alpn_h2 = False
+    var sel_alpn_str: Optional[String] = None
     if case .some(proto) = tls.selected_alpn():
         alpn_h2 = proto == "h2"
+        if (
+            config.capture_connection_info
+            and not config.capture_tls_connection_info
+        ):
+            sel_alpn_str = Optional(String(proto))
     if (alpn_h2 and not config.enable_h2) or (
         not alpn_h2 and not config.enable_h1
     ):
@@ -473,13 +507,20 @@ def serve_accepted_tls[
         except:
             pass
         return
-    var laddr = _safe_tls_local_addr(io, tls)
-    var tls_info: Optional[TlsConnectionInfo] = None
-    try:
-        tls_info = Optional(tls.connection_info())
-    except:
-        pass
-    var ci = ArcConnectionInfo.create(peer_addr, laddr, tls_info^)
+    var ci_opt: Optional[ArcConnectionInfo] = None
+    if config.capture_connection_info:
+        var laddr = _safe_tls_local_addr(io, tls)
+        var tls_info: Optional[TlsConnectionInfo] = None
+        if config.capture_tls_connection_info:
+            try:
+                tls_info = Optional(tls.connection_info())
+            except:
+                pass
+        ci_opt = Optional(
+            ArcConnectionInfo.create(
+                peer_addr, laddr, tls_info^, is_tls=True, alpn=sel_alpn_str
+            )
+        )
     serve_connection_stream(
         io,
         MaybeTlsStream[TcpStream].tls(tls^),
@@ -487,7 +528,7 @@ def serve_accepted_tls[
         date_cache,
         config,
         upgrade_handler^,
-        Optional(ci^),
+        ci_opt,
         stop_token,
         stats,
     )
@@ -577,7 +618,7 @@ struct ClosingHttpConnection[io_origin: MutOrigin, //, I: Io](
         var upgrade_handler: U,
         stop_token: StopToken = StopToken(),
         stats: Optional[
-            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+            MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         """Serves the connection through H2/H1.1 and consumes this linear handle.
@@ -603,7 +644,7 @@ struct ClosingHttpConnection[io_origin: MutOrigin, //, I: Io](
         config: ServerConfig,
         stop_token: StopToken = StopToken(),
         stats: Optional[
-            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+            MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         """Serves the connection using `NoopUpgradeHandler` and consumes this linear handle.
@@ -637,14 +678,17 @@ struct ClosingHttpConnection[io_origin: MutOrigin, //, I: Io](
 
 @align(128)
 struct _ShardHttpSlot[U: UpgradeHandler & Copyable](Deinitable, Movable):
-    """Cache-line-isolated per-shard `DateCache` and `UpgradeHandler`."""
+    """Cache-line-isolated per-shard `DateCache`, `UpgradeHandler`, and `HttpRuntimeStats`.
+    """
 
     var date_cache: DateCache
     var upgrade_handler: Self.U
+    var stats: HttpRuntimeStats
 
     def __init__(out self, var upgrade_handler: Self.U):
         self.date_cache = DateCache()
         self.upgrade_handler = upgrade_handler^
+        self.stats = HttpRuntimeStats()
 
 
 struct _TcpConnTaskArg[
@@ -652,22 +696,22 @@ struct _TcpConnTaskArg[
 ](Deinitable, Movable):
     var tcp: TcpStream
     var svc: Self.S
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
-    var cfg: MutPointer[ServerConfig, MutUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
+    var cfg: MutPointer[ServerConfig, MutUnsafeUntrackedOrigin]
     var uh: Self.U
     var tok: StopToken
-    var stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]]
+    var stats: Optional[MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
         var tcp: TcpStream,
         var svc: Self.S,
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
-        cfg: MutPointer[ServerConfig, MutUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
+        cfg: MutPointer[ServerConfig, MutUnsafeUntrackedOrigin],
         var uh: Self.U,
         tok: StopToken,
         stats: Optional[
-            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+            MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.tcp = tcp^
@@ -715,23 +759,23 @@ struct _TlsConnTaskArg[
     var inc: TlsIncoming
     var paddr: SockAddr
     var svc: Self.S
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
-    var cfg: MutPointer[ServerConfig, MutUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
+    var cfg: MutPointer[ServerConfig, MutUnsafeUntrackedOrigin]
     var uh: Self.U
     var tok: StopToken
-    var stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]]
+    var stats: Optional[MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
         var inc: TlsIncoming,
         paddr: SockAddr,
         var svc: Self.S,
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
-        cfg: MutPointer[ServerConfig, MutUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
+        cfg: MutPointer[ServerConfig, MutUnsafeUntrackedOrigin],
         var uh: Self.U,
         tok: StopToken,
         stats: Optional[
-            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+            MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.inc = inc^
@@ -806,7 +850,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         conn_info: Optional[ArcConnectionInfo] = None,
         stop_token: StopToken = StopToken(),
         stats: Optional[
-            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+            MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         """Serves a single `MaybeTlsStream[TcpStream]` connection with `NoopUpgradeHandler`.
@@ -837,7 +881,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         conn_info: Optional[ArcConnectionInfo] = None,
         stop_token: StopToken = StopToken(),
         stats: Optional[
-            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+            MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         """Serves a single `MaybeTlsStream[TcpStream]` connection with a custom `UpgradeHandler`.
@@ -868,7 +912,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         stop_token: StopToken = StopToken(),
         usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
         stats: Optional[
-            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+            MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         """Accepts and serves connections on a single shard over any `I: Io` (including `SimProactor`).
@@ -879,10 +923,10 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
 
         var cfg_copy = self.config.copy()
         var dc_ptr = Pointer(to=date_cache).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var cfg_ptr = Pointer(to=cfg_copy).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         var loop_err: Optional[Error] = None
@@ -938,7 +982,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         stop_token: StopToken = StopToken(),
         usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
         stats: Optional[
-            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+            MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         """Accepts and serves connections on a single shard using `NoopUpgradeHandler`.
@@ -968,7 +1012,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         stop_token: StopToken = StopToken(),
         usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
         stats: Optional[
-            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+            MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         """Accepts via `TlsListener.accept_incoming` and handshakes off-loop in connection fibers.
@@ -979,10 +1023,10 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
 
         var cfg_copy = self.config.copy()
         var dc_ptr = Pointer(to=date_cache).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var cfg_ptr = Pointer(to=cfg_copy).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         var tls_backoff_ns: UInt64 = 5_000_000
@@ -1065,7 +1109,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         stop_token: StopToken = StopToken(),
         usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
         stats: Optional[
-            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+            MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         """Accepts via `TlsListener.accept_incoming` using `NoopUpgradeHandler`.
@@ -1091,11 +1135,16 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         addr: SockAddr,
         mut make_svc: M,
         var upgrade_handler: U,
-        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        on_bound: Optional[
+            MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
+        ] = None,
         ready_flag: Optional[
-            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
         ] = None,
         usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
+        stats: Optional[
+            MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
+        ] = None,
     ) raises:
         """Runs shared-nothing HTTP server across all P-core shards of `Runtime[P]`.
 
@@ -1106,6 +1155,10 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         inside connection fibers, drains all active connection fibers via
         `IoGroup.wait_all(io)`, and invokes `make_svc.on_shard_shutdown(io, svc)`
         before dropping `svc` on its owning shard thread.
+
+        When `stats` is provided, each shard updates its own cache-line-isolated
+        `HttpRuntimeStats` counter with zero cross-thread contention and merges
+        all shard totals into `stats.value()[]` after shutdown completes.
         """
         var n_shards = rt.num_p_shards()
         if n_shards < 1:
@@ -1114,12 +1167,13 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         for _ in range(n_shards):
             slots.append(_ShardHttpSlot[U](upgrade_handler.copy()))
         var slots_ptr = slots.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var cfg_copy = self.config.copy()
         var cfg_ptr = Pointer(to=cfg_copy).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
+        var track_stats = Bool(stats)
 
         def _http_conn_handler(
             mut cio: FiberIo[P],
@@ -1128,9 +1182,18 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
             var conn_svc: M.Svc,
             shard_idx: Int,
             tok: StopToken,
-        ) raises {imm slots_ptr, imm cfg_ptr, imm n_shards}:
+        ) raises {imm slots_ptr, imm cfg_ptr, imm n_shards, imm track_stats}:
             var sidx = shard_idx if shard_idx < n_shards else 0
             ref slot = slots_ptr[unsafe_offset=sidx]
+            var shard_stats: Optional[
+                MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
+            ] = None
+            if track_stats:
+                shard_stats = Optional(
+                    Pointer(to=slot.stats).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ]()
+                )
             serve_accepted_tcp(
                 cio,
                 tcp^,
@@ -1140,6 +1203,7 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
                 slot.upgrade_handler.copy(),
                 Optional(peer_addr.copy()),
                 tok,
+                shard_stats,
             )
 
         rt.serve_service_all_shards(
@@ -1153,6 +1217,9 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
             on_bound=on_bound,
             ready_flag=ready_flag,
         )
+        if case .some(out_stats) = stats:
+            for i in range(n_shards):
+                out_stats[].add_from(slots[i].stats)
         _ = cfg_copy^
         _ = slots^
         _ = upgrade_handler^
@@ -1165,11 +1232,16 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         mut rt: Runtime[P],
         addr: SockAddr,
         mut make_svc: M,
-        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        on_bound: Optional[
+            MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
+        ] = None,
         ready_flag: Optional[
-            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
         ] = None,
         usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
+        stats: Optional[
+            MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
+        ] = None,
     ) raises:
         """Runs `serve_all_shards` across all P-core shards using `NoopUpgradeHandler`.
         """
@@ -1181,6 +1253,42 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
             on_bound,
             ready_flag,
             usable_stack_bytes,
+            stats,
+        )
+
+    def serve_all_shards[
+        P: Proactor,
+        S: Service & Copyable & Deinitable & Send,
+        U: UpgradeHandler & Copyable & Send,
+    ](
+        self,
+        mut rt: Runtime[P],
+        addr: SockAddr,
+        var svc: S,
+        var upgrade_handler: U,
+        on_bound: Optional[
+            MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
+        ] = None,
+        ready_flag: Optional[
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+        ] = None,
+        usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
+        stats: Optional[
+            MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
+        ] = None,
+    ) raises:
+        """Convenience overload wrapping a `Copyable + Send` `Service` with a custom `UpgradeHandler`.
+        """
+        var make = SharedMakeService[S](svc^)
+        self.serve_all_shards(
+            rt,
+            addr,
+            make,
+            upgrade_handler^,
+            on_bound,
+            ready_flag,
+            usable_stack_bytes,
+            stats,
         )
 
     def serve_all_shards[
@@ -1191,11 +1299,16 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
         mut rt: Runtime[P],
         addr: SockAddr,
         var svc: S,
-        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        on_bound: Optional[
+            MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
+        ] = None,
         ready_flag: Optional[
-            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
         ] = None,
         usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
+        stats: Optional[
+            MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
+        ] = None,
     ) raises:
         """Convenience overload wrapping a `Copyable + Send` `Service` in `SharedMakeService`.
         """
@@ -1208,4 +1321,5 @@ struct HttpServer(Copyable, Defaultable, Deinitable, Movable, Send):
             on_bound,
             ready_flag,
             usable_stack_bytes,
+            stats,
         )

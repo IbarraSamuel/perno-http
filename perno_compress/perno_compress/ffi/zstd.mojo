@@ -6,8 +6,8 @@ Security & Lifecycle Invariants:
   - Startup ABI probe asserts `10500 <= ZSTD_versionNumber() < 20000`.
   - All C symbols resolved once in `ZstdLib.__init__` (zero hot-path `dlsym`);
     `_pin_lib(self)` inline-asm barrier invoked after EVERY indirect C call.
-  - Lazy process-wide `ArcPointer[ZstdLib]` singleton via zero-init
-    `pop.global_alloc` atomic + spinlock (`ZstdLib.shared()`), PLUS public
+  - Lazy process-wide `ArcPointer[ZstdLib]` singleton via `std.ffi._Global`
+    atomic + spin/yield backoff lock (`ZstdLib.shared()`), PLUS public
     non-singleton `ZstdLib()` constructor for clean LSan leak verification.
   - Web-tier default level `3`; pooled shard-local (`!Send`) `ZstdEncoder` /
     `ZstdDecoder` using `ZSTD_CCtx_reset(..., ZSTD_reset_session_only)` and
@@ -19,7 +19,7 @@ Security & Lifecycle Invariants:
 
 from std.atomic import Atomic
 from std.collections import List, Span
-from std.ffi import OwnedDLHandle, RTLD, c_int, c_size_t, c_uint
+from std.ffi import OwnedDLHandle, RTLD, _Global, c_int, c_size_t, c_uint
 from std.memory import (
     ArcPointer,
     ImmOpaquePointer,
@@ -37,14 +37,20 @@ from std.sys import (
 )
 
 from perno.bytes import Bytes, BytesMut
-from perno.spi import Send, Sync, cpu_relax
-from perno_compress._compat import _get_kgen_string
+from perno.spi import Send, Sync
 from perno_compress.error import (
     CompressError,
+    DecompressionBudget,
     DecompressionLimits,
-    check_decompression_limits,
 )
-from perno_compress.ffi import open_dl_with_search, resolve_sym
+from perno_compress.ffi import (
+    _FfiSingletonSlot,
+    _init_ffi_singleton_slot,
+    acquire_singleton_lock,
+    open_dl_with_search,
+    release_singleton_lock,
+    resolve_sym,
+)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -74,8 +80,8 @@ comptime ZSTD_E_END: c_int = 2
 comptime _ZSTD_ERR_WINDOW_TOO_LARGE: UInt64 = 16
 comptime _ZSTD_SCRATCH_BYTES: Int = 16384
 
-comptime _ZstdOpaque = MutOpaquePointer[MutUntrackedOrigin]
-comptime _ZstdImmOpaque = ImmOpaquePointer[ImmUntrackedOrigin]
+comptime _ZstdOpaque = MutOpaquePointer[MutUnsafeUntrackedOrigin]
+comptime _ZstdImmOpaque = ImmOpaquePointer[ImmUnsafeUntrackedOrigin]
 comptime _ZstdOpaqueOpt = Optional[_ZstdOpaque]
 comptime _ZstdImmOpaqueOpt = Optional[_ZstdImmOpaque]
 
@@ -125,53 +131,38 @@ comptime _FnZstdCtxSetParam = def(_ZstdOpaque, c_int, c_int) thin abi(
 ) -> c_size_t
 comptime _FnZstdCompressStream2 = def(
     _ZstdOpaque,
-    MutPointer[ZstdOutBuffer, MutUntrackedOrigin],
-    MutPointer[ZstdInBuffer, MutUntrackedOrigin],
+    MutPointer[ZstdOutBuffer, MutUnsafeUntrackedOrigin],
+    MutPointer[ZstdInBuffer, MutUnsafeUntrackedOrigin],
     c_int,
 ) thin abi(.c) -> c_size_t
 comptime _FnZstdDecompressStream = def(
     _ZstdOpaque,
-    MutPointer[ZstdOutBuffer, MutUntrackedOrigin],
-    MutPointer[ZstdInBuffer, MutUntrackedOrigin],
+    MutPointer[ZstdOutBuffer, MutUnsafeUntrackedOrigin],
+    MutPointer[ZstdInBuffer, MutUnsafeUntrackedOrigin],
 ) thin abi(.c) -> c_size_t
 comptime _FnZstdStreamSize = def() thin abi(.c) -> c_size_t
 
 
 # ===-----------------------------------------------------------------------===#
-# Lazy Process-Wide Singleton Slots (Zero-Init BSS, LD-5 Safe)
+# Lazy Process-Wide Singleton Slot (`std.ffi._Global`, LD-5 Safe)
 # ===-----------------------------------------------------------------------===#
 
 
-comptime _ZSTD_ZERO_U64: UInt64 = 0
 comptime _ZSTD_LOAD_FAILED: UInt64 = 1
+comptime _ZSTD_SINGLETON_GLOBAL = _Global[
+    "_perno_compress_zstd_singleton", _init_ffi_singleton_slot
+]
 
 
-@inline(.never)
-def _shared_zstd_lock_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
-    var raw = Pointer[UInt64, MutUntrackedOrigin](
-        kgen_pointer=__mlir_op.`pop.global_alloc`[
-            name=_get_kgen_string["_perno_compress_zstd_lock"](),
-            count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
-            alignment=align_of[UInt64]().__mlir_index__(),
-            initializer=_ZSTD_ZERO_U64,
+def _shared_zstd_slot() raises CompressError -> (
+    MutPointer[_FfiSingletonSlot, MutUnsafeUntrackedOrigin]
+):
+    try:
+        return _ZSTD_SINGLETON_GLOBAL.get_or_create_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
         ]()
-    )
-    return raw.unsafe_bitcast[Atomic[UInt64]]()
-
-
-@inline(.never)
-def _shared_zstd_ptr_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
-    var raw = Pointer[UInt64, MutUntrackedOrigin](
-        kgen_pointer=__mlir_op.`pop.global_alloc`[
-            name=_get_kgen_string["_perno_compress_zstd_ptr"](),
-            count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
-            alignment=align_of[UInt64]().__mlir_index__(),
-            initializer=_ZSTD_ZERO_U64,
-        ]()
-    )
-    return raw.unsafe_bitcast[Atomic[UInt64]]()
+    except:
+        raise CompressError.internal("failed to access zstd singleton slot")
 
 
 @inline(.always)
@@ -280,55 +271,47 @@ struct ZstdLib(Deinitable, Movable, Send, Sync):
         Caches both successful load and load failure so missing native libraries
         never repeatedly re-probe the filesystem or contend on the init lock.
         """
-        var ptr_slot = _shared_zstd_ptr_slot()
-        var raw = ptr_slot[].load[ordering=.acquire]()
+        var slot = _shared_zstd_slot()
+        var raw = slot[].ptr.load[ordering=.acquire]()
         if raw == _ZSTD_LOAD_FAILED:
             raise CompressError.codec_unavailable(
                 "libzstd unavailable (cached load failure)"
             )
         if raw != UInt64(0):
-            var p = MutPointer[ArcPointer[Self], MutUntrackedOrigin](
+            var p = MutPointer[ArcPointer[Self], MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(raw)
             ).as_imm()
             return p[].copy()
 
-        var lock = _shared_zstd_lock_slot()
-        while True:
-            var expected = UInt64(0)
-            if lock[].compare_exchange[
-                success_ordering=.acquire, failure_ordering=.relaxed
-            ](expected, UInt64(1)):
-                break
-            while lock[].load[ordering=.relaxed]() != UInt64(0):
-                cpu_relax()
+        acquire_singleton_lock(slot[].lock)
 
-        raw = ptr_slot[].load[ordering=.relaxed]()
+        raw = slot[].ptr.load[ordering=.relaxed]()
         if raw == _ZSTD_LOAD_FAILED:
-            lock[].store[ordering=.release](UInt64(0))
+            release_singleton_lock(slot[].lock)
             raise CompressError.codec_unavailable(
                 "libzstd unavailable (cached load failure)"
             )
         if raw != UInt64(0):
-            var p = MutPointer[ArcPointer[Self], MutUntrackedOrigin](
+            var p = MutPointer[ArcPointer[Self], MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(raw)
             ).as_imm()
             var cloned = p[].copy()
-            lock[].store[ordering=.release](UInt64(0))
+            release_singleton_lock(slot[].lock)
             return cloned^
 
         var arc: ArcPointer[Self]
         try:
             arc = ArcPointer(Self())
         except err:
-            ptr_slot[].store[ordering=.release](_ZSTD_LOAD_FAILED)
-            lock[].store[ordering=.release](UInt64(0))
+            slot[].ptr.store[ordering=.release](_ZSTD_LOAD_FAILED)
+            release_singleton_lock(slot[].lock)
             raise err^
 
         var mem = alloc(Layout[ArcPointer[Self]].single())
         var box_ptr = mem^.into_thin().unsafe_leak()
         box_ptr.unsafe_write(arc.copy())
-        ptr_slot[].store[ordering=.release](UInt64(Int(box_ptr)))
-        lock[].store[ordering=.release](UInt64(0))
+        slot[].ptr.store[ordering=.release](UInt64(Int(box_ptr)))
+        release_singleton_lock(slot[].lock)
         return arc^
 
     @staticmethod
@@ -337,12 +320,13 @@ struct ZstdLib(Deinitable, Movable, Send, Sync):
 
         Result is cached process-wide on first call.
         """
-        var raw = _shared_zstd_ptr_slot()[].load[ordering=.acquire]()
-        if raw == _ZSTD_LOAD_FAILED:
-            return False
-        if raw != UInt64(0):
-            return True
         try:
+            var slot = _shared_zstd_slot()
+            var raw = slot[].ptr.load[ordering=.acquire]()
+            if raw == _ZSTD_LOAD_FAILED:
+                return False
+            if raw != UInt64(0):
+                return True
             _ = Self.shared()
             return True
         except:
@@ -418,8 +402,8 @@ struct ZstdLib(Deinitable, Movable, Send, Sync):
     ) -> c_size_t:
         var r = self._fn_compress_stream2(
             cctx,
-            Pointer(to=output).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=input).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=output).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=input).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             end_op,
         )
         _pin_lib(self)
@@ -436,8 +420,8 @@ struct ZstdLib(Deinitable, Movable, Send, Sync):
     ) -> c_size_t:
         var r = self._fn_decompress_stream(
             dctx,
-            Pointer(to=output).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=input).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=output).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=input).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
         _pin_lib(self)
         _pin_addr(output)
@@ -567,7 +551,7 @@ struct ZstdEncoder(Deinitable, Movable):
                 src.unsafe_ptr()
                 .unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             ) if len(src)
             > 0 else None,
             size=c_size_t(len(src)),
@@ -576,7 +560,7 @@ struct ZstdEncoder(Deinitable, Movable):
         var sptr = (
             self._scratch.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var slen = c_size_t(len(self._scratch))
 
@@ -658,8 +642,7 @@ struct ZstdDecoder(Deinitable, Movable):
     var _dctx: _ZstdOpaqueOpt
     var _window_log_max: Int
     var _scratch: List[UInt8]
-    var _total_in: Int
-    var _total_out: Int
+    var _budget: DecompressionBudget
     var _frame_finished: Bool
     var _saw_input: Bool
 
@@ -694,8 +677,7 @@ struct ZstdDecoder(Deinitable, Movable):
         self._dctx = Optional(dctx)
         self._window_log_max = window_log_max
         self._scratch = scratch^
-        self._total_in = 0
-        self._total_out = 0
+        self._budget = DecompressionBudget()
         self._frame_finished = False
         self._saw_input = False
 
@@ -704,8 +686,7 @@ struct ZstdDecoder(Deinitable, Movable):
         self._dctx = move._dctx
         self._window_log_max = move._window_log_max
         self._scratch = move._scratch^
-        self._total_in = move._total_in
-        self._total_out = move._total_out
+        self._budget = move._budget
         self._frame_finished = move._frame_finished
         self._saw_input = move._saw_input
 
@@ -721,8 +702,7 @@ struct ZstdDecoder(Deinitable, Movable):
         var r = self._lib[].dctx_reset(dctx, ZSTD_RESET_SESSION_ONLY)
         if self._lib[].is_error(r):
             raise CompressError.internal("ZSTD_DCtx_reset failed")
-        self._total_in = 0
-        self._total_out = 0
+        self._budget.reset()
         self._frame_finished = False
         self._saw_input = False
 
@@ -739,16 +719,8 @@ struct ZstdDecoder(Deinitable, Movable):
         if n == 0:
             return
         self._saw_input = True
-        self._total_in += n
-        if (
-            limits.max_compressed_bytes >= 0
-            and self._total_in > limits.max_compressed_bytes
-        ):
-            raise CompressError.input_too_large(
-                "zstd compressed input exceeds max_compressed_bytes"
-            )
-        var basis = (
-            compressed_basis if compressed_basis >= 0 else self._total_in
+        self._budget.account_input(
+            n, limits, "zstd compressed input exceeds max_compressed_bytes"
         )
 
         var ib = ZstdInBuffer(
@@ -756,7 +728,7 @@ struct ZstdDecoder(Deinitable, Movable):
                 chunk.unsafe_ptr()
                 .unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             ),
             size=c_size_t(n),
             pos=c_size_t(0),
@@ -764,7 +736,7 @@ struct ZstdDecoder(Deinitable, Movable):
         var sptr = (
             self._scratch.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var slen = c_size_t(len(self._scratch))
 
@@ -784,15 +756,12 @@ struct ZstdDecoder(Deinitable, Movable):
                 raise CompressError.corrupt("zstd decompression error")
             var produced = Int(ob.pos)
             if produced > 0:
-                check_decompression_limits(
-                    self._total_out + produced, basis, limits
-                )
+                self._budget.account_output(produced, compressed_basis, limits)
                 out.extend(
                     Span(self._scratch).unsafe_subspan(
                         offset=0, length=produced
                     )
                 )
-                self._total_out += produced
             self._frame_finished = ret == c_size_t(0)
             if ib.pos >= ib.size and (ob.pos < ob.size or ret == c_size_t(0)):
                 break

@@ -30,14 +30,16 @@ struct ConnectionInfo(
         peer_addr: SockAddr,
         local_addr: SockAddr,
         var tls: Optional[TlsConnectionInfo] = None,
+        is_tls: Bool = False,
+        alpn: Optional[String] = None,
     ):
         self.peer_addr = peer_addr.copy()
         self.local_addr = local_addr.copy()
-        self.is_tls = Bool(tls)
+        self.is_tls = True if Bool(tls) else is_tls
         if case .some(ref info) = tls:
             self.alpn = info.alpn
         else:
-            self.alpn = None
+            self.alpn = alpn
         self.tls = tls^
 
     def __init__(out self, *, copy: Self):
@@ -83,8 +85,14 @@ struct ArcConnectionInfo(
         peer_addr: SockAddr,
         local_addr: SockAddr,
         var tls: Optional[TlsConnectionInfo] = None,
+        is_tls: Bool = False,
+        alpn: Optional[String] = None,
     ) -> Self:
-        return Self(ConnectionInfo(peer_addr, local_addr, tls^))
+        return Self(
+            ConnectionInfo(
+                peer_addr, local_addr, tls^, is_tls=is_tls, alpn=alpn
+            )
+        )
 
     @inline(.always)
     def get(ref self) -> ref[self] ConnectionInfo:

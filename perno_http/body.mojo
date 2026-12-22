@@ -38,7 +38,7 @@ from perno_http.slab import ConnReadSlab
 @inline(.always)
 def _box_header_map(
     var h: HeaderMap,
-) -> MutPointer[HeaderMap, MutUntrackedOrigin]:
+) -> MutPointer[HeaderMap, MutUnsafeUntrackedOrigin]:
     var a = alloc(Layout[HeaderMap].single())
     var ptr = a^.unsafe_leak()
     ptr.unsafe_write(h^)
@@ -47,7 +47,7 @@ def _box_header_map(
 
 @inline(.always)
 def _unbox_header_map(
-    ptr: MutPointer[HeaderMap, MutUntrackedOrigin],
+    ptr: MutPointer[HeaderMap, MutUnsafeUntrackedOrigin],
 ) -> HeaderMap:
     var h = ptr.unsafe_take_pointee()
     dealloc(
@@ -60,7 +60,9 @@ def _unbox_header_map(
 
 
 @inline(.always)
-def _free_boxed_header_map(ptr: MutPointer[HeaderMap, MutUntrackedOrigin]):
+def _free_boxed_header_map(
+    ptr: MutPointer[HeaderMap, MutUnsafeUntrackedOrigin]
+):
     ptr.unsafe_deinit_pointee()
     dealloc(
         Allocation[HeaderMap](
@@ -87,7 +89,7 @@ struct BodyEvent(Deinitable, Movable):
 
     var _kind: UInt8
     var _data: Bytes
-    var _trailers: Optional[MutPointer[HeaderMap, MutUntrackedOrigin]]
+    var _trailers: Optional[MutPointer[HeaderMap, MutUnsafeUntrackedOrigin]]
     var _err: Optional[HttpError]
 
     @inline(.always)
@@ -103,7 +105,7 @@ struct BodyEvent(Deinitable, Movable):
         *,
         _kind: UInt8,
         var _data: Bytes,
-        _trailers: Optional[MutPointer[HeaderMap, MutUntrackedOrigin]],
+        _trailers: Optional[MutPointer[HeaderMap, MutUnsafeUntrackedOrigin]],
         var _err: Optional[HttpError],
     ):
         self._kind = _kind
@@ -205,9 +207,11 @@ struct BodyEvent(Deinitable, Movable):
 
 
 comptime H2ConsumeFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int
 ) thin -> None
-comptime H2AbortFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+comptime H2AbortFn = def(
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> None
 
 
 struct H2BodySlot(Deinitable, not Movable):
@@ -218,7 +222,7 @@ struct H2BodySlot(Deinitable, not Movable):
     var refcount: Int
     var aborted: Bool
     var eof: Bool
-    var ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var on_consume_fn: Optional[H2ConsumeFn]
     var on_abort_fn: Optional[H2AbortFn]
     var free_slot_fn: Optional[H2AbortFn]
@@ -227,8 +231,8 @@ struct H2BodySlot(Deinitable, not Movable):
     def __init__(
         out self,
         capacity: Int = 16,
-        ctx: MutOpaquePointer[MutUntrackedOrigin] = MutOpaquePointer[
-            MutUntrackedOrigin
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin] = MutOpaquePointer[
+            MutUnsafeUntrackedOrigin
         ].unsafe_dangling(),
         on_consume_fn: Optional[H2ConsumeFn] = None,
         on_abort_fn: Optional[H2AbortFn] = None,
@@ -247,12 +251,12 @@ struct H2BodySlot(Deinitable, not Movable):
     @staticmethod
     def allocate(
         capacity: Int = 16,
-        ctx: MutOpaquePointer[MutUntrackedOrigin] = MutOpaquePointer[
-            MutUntrackedOrigin
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin] = MutOpaquePointer[
+            MutUnsafeUntrackedOrigin
         ].unsafe_dangling(),
         on_consume_fn: Optional[H2ConsumeFn] = None,
         on_abort_fn: Optional[H2AbortFn] = None,
-    ) -> MutPointer[H2BodySlot, MutUntrackedOrigin]:
+    ) -> MutPointer[H2BodySlot, MutUnsafeUntrackedOrigin]:
         var a = alloc(Layout[H2BodySlot].single())
         var ptr = a^.unsafe_leak()
 
@@ -272,11 +276,11 @@ struct H2BodySlot(Deinitable, not Movable):
 
     @staticmethod
     @inline(.always)
-    def retain(slot: MutPointer[H2BodySlot, MutUntrackedOrigin]):
+    def retain(slot: MutPointer[H2BodySlot, MutUnsafeUntrackedOrigin]):
         slot[].refcount += 1
 
     @staticmethod
-    def release(slot: MutPointer[H2BodySlot, MutUntrackedOrigin]):
+    def release(slot: MutPointer[H2BodySlot, MutUnsafeUntrackedOrigin]):
         slot[].refcount -= 1
         if slot[].refcount <= 0:
             if case .some(free_fn) = slot[].free_slot_fn:
@@ -301,17 +305,19 @@ comptime H1_STEP_NEED_MORE: Int32 = 1
 comptime H1_STEP_EOF: Int32 = 2
 
 comptime H1BodyStepFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutPointer[ConnReadSlab, MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    MutPointer[ConnReadSlab, MutUnsafeUntrackedOrigin],
     Bool,
     mut Optional[BodyEvent],
 ) thin -> Int32
 comptime H1ServerAbortFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
 ) thin -> None
-comptime H1ClientEofFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+comptime H1ClientEofFn = def(
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> None
 comptime H1ClientDropFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Bool
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Bool
 ) thin -> None
 
 
@@ -333,15 +339,19 @@ struct H1ServerBodyLease(Deinitable, not Movable):
     var io_errored: Bool
     var read_timeout: Optional[Duration]
     var stop_token: StopToken
-    var stream_ptr: MutPointer[MaybeTlsStream[TcpStream], MutUntrackedOrigin]
-    var slab_ptr: MutPointer[ConnReadSlab, MutUntrackedOrigin]
-    var state_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var stream_ptr: MutPointer[
+        MaybeTlsStream[TcpStream], MutUnsafeUntrackedOrigin
+    ]
+    var slab_ptr: MutPointer[ConnReadSlab, MutUnsafeUntrackedOrigin]
+    var state_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
-        stream_ptr: MutPointer[MaybeTlsStream[TcpStream], MutUntrackedOrigin],
-        slab_ptr: MutPointer[ConnReadSlab, MutUntrackedOrigin],
-        state_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        stream_ptr: MutPointer[
+            MaybeTlsStream[TcpStream], MutUnsafeUntrackedOrigin
+        ],
+        slab_ptr: MutPointer[ConnReadSlab, MutUnsafeUntrackedOrigin],
+        state_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         self.refcount = 1
         self.active_gen = 0
@@ -356,10 +366,12 @@ struct H1ServerBodyLease(Deinitable, not Movable):
 
     @staticmethod
     def allocate(
-        stream_ptr: MutPointer[MaybeTlsStream[TcpStream], MutUntrackedOrigin],
-        slab_ptr: MutPointer[ConnReadSlab, MutUntrackedOrigin],
-        state_ptr: MutOpaquePointer[MutUntrackedOrigin],
-    ) -> MutPointer[H1ServerBodyLease, MutUntrackedOrigin]:
+        stream_ptr: MutPointer[
+            MaybeTlsStream[TcpStream], MutUnsafeUntrackedOrigin
+        ],
+        slab_ptr: MutPointer[ConnReadSlab, MutUnsafeUntrackedOrigin],
+        state_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    ) -> MutPointer[H1ServerBodyLease, MutUnsafeUntrackedOrigin]:
         var a = alloc(Layout[H1ServerBodyLease].single())
         var ptr = a^.unsafe_leak()
 
@@ -373,11 +385,11 @@ struct H1ServerBodyLease(Deinitable, not Movable):
 
     @staticmethod
     @inline(.always)
-    def retain(lease: MutPointer[H1ServerBodyLease, MutUntrackedOrigin]):
+    def retain(lease: MutPointer[H1ServerBodyLease, MutUnsafeUntrackedOrigin]):
         lease[].refcount += 1
 
     @staticmethod
-    def release(lease: MutPointer[H1ServerBodyLease, MutUntrackedOrigin]):
+    def release(lease: MutPointer[H1ServerBodyLease, MutUnsafeUntrackedOrigin]):
         lease[].refcount -= 1
         if lease[].refcount <= 0:
             lease.unsafe_deinit_pointee()
@@ -433,7 +445,7 @@ comptime _CONTINUE_100_BYTES: StaticString = "HTTP/1.1 100 Continue\r\n\r\n"
 struct _InMemBodyState(Deinitable, Movable):
     var chunks: List[Bytes]
     var idx: Int
-    var trailers: Optional[MutPointer[HeaderMap, MutUntrackedOrigin]]
+    var trailers: Optional[MutPointer[HeaderMap, MutUnsafeUntrackedOrigin]]
     var sent_trailers: Bool
 
     def __init__(
@@ -468,19 +480,21 @@ struct BodyStream(not Copyable, Deinitable, Movable):
     var _eof: Bool
     var _aborted: Bool
     var _detached: Bool
-    var _trailers: Optional[MutPointer[HeaderMap, MutUntrackedOrigin]]
+    var _trailers: Optional[MutPointer[HeaderMap, MutUnsafeUntrackedOrigin]]
 
     # Mode A (H2 / BodyChannel)
-    var _h2_slot: Optional[MutPointer[H2BodySlot, MutUntrackedOrigin]]
+    var _h2_slot: Optional[MutPointer[H2BodySlot, MutUnsafeUntrackedOrigin]]
 
     # Mode B & C (H1 Server / H1 Client)
-    var _h1_lease: Optional[MutPointer[H1ServerBodyLease, MutUntrackedOrigin]]
+    var _h1_lease: Optional[
+        MutPointer[H1ServerBodyLease, MutUnsafeUntrackedOrigin]
+    ]
     var _h1_lease_gen: UInt64
     var _h1_stream: Optional[
-        MutPointer[MaybeTlsStream[TcpStream], MutUntrackedOrigin]
+        MutPointer[MaybeTlsStream[TcpStream], MutUnsafeUntrackedOrigin]
     ]
-    var _h1_slab: Optional[MutPointer[ConnReadSlab, MutUntrackedOrigin]]
-    var _h1_state: MutOpaquePointer[MutUntrackedOrigin]
+    var _h1_slab: Optional[MutPointer[ConnReadSlab, MutUnsafeUntrackedOrigin]]
+    var _h1_state: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var _h1_step_fn: Optional[H1BodyStepFn]
     var _h1_server_abort_fn: Optional[H1ServerAbortFn]
     var _h1_client_eof_fn: Optional[H1ClientEofFn]
@@ -491,18 +505,20 @@ struct BodyStream(not Copyable, Deinitable, Movable):
         out self,
         *,
         _mode: UInt8,
-        _h2_slot: Optional[MutPointer[H2BodySlot, MutUntrackedOrigin]],
+        _h2_slot: Optional[MutPointer[H2BodySlot, MutUnsafeUntrackedOrigin]],
         _h1_lease: Optional[
-            MutPointer[H1ServerBodyLease, MutUntrackedOrigin]
+            MutPointer[H1ServerBodyLease, MutUnsafeUntrackedOrigin]
         ] = None,
         _h1_lease_gen: UInt64 = 0,
         _h1_stream: Optional[
-            MutPointer[MaybeTlsStream[TcpStream], MutUntrackedOrigin]
+            MutPointer[MaybeTlsStream[TcpStream], MutUnsafeUntrackedOrigin]
         ] = None,
-        _h1_slab: Optional[MutPointer[ConnReadSlab, MutUntrackedOrigin]] = None,
-        _h1_state: MutOpaquePointer[MutUntrackedOrigin] = MutOpaquePointer[
-            MutUntrackedOrigin
-        ].unsafe_dangling(),
+        _h1_slab: Optional[
+            MutPointer[ConnReadSlab, MutUnsafeUntrackedOrigin]
+        ] = None,
+        _h1_state: MutOpaquePointer[
+            MutUnsafeUntrackedOrigin
+        ] = MutOpaquePointer[MutUnsafeUntrackedOrigin].unsafe_dangling(),
         _h1_step_fn: Optional[H1BodyStepFn] = None,
         _h1_server_abort_fn: Optional[H1ServerAbortFn] = None,
         _h1_client_eof_fn: Optional[H1ClientEofFn] = None,
@@ -583,7 +599,7 @@ struct BodyStream(not Copyable, Deinitable, Movable):
 
     @staticmethod
     def from_h2_slot(
-        slot: MutPointer[H2BodySlot, MutUntrackedOrigin],
+        slot: MutPointer[H2BodySlot, MutUnsafeUntrackedOrigin],
         retain: Bool = True,
     ) -> Self:
         if retain:
@@ -595,9 +611,11 @@ struct BodyStream(not Copyable, Deinitable, Movable):
 
     @staticmethod
     def from_h1_server(
-        stream_ptr: MutPointer[MaybeTlsStream[TcpStream], MutUntrackedOrigin],
-        slab_ptr: MutPointer[ConnReadSlab, MutUntrackedOrigin],
-        state_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        stream_ptr: MutPointer[
+            MaybeTlsStream[TcpStream], MutUnsafeUntrackedOrigin
+        ],
+        slab_ptr: MutPointer[ConnReadSlab, MutUnsafeUntrackedOrigin],
+        state_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         step_fn: H1BodyStepFn,
         abort_fn: Optional[H1ServerAbortFn] = None,
     ) -> Self:
@@ -613,7 +631,7 @@ struct BodyStream(not Copyable, Deinitable, Movable):
 
     @staticmethod
     def from_h1_server_leased(
-        lease: MutPointer[H1ServerBodyLease, MutUntrackedOrigin],
+        lease: MutPointer[H1ServerBodyLease, MutUnsafeUntrackedOrigin],
         gen: UInt64,
         step_fn: H1BodyStepFn,
         abort_fn: Optional[H1ServerAbortFn] = None,
@@ -632,9 +650,11 @@ struct BodyStream(not Copyable, Deinitable, Movable):
 
     @staticmethod
     def from_h1_client(
-        stream_ptr: MutPointer[MaybeTlsStream[TcpStream], MutUntrackedOrigin],
-        slab_ptr: MutPointer[ConnReadSlab, MutUntrackedOrigin],
-        state_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        stream_ptr: MutPointer[
+            MaybeTlsStream[TcpStream], MutUnsafeUntrackedOrigin
+        ],
+        slab_ptr: MutPointer[ConnReadSlab, MutUnsafeUntrackedOrigin],
+        state_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         step_fn: H1BodyStepFn,
         on_eof_fn: Optional[H1ClientEofFn],
         on_drop_fn: H1ClientDropFn,
@@ -724,7 +744,7 @@ struct BodyStream(not Copyable, Deinitable, Movable):
             self._trailers = Optional(_box_header_map(incoming^))
 
     def _merge_boxed_trailers(
-        mut self, ptr: MutPointer[HeaderMap, MutUntrackedOrigin]
+        mut self, ptr: MutPointer[HeaderMap, MutUnsafeUntrackedOrigin]
     ):
         if self._trailers:
             self._merge_trailers(_unbox_header_map(ptr))
@@ -922,10 +942,10 @@ struct BodyStream(not Copyable, Deinitable, Movable):
 
         # Mode B (H1ServerStream) or Mode C (H1ClientStream)
         var stream_ptr: MutPointer[
-            MaybeTlsStream[TcpStream], MutUntrackedOrigin
+            MaybeTlsStream[TcpStream], MutUnsafeUntrackedOrigin
         ]
-        var slab_ptr: MutPointer[ConnReadSlab, MutUntrackedOrigin]
-        var state_ptr: MutOpaquePointer[MutUntrackedOrigin]
+        var slab_ptr: MutPointer[ConnReadSlab, MutUnsafeUntrackedOrigin]
+        var state_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
         var eff_timeout = timeout
         var eff_stop = stop_token.copy()
 
@@ -1211,7 +1231,7 @@ struct _BodyChannelState(Deinitable, not Movable):
     def __init__(
         out self,
         capacity: Int,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         worker_opt: Optional[WorkerHandle],
     ):
         self.slot = H2BodySlot(
@@ -1230,7 +1250,7 @@ struct _BodyChannelState(Deinitable, not Movable):
             self.worker = WorkerHandle.standalone(
                 Pointer(to=self.dummy_now)
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
         self.parent_stop_node = StopCallbackNode()
         self.parent_stop_token = StopToken()
@@ -1244,11 +1264,11 @@ struct _BodyChannelState(Deinitable, not Movable):
         var self_opaque = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         self.parent_stop_node.reset(_body_channel_parent_stop_cb, self_opaque)
         var node_ptr = Pointer(to=self.parent_stop_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self.parent_stop_armed = True
         if not self.parent_stop_token.register_callback(node_ptr, self.worker):
@@ -1257,12 +1277,12 @@ struct _BodyChannelState(Deinitable, not Movable):
     def __deinit__(deinit self):
         if self.parent_stop_armed:
             var np = Pointer(to=self.parent_stop_node).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self.parent_stop_token.unregister_callback(np)
 
 
-def _body_channel_on_abort(raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _body_channel_on_abort(raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var st = raw_ctx.unsafe_bitcast[_BodyChannelState]()
     st[].slot.aborted = True
     _ = st[].peer_stop.request_stop(st[].worker)
@@ -1270,7 +1290,8 @@ def _body_channel_on_abort(raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
 
 
 def _body_channel_parent_stop_cb(
-    raw_ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    mut worker: WorkerHandle,
 ):
     var st = raw_ctx.unsafe_bitcast[_BodyChannelState]()
     st[].parent_stop_armed = False
@@ -1279,7 +1300,9 @@ def _body_channel_parent_stop_cb(
     st[].slot.channel.close()
 
 
-def _body_channel_free_slot(raw_slot: MutOpaquePointer[MutUntrackedOrigin]):
+def _body_channel_free_slot(
+    raw_slot: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+):
     var slot = raw_slot.unsafe_bitcast[H2BodySlot]()
     var st = slot[].ctx.unsafe_bitcast[_BodyChannelState]()
     st.unsafe_deinit_pointee()
@@ -1295,12 +1318,14 @@ struct BodySender(not Copyable, Deinitable, Movable):
     """Producer half of `BodyChannel` with bounded backpressure and peer-disconnect cancellation.
     """
 
-    var _state: Optional[MutPointer[_BodyChannelState, MutUntrackedOrigin]]
+    var _state: Optional[
+        MutPointer[_BodyChannelState, MutUnsafeUntrackedOrigin]
+    ]
 
     @doc_hidden
     def __init__(
         out self,
-        state: MutPointer[_BodyChannelState, MutUntrackedOrigin],
+        state: MutPointer[_BodyChannelState, MutUnsafeUntrackedOrigin],
     ):
         self._state = Optional(state)
 
@@ -1314,7 +1339,7 @@ struct BodySender(not Copyable, Deinitable, Movable):
                 _ = st[].slot.channel.try_send(BodyEvent.end())
                 st[].slot.channel.close()
             var slot_ptr = Pointer(to=st[].slot).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             H2BodySlot.release(slot_ptr)
 
@@ -1544,12 +1569,12 @@ struct BodyChannel(TrivialRegisterPassable):
             ptr[].worker = WorkerHandle.standalone(
                 Pointer(to=ptr[].dummy_now)
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
         if stop_token.stop_possible():
             ptr[].arm_parent_stop(stop_token)
         var slot_ptr = Pointer(to=ptr[].slot).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var bstream = BodyStream.from_h2_slot(slot_ptr, retain=False)
         return (BodySender(ptr), Body.stream(bstream^))

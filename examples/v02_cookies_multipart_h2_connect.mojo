@@ -180,7 +180,7 @@ struct _H2ExtConnectService(Copyable, Deinitable, Movable, Service):
     comptime Response = Response
     comptime Error = HttpError
 
-    var grp: MutPointer[IoGroup[FiberIo[SimProactor]], MutUntrackedOrigin]
+    var grp: MutPointer[IoGroup[FiberIo[SimProactor]], MutUnsafeUntrackedOrigin]
 
     def call[
         I: Io
@@ -201,7 +201,7 @@ struct _H2ExtConnectService(Copyable, Deinitable, Movable, Service):
                 var sio = H2StreamIo.from_server_parts(in_stream^, tx^)
                 var fio = (
                     Pointer(to=io)
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     .unsafe_bitcast[FiberIo[SimProactor]]()
                 )
                 try:
@@ -229,13 +229,15 @@ struct _H2ExtConnectService(Copyable, Deinitable, Movable, Service):
 
 struct _H2SrvArgs(Deinitable, Movable):
     var listener: TcpListener
-    var grp: MutPointer[IoGroup[FiberIo[SimProactor]], MutUntrackedOrigin]
+    var grp: MutPointer[IoGroup[FiberIo[SimProactor]], MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
         var listener: TcpListener,
-        grp: MutPointer[IoGroup[FiberIo[SimProactor]], MutUntrackedOrigin],
+        grp: MutPointer[
+            IoGroup[FiberIo[SimProactor]], MutUnsafeUntrackedOrigin
+        ],
         tok: StopToken,
     ):
         self.listener = listener^
@@ -246,7 +248,7 @@ struct _H2SrvArgs(Deinitable, Movable):
         deinit self,
     ) -> Tuple[
         TcpListener,
-        MutPointer[IoGroup[FiberIo[SimProactor]], MutUntrackedOrigin],
+        MutPointer[IoGroup[FiberIo[SimProactor]], MutUnsafeUntrackedOrigin],
         StopToken,
     ]:
         return (self.listener^, self.grp, self.tok^)
@@ -278,7 +280,9 @@ def main() raises:
 
         var stop_src = StopSource()
         var grp = IoGroup.for_io(io)
-        var grp_ptr = Pointer(to=grp).unsafe_origin_cast[MutUntrackedOrigin]()
+        var grp_ptr = Pointer(to=grp).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         grp.spawn(io, _H1SrvArgs(h1_listener^, stop_src.token()), _serve_h1)
         grp.spawn(
             io, _H2SrvArgs(h2_listener^, grp_ptr, stop_src.token()), _serve_h2

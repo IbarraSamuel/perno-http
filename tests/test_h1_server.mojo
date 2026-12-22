@@ -11,24 +11,31 @@ from std.memory import (
 )
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
-from perno import sim_run
+from perno import (
+    Duration,
+    FiberIo,
+    IoError,
+    IoGroup,
+    SockAddr,
+    StopSource,
+    StopToken,
+    TcpListener,
+    TcpStream,
+    sim_run,
+)
 from perno.bytes import Bytes
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.stop import StopSource, StopToken
-from perno.io.tcp import SockAddr, TcpListener, TcpStream
-from perno.io.traits import Io, IoGroup
-from perno.sched.runtime import FiberIo, SimProactor
 from perno.service import Service
-from perno_tls.acceptor import TlsAcceptor
-from perno_tls.certs import CertKeyPair, RootCertStore
-from perno_tls.config import (
+from perno.spi import Io, SimProactor
+from perno_tls import (
+    CertKeyPair,
+    RootCertStore,
+    TlsAcceptor,
     TlsClientConfig,
     TlsConfig,
+    TlsConnector,
     TlsProtocolPreset,
     TlsServerConfig,
 )
-from perno_tls.connector import TlsConnector
 
 from perno_http.body import Body, BodyEvent, BodyStream, H2BodySlot
 from perno_http.date_cache import DateCache, format_imf_fixdate
@@ -66,16 +73,16 @@ def _text_resp(msg: String) -> Response:
     return resp^
 
 
-def _noop_consume(ctx: MutOpaquePointer[MutUntrackedOrigin], n: Int):
+def _noop_consume(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], n: Int):
     _ = ctx
     _ = n
 
 
-def _noop_abort(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _noop_abort(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     _ = ctx
 
 
-def _free_test_slot(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _free_test_slot(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var p = ctx.unsafe_bitcast[H2BodySlot]()
     p.unsafe_deinit_pointee()
     dealloc(
@@ -168,18 +175,18 @@ def _set_sim_wall_secs(
 
 
 struct _H1SrvArg[S: Service & Copyable & Deinitable](Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var listener: TcpListener
-    var svc: MutPointer[Self.S, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var listener: TcpListener,
-        svc: MutPointer[Self.S, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -278,10 +285,10 @@ def test_h1_keepalive_pipelining_batch_and_head() raises:
 
         var tok = stop_src.token()
         var sarg = _H1SrvArg[FnService](
-            Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             listener^,
-            Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             tok,
         )
         grp.spawn(
@@ -381,7 +388,7 @@ struct _ChunkAndStreamService(Copyable, Deinitable, Movable, Service):
             var slot_alloc = alloc(Layout[H2BodySlot].single())
             var sp = slot_alloc^.unsafe_leak()
             var sp_opaque = sp.unsafe_bitcast[NoneType]().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
 
             def _mk_slot() {imm sp_opaque} -> H2BodySlot:
@@ -421,10 +428,10 @@ def test_h1_chunked_req_stream_resp_and_midstream_abort() raises:
         var srv0 = HttpServer(cfg.copy())
         var svc0 = _ChunkAndStreamService(0)
         var arg0 = _H1SrvArg[_ChunkAndStreamService](
-            Pointer(to=srv0).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=srv0).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             listener^,
-            Pointer(to=svc0).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc0).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             tok,
         )
         grp.spawn(
@@ -461,10 +468,10 @@ def test_h1_chunked_req_stream_resp_and_midstream_abort() raises:
         var t1 = ss1.token()
         var svc1 = _ChunkAndStreamService(1)
         var arg1 = _H1SrvArg[_ChunkAndStreamService](
-            Pointer(to=srv0).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=srv0).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             l1^,
-            Pointer(to=svc1).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc1).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             t1,
         )
         g1.spawn(
@@ -499,10 +506,10 @@ def test_h1_chunked_req_stream_resp_and_midstream_abort() raises:
         var t2 = ss2.token()
         var svc2 = _ChunkAndStreamService(2)
         var arg2 = _H1SrvArg[_ChunkAndStreamService](
-            Pointer(to=srv0).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=srv0).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             l2^,
-            Pointer(to=svc2).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc2).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             t2,
         )
         g2.spawn(
@@ -593,10 +600,10 @@ def test_h1_expect_continue_unread_drain_and_errors() raises:
         var tok = stop_src.token()
 
         var sarg = _H1SrvArg[_DrainAndErrorService](
-            Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             listener^,
-            Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             tok,
         )
         grp.spawn(
@@ -747,10 +754,10 @@ def test_h1_tls13_alpn_http11() raises:
         var tok = stop_src.token()
 
         var sarg = _H1SrvArg[_TlsInfoEchoService](
-            Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             listener^,
-            Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             tok,
         )
         grp.spawn(
@@ -796,7 +803,9 @@ struct _Wave1H1Service(Copyable, Deinitable, Movable, Service):
     comptime Response = Response
     comptime Error = HttpError
 
-    var stashed_stream: MutPointer[Optional[BodyStream], MutUntrackedOrigin]
+    var stashed_stream: MutPointer[
+        Optional[BodyStream], MutUnsafeUntrackedOrigin
+    ]
 
     def call[
         I: Io
@@ -874,21 +883,21 @@ struct _Wave1H1Service(Copyable, Deinitable, Movable, Service):
 
 
 struct _Wave1H1SrvArg(Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var listener: TcpListener
-    var svc: MutPointer[_Wave1H1Service, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[_Wave1H1Service, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
-    var stats: MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+    var stats: MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var listener: TcpListener,
-        svc: MutPointer[_Wave1H1Service, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[_Wave1H1Service, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
-        stats: MutPointer[HttpRuntimeStats, MutUntrackedOrigin],
+        stats: MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin],
     ):
         self.srv = srv
         self.listener = listener^
@@ -927,7 +936,7 @@ def test_h1_deferred_100_continue_http10_nonchunked_timeout_lease_and_stats() ra
         var srv = HttpServer(cfg^)
         var stashed: Optional[BodyStream] = None
         var svc = _Wave1H1Service(
-            Pointer(to=stashed).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=stashed).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var dc = DateCache()
         var stats = HttpRuntimeStats()
@@ -939,12 +948,14 @@ def test_h1_deferred_100_continue_http10_nonchunked_timeout_lease_and_stats() ra
         grp.spawn(
             io,
             _Wave1H1SrvArg(
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 listener^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
-                Pointer(to=stats).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=stats).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
             ),
             _wave1_h1_srv_entry,
             usable_stack_bytes=256 * 1024,
@@ -1101,6 +1112,164 @@ def test_h1_deferred_100_continue_http10_nonchunked_timeout_lease_and_stats() ra
         _ = tok^
 
     _ = sim_run(_entry, seed=6, strict_fds=True)
+
+
+@fieldwise_init
+struct _BodyIdleTimeoutService(Copyable, Deinitable, Movable, Service):
+    """Collects streaming request bodies WITHOUT a manual per-call timeout, relying on ServerConfig.body_read_timeout.
+    """
+
+    comptime Request = Request
+    comptime Response = Response
+    comptime Error = HttpError
+
+    def call[
+        I: Io
+    ](
+        mut self, mut io: I, var req: Request, tok: StopToken
+    ) raises HttpError -> Response:
+        _ = tok
+        try:
+            var data = req.take_body().collect(io)
+            _ = req^
+            return Response(status=StatusCode.OK, body=Body.full(data^))
+        except err:
+            _ = req^
+            if err.code == HttpErrorCode.TIMEOUT:
+                return Response(
+                    status=StatusCode.REQUEST_TIMEOUT,
+                    body=Body.from_static("idle-body-timeout"),
+                )
+            return Response(
+                status=StatusCode.BAD_REQUEST,
+                body=Body.from_static("other-error"),
+            )
+
+
+struct _BodyTimeoutSrvArg(Deinitable, Movable):
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
+    var listener: TcpListener
+    var svc: MutPointer[_BodyIdleTimeoutService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
+    var tok: StopToken
+
+    def __init__(
+        out self,
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
+        var listener: TcpListener,
+        svc: MutPointer[_BodyIdleTimeoutService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
+        tok: StopToken,
+    ):
+        self.srv = srv
+        self.listener = listener^
+        self.svc = svc
+        self.dc = dc
+        self.tok = tok.copy()
+
+    def into_listener(deinit self) -> TcpListener:
+        return self.listener^
+
+
+def _body_timeout_srv_entry(
+    mut io: FiberIo[SimProactor], var a: _BodyTimeoutSrvArg
+) raises:
+    var srvp = a.srv
+    var svcp = a.svc
+    var dcp = a.dc
+    var tok = a.tok.copy()
+    srvp[].serve_listener(
+        io,
+        a^.into_listener(),
+        svcp[],
+        dcp[],
+        tok,
+        usable_stack_bytes=256 * 1024,
+    )
+
+
+def test_h1_server_config_body_read_timeout_enforced() raises:
+    """P2-11a: ServerConfig.body_read_timeout bounds idle H1 streaming body reads.
+    """
+
+    def _entry(mut io: FiberIo[SimProactor]) raises:
+        var cfg = ServerConfig(
+            header_read_timeout=Optional(Duration.secs(10)),
+            body_read_timeout=Optional(Duration.ms(150)),
+            body_drain_timeout=Optional(Duration.secs(5)),
+        )
+        var srv = HttpServer(cfg^)
+        var svc = _BodyIdleTimeoutService()
+        var dc = DateCache()
+        var listener = TcpListener.bind(io, SockAddr.localhost(0))
+        var addr = listener.local_addr()
+        var stop_src = StopSource()
+        var tok = stop_src.token()
+        var grp = IoGroup.for_io(io)
+        grp.spawn(
+            io,
+            _BodyTimeoutSrvArg(
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                listener^,
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                tok,
+            ),
+            _body_timeout_srv_entry,
+            usable_stack_bytes=256 * 1024,
+        )
+
+        # 1. Chunked request that sends 1 chunk then stalls -> hits body_read_timeout (~150ms)
+        var t0 = io.io_now_ns()
+        var c1 = TcpStream.connect(io, addr)
+        with c1^.closing(io) as client:
+            _send_str(
+                io,
+                client[],
+                (
+                    "POST /slow-chunked HTTP/1.1\r\n"
+                    "Host: localhost\r\n"
+                    "Transfer-Encoding: chunked\r\n\r\n"
+                    "5\r\nhello\r\n"
+                ),
+            )
+            var r1 = _recv_eof(io, client[])
+            assert_true(Bool(r1.find("408 Request Timeout")), r1)
+            assert_true(Bool(r1.find("idle-body-timeout")), r1)
+            assert_true(Bool(r1.find("connection: close")), r1)
+        var elapsed_ns = io.io_now_ns() - t0
+        assert_true(
+            elapsed_ns >= Duration.ms(140).as_ns()
+            and elapsed_ns < Duration.secs(2).as_ns(),
+            String("expected ~150ms body_read_timeout, got ns=", elapsed_ns),
+        )
+
+        # 2. Normal chunked request arriving before timeout succeeds cleanly
+        var c2 = TcpStream.connect(io, addr)
+        with c2^.closing(io) as client:
+            _send_str(
+                io,
+                client[],
+                (
+                    "POST /ok-chunked HTTP/1.1\r\n"
+                    "Host: localhost\r\n"
+                    "Transfer-Encoding: chunked\r\n"
+                    "Connection: close\r\n\r\n"
+                    "5\r\nhello\r\n0\r\n\r\n"
+                ),
+            )
+            var r2 = _recv_eof(io, client[])
+            assert_true(Bool(r2.find("200 OK")), r2)
+            assert_true(Bool(r2.find("hello")), r2)
+
+        _ = stop_src.request_stop(io.worker())
+        _ = grp^.wait_all(io)
+        _ = srv^
+        _ = svc^
+        _ = dc^
+        _ = tok^
+
+    _ = sim_run(_entry, seed=11, strict_fds=True)
 
 
 def main() raises:

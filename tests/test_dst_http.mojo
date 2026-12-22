@@ -29,9 +29,8 @@ from perno import (
     sim_run,
 )
 from perno.bytes import Bytes, BytesMut
-from perno.io.traits import Io, IoGroup
-from perno.proactor import SimFaultConfig, SimProactor
 from perno.service import Service
+from perno.spi import Io, IoGroup, SimFaultConfig, SimProactor
 from perno_tls import (
     CertKeyPair,
     MaybeTlsStream,
@@ -288,18 +287,18 @@ struct _DstUpgradeHandler(Copyable, Deinitable, Movable, UpgradeHandler):
 
 
 struct _DstSrvArg(Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var l: TcpListener
-    var svc: MutPointer[_DstService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[_DstService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var l: TcpListener,
-        svc: MutPointer[_DstService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[_DstService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -334,12 +333,12 @@ def _dst_srv_entry(mut io: FiberIo[SimProactor], var a: _DstSrvArg) raises:
 
 
 struct _DstH2ReqArg(Deinitable, Movable):
-    var client: MutPointer[HttpClient, MutUntrackedOrigin]
+    var client: MutPointer[HttpClient, MutUnsafeUntrackedOrigin]
     var url: String
 
     def __init__(
         out self,
-        client: MutPointer[HttpClient, MutUntrackedOrigin],
+        client: MutPointer[HttpClient, MutUnsafeUntrackedOrigin],
         url: String,
     ):
         self.client = client
@@ -381,10 +380,10 @@ def _run_core_protocols_under_faults(
         sgrp.spawn(
             io,
             _DstSrvArg(
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 l_plain^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _dst_srv_entry,
@@ -393,10 +392,12 @@ def _run_core_protocols_under_faults(
         sgrp.spawn(
             io,
             _DstSrvArg(
-                Pointer(to=srv_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv_tls).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 l_tls^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _dst_srv_entry,
@@ -455,7 +456,9 @@ def _run_core_protocols_under_faults(
                     cgrp.spawn(
                         io,
                         _DstH2ReqArg(
-                            c2._ptr.unsafe_origin_cast[MutUntrackedOrigin](),
+                            c2._ptr.unsafe_origin_cast[
+                                MutUnsafeUntrackedOrigin
+                            ](),
                             url_h2,
                         ),
                         _dst_h2_req_task,
@@ -658,10 +661,10 @@ def test_dst_cve_2024_27316_and_2023_44487() raises:
         grp.spawn(
             io,
             _DstSrvArg(
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 l^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _dst_srv_entry,
@@ -779,10 +782,10 @@ def test_dst_date_cache_clock_advance_and_pool_ttl_expiry() raises:
         sgrp.spawn(
             io,
             _DstSrvArg(
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 l1^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _dst_srv_entry,
@@ -791,10 +794,12 @@ def test_dst_date_cache_clock_advance_and_pool_ttl_expiry() raises:
         sgrp.spawn(
             io,
             _DstSrvArg(
-                Pointer(to=srv_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv_tls).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 l_tls^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _dst_srv_entry,
@@ -939,10 +944,16 @@ def test_dst_wave1_body_channel_no_tls_and_h2_prior_knowledge() raises:
             grp.spawn(
                 io,
                 _DstSrvArg(
-                    Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                    Pointer(to=srv).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     l^,
-                    Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                    Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                    Pointer(to=svc).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
+                    Pointer(to=dc).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     tok,
                 ),
                 _dst_srv_entry,

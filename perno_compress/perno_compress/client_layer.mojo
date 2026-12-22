@@ -60,12 +60,16 @@ from perno_compress.codec import (
     parse_content_encodings,
 )
 from perno_compress.error import CompressError, DecompressionLimits
-from perno_compress.ffi.brotli import BrotliLib
+from perno_compress.ffi.brotli import (
+    BROTLI_DEFAULT_DEC_ARENA_BYTES,
+    BrotliLib,
+)
 from perno_compress.ffi.zstd import ZstdLib
 
 
 comptime _DECOMP_FIBER_STACK_BYTES: Int = 256 * 1024
 comptime _DECODER_POOL_MAX_PER_CODEC: Int = 4
+comptime _BROTLI_DECODER_POOL_MAX: Int = 1
 
 
 def _build_accept_encoding_header(
@@ -107,18 +111,25 @@ struct _BoxedDecoder(Deinitable, Movable):
     """Heap-boxed `StreamDecoder` keeping fiber stack frames small and pool moves O(1).
     """
 
-    var _ptr: MutPointer[StreamDecoder, MutUntrackedOrigin]
+    var _ptr: MutPointer[StreamDecoder, MutUnsafeUntrackedOrigin]
 
     @inline(.never)
     def __init__(
         out self,
         encoding: ContentEncoding,
         limits: DecompressionLimits,
+        brotli_arena_bytes: Int = BROTLI_DEFAULT_DEC_ARENA_BYTES,
     ) raises CompressError:
         var a = alloc(Layout[StreamDecoder].single())
         var p = a^.unsafe_leak()
         try:
-            p.unsafe_write(StreamDecoder(encoding, limits))
+            p.unsafe_write(
+                StreamDecoder(
+                    encoding,
+                    limits,
+                    brotli_arena_bytes=brotli_arena_bytes,
+                )
+            )
         except err:
             dealloc(
                 Allocation[StreamDecoder](
@@ -185,17 +196,33 @@ struct _DecompStreamTrackerInner(Deinitable, not Movable):
     var shutdown_stop: StopSource
     var wait_notify: Atomic[UInt64]
     var pool_lock: Atomic[UInt8]
+    var max_pool_per_codec: Int
+    var max_brotli_pool: Int
+    var brotli_arena_bytes: Int
     var pool_zstd: List[_BoxedDecoder]
     var pool_brotli: List[_BoxedDecoder]
     var pool_gzip: List[_BoxedDecoder]
     var pool_deflate: List[_BoxedDecoder]
 
-    def __init__(out self):
+    def __init__(
+        out self,
+        max_pool_per_codec: Int = _DECODER_POOL_MAX_PER_CODEC,
+        max_brotli_pool: Int = _BROTLI_DECODER_POOL_MAX,
+        brotli_arena_bytes: Int = BROTLI_DEFAULT_DEC_ARENA_BYTES,
+    ):
         self.refcount = Atomic[Int](1)
         self.active = Atomic[Int](0)
         self.shutdown_stop = StopSource()
         self.wait_notify = Atomic[UInt64](0)
         self.pool_lock = Atomic[UInt8](0)
+        self.max_pool_per_codec = (
+            max_pool_per_codec if max_pool_per_codec >= 0 else 0
+        )
+        self.max_brotli_pool = max_brotli_pool if max_brotli_pool >= 0 else 0
+        self.brotli_arena_bytes = (
+            brotli_arena_bytes if brotli_arena_bytes
+            > 0 else BROTLI_DEFAULT_DEC_ARENA_BYTES
+        )
         self.pool_zstd = List[_BoxedDecoder]()
         self.pool_brotli = List[_BoxedDecoder]()
         self.pool_gzip = List[_BoxedDecoder]()
@@ -218,14 +245,25 @@ struct _DecompStreamTrackerInner(Deinitable, not Movable):
 
 
 struct _DecompStreamTracker(Copyable, Deinitable, Movable, Send):
-    var _ptr: MutPointer[_DecompStreamTrackerInner, MutUntrackedOrigin]
+    var _ptr: MutPointer[_DecompStreamTrackerInner, MutUnsafeUntrackedOrigin]
 
-    def __init__(out self):
+    def __init__(
+        out self,
+        max_pool_per_codec: Int = _DECODER_POOL_MAX_PER_CODEC,
+        max_brotli_pool: Int = _BROTLI_DECODER_POOL_MAX,
+        brotli_arena_bytes: Int = BROTLI_DEFAULT_DEC_ARENA_BYTES,
+    ):
         var a = alloc(Layout[_DecompStreamTrackerInner].single())
         var p = a^.unsafe_leak()
 
-        def _mk() -> _DecompStreamTrackerInner:
-            return _DecompStreamTrackerInner()
+        def _mk() {
+            max_pool_per_codec, max_brotli_pool, brotli_arena_bytes
+        } -> _DecompStreamTrackerInner:
+            return _DecompStreamTrackerInner(
+                max_pool_per_codec=max_pool_per_codec,
+                max_brotli_pool=max_brotli_pool,
+                brotli_arena_bytes=brotli_arena_bytes,
+            )
 
         p.unsafe_write(init_with=_mk)
         self._ptr = p
@@ -265,7 +303,7 @@ struct _DecompStreamTracker(Copyable, Deinitable, Movable, Send):
         if prev == 1:
             var addr = inner.wait_notify.load[ordering=Ordering.acquire]()
             if addr != 0:
-                var nptr = MutPointer[LocalNotify, MutUntrackedOrigin](
+                var nptr = MutPointer[LocalNotify, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(addr)
                 )
                 nptr[].notify_all()
@@ -293,9 +331,11 @@ struct _DecompStreamTracker(Copyable, Deinitable, Movable, Send):
     def acquire_decoder(
         self, encoding: ContentEncoding, limits: DecompressionLimits
     ) raises CompressError -> _BoxedDecoder:
-        if encoding == ContentEncoding.IDENTITY:
-            return _BoxedDecoder(encoding, limits)
         ref inner = self._ptr[]
+        if encoding == ContentEncoding.IDENTITY:
+            return _BoxedDecoder(
+                encoding, limits, brotli_arena_bytes=inner.brotli_arena_bytes
+            )
         inner.acquire_pool_lock()
         var dec_opt: Optional[_BoxedDecoder] = None
         if encoding == ContentEncoding.ZSTD and len(inner.pool_zstd) > 0:
@@ -313,7 +353,9 @@ struct _DecompStreamTracker(Copyable, Deinitable, Movable, Send):
             var dec = dec_opt.unsafe_take()
             dec.set_limits(limits)
             return dec^
-        return _BoxedDecoder(encoding, limits)
+        return _BoxedDecoder(
+            encoding, limits, brotli_arena_bytes=inner.brotli_arena_bytes
+        )
 
     def release_decoder(self, var dec: _BoxedDecoder):
         var enc = dec.encoding()
@@ -327,25 +369,40 @@ struct _DecompStreamTracker(Copyable, Deinitable, Movable, Send):
         inner.acquire_pool_lock()
         if (
             enc == ContentEncoding.ZSTD
-            and len(inner.pool_zstd) < _DECODER_POOL_MAX_PER_CODEC
+            and len(inner.pool_zstd) < inner.max_pool_per_codec
         ):
             inner.pool_zstd.append(dec^)
         elif (
             enc == ContentEncoding.BROTLI
-            and len(inner.pool_brotli) < _DECODER_POOL_MAX_PER_CODEC
+            and len(inner.pool_brotli) < inner.max_brotli_pool
         ):
             inner.pool_brotli.append(dec^)
         elif (
             enc == ContentEncoding.GZIP
-            and len(inner.pool_gzip) < _DECODER_POOL_MAX_PER_CODEC
+            and len(inner.pool_gzip) < inner.max_pool_per_codec
         ):
             inner.pool_gzip.append(dec^)
         elif (
             enc == ContentEncoding.DEFLATE
-            and len(inner.pool_deflate) < _DECODER_POOL_MAX_PER_CODEC
+            and len(inner.pool_deflate) < inner.max_pool_per_codec
         ):
             inner.pool_deflate.append(dec^)
         inner.release_pool_lock()
+
+    def pooled_count(self, encoding: ContentEncoding) -> Int:
+        ref inner = self._ptr[]
+        inner.acquire_pool_lock()
+        var count = 0
+        if encoding == ContentEncoding.ZSTD:
+            count = len(inner.pool_zstd)
+        elif encoding == ContentEncoding.BROTLI:
+            count = len(inner.pool_brotli)
+        elif encoding == ContentEncoding.GZIP:
+            count = len(inner.pool_gzip)
+        elif encoding == ContentEncoding.DEFLATE:
+            count = len(inner.pool_deflate)
+        inner.release_pool_lock()
+        return count
 
 
 struct _DualStopGuard(Defaultable, not Movable):
@@ -370,7 +427,8 @@ struct _DualStopGuard(Defaultable, not Movable):
 
     @staticmethod
     def _on_parent_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var gp = ctx.unsafe_bitcast[Self]()
         _ = gp[]._child.request_stop(worker)
@@ -387,7 +445,7 @@ struct _DualStopGuard(Defaultable, not Movable):
         self._tok_a = tok_a.copy()
         self._tok_b = tok_b.copy()
         self._armed = True
-        var gp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var gp = Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](gp)
@@ -397,7 +455,7 @@ struct _DualStopGuard(Defaultable, not Movable):
             return False
         if tok_a.stop_possible():
             var na = Pointer(to=gp[]._node_a).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             na[].reset(Self._on_parent_stop, gp.unsafe_bitcast[NoneType]())
             if not tok_a.register_callback(na, worker):
@@ -405,13 +463,13 @@ struct _DualStopGuard(Defaultable, not Movable):
                 return False
         if tok_b.stop_possible():
             var nb = Pointer(to=gp[]._node_b).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             nb[].reset(Self._on_parent_stop, gp.unsafe_bitcast[NoneType]())
             if not tok_b.register_callback(nb, worker):
                 if tok_a.stop_possible():
                     var na = Pointer(to=gp[]._node_a).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                     tok_a.unregister_callback(na)
                 self._armed = False
@@ -420,19 +478,19 @@ struct _DualStopGuard(Defaultable, not Movable):
 
     @inline(.always)
     def disarm(mut self):
-        var gp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var gp = Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         if gp[]._armed:
             gp[]._armed = False
             if gp[]._tok_a.stop_possible():
                 gp[]._tok_a.unregister_callback(
                     Pointer(to=gp[]._node_a).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 )
             if gp[]._tok_b.stop_possible():
                 gp[]._tok_b.unregister_callback(
                     Pointer(to=gp[]._node_b).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 )
         inlined_assembly[
@@ -481,7 +539,7 @@ struct _DecompStreamTaskBox(Deinitable, not Movable):
 
 
 def _on_decomp_done_node(
-    node_ptr: MutPointer[WaitNode, MutUntrackedOrigin],
+    node_ptr: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
 ):
     _ = worker
@@ -624,7 +682,7 @@ def _finish_stacked(
 
 
 def _decompress_stream_producer(
-    mut aio: AnyIo, raw_arg: MutOpaquePointer[MutUntrackedOrigin]
+    mut aio: AnyIo, raw_arg: MutOpaquePointer[MutUnsafeUntrackedOrigin]
 ):
     var box = raw_arg.unsafe_bitcast[_DecompStreamTaskBox]()
     var sender = box[].sender.unsafe_ptr().unsafe_take_pointee()
@@ -929,12 +987,19 @@ struct DecompressionClientService[S: Service](
         limits: DecompressionLimits,
         var accept_header: Bytes,
         channel_capacity: Int = 8,
+        max_pooled_decoders_per_codec: Int = _DECODER_POOL_MAX_PER_CODEC,
+        max_pooled_brotli_decoders: Int = _BROTLI_DECODER_POOL_MAX,
+        brotli_decoder_arena_bytes: Int = BROTLI_DEFAULT_DEC_ARENA_BYTES,
     ):
         self._inner = inner^
         self._limits = limits
         self._accept_header = accept_header^
         self._channel_capacity = channel_capacity if channel_capacity > 0 else 8
-        self._tracker = _DecompStreamTracker()
+        self._tracker = _DecompStreamTracker(
+            max_pool_per_codec=max_pooled_decoders_per_codec,
+            max_brotli_pool=max_pooled_brotli_decoders,
+            brotli_arena_bytes=brotli_decoder_arena_bytes,
+        )
 
     def __init__(out self, *, copy: Self) where conforms_to(Self.S, Copyable):
         self._inner = rebind_var[Self.S](
@@ -956,6 +1021,12 @@ struct DecompressionClientService[S: Service](
     @inline(.always)
     def inner_mut(mut self) -> ref[self] Self.S:
         return self._inner
+
+    @inline(.always)
+    def pooled_decoder_count(self, encoding: ContentEncoding) -> Int:
+        """Returns the number of cached decoders currently pooled for `encoding`.
+        """
+        return self._tracker.pooled_count(encoding)
 
     def wait_streams[I: Io](mut self, mut io: I):
         """Cancels and drains any active streaming response decompression fibers.
@@ -1057,11 +1128,15 @@ struct DecompressionClientService[S: Service](
         var box_ptr = box_alloc^.unsafe_leak()
         var s_holder = MaybeUninit[BodySender](tx^)
         var i_holder = MaybeUninit[BodyStream](in_stream^)
-        var sp = s_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var ip = i_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var sp = s_holder.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var ip = i_holder.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var layers_holder = MaybeUninit[List[ContentEncoding]](layers^)
         var lp = layers_holder.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var limits = self._limits
         var tr_copy = self._tracker.copy()
@@ -1090,7 +1165,7 @@ struct DecompressionClientService[S: Service](
 
         box_ptr[].done_node.reset(resume_fn=_on_decomp_done_node)
         var dn_ptr = Pointer(to=box_ptr[].done_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._tracker.begin_producer()
 
@@ -1198,6 +1273,9 @@ struct DecompressionClientLayer(
     var accept_gzip: Bool
     var accept_deflate: Bool
     var channel_capacity: Int
+    var max_pooled_decoders_per_codec: Int
+    var max_pooled_brotli_decoders: Int
+    var brotli_decoder_arena_bytes: Int
 
     def __init__(out self):
         self.limits = DecompressionLimits()
@@ -1206,6 +1284,9 @@ struct DecompressionClientLayer(
         self.accept_gzip = True
         self.accept_deflate = True
         self.channel_capacity = 8
+        self.max_pooled_decoders_per_codec = _DECODER_POOL_MAX_PER_CODEC
+        self.max_pooled_brotli_decoders = _BROTLI_DECODER_POOL_MAX
+        self.brotli_decoder_arena_bytes = BROTLI_DEFAULT_DEC_ARENA_BYTES
 
     def __init__(
         out self,
@@ -1216,6 +1297,9 @@ struct DecompressionClientLayer(
         accept_gzip: Bool = True,
         accept_deflate: Bool = True,
         channel_capacity: Int = 8,
+        max_pooled_decoders_per_codec: Int = _DECODER_POOL_MAX_PER_CODEC,
+        max_pooled_brotli_decoders: Int = _BROTLI_DECODER_POOL_MAX,
+        brotli_decoder_arena_bytes: Int = BROTLI_DEFAULT_DEC_ARENA_BYTES,
     ):
         self.limits = limits
         self.accept_zstd = accept_zstd
@@ -1223,6 +1307,17 @@ struct DecompressionClientLayer(
         self.accept_gzip = accept_gzip
         self.accept_deflate = accept_deflate
         self.channel_capacity = channel_capacity if channel_capacity > 0 else 8
+        self.max_pooled_decoders_per_codec = (
+            max_pooled_decoders_per_codec if max_pooled_decoders_per_codec
+            >= 0 else 0
+        )
+        self.max_pooled_brotli_decoders = (
+            max_pooled_brotli_decoders if max_pooled_brotli_decoders >= 0 else 0
+        )
+        self.brotli_decoder_arena_bytes = (
+            brotli_decoder_arena_bytes if brotli_decoder_arena_bytes
+            > 0 else BROTLI_DEFAULT_DEC_ARENA_BYTES
+        )
 
     def layer[
         S: Service
@@ -1240,4 +1335,7 @@ struct DecompressionClientLayer(
             self.limits,
             accept_hdr^,
             self.channel_capacity,
+            self.max_pooled_decoders_per_codec,
+            self.max_pooled_brotli_decoders,
+            self.brotli_decoder_arena_bytes,
         )

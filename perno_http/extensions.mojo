@@ -15,7 +15,7 @@ from std.reflection import reflect
 from perno.spi import Send
 
 
-comptime _DropFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+comptime _DropFn = def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None
 
 
 def _fnv1a_64(s: StaticString) -> UInt64:
@@ -30,7 +30,7 @@ def _fnv1a_64(s: StaticString) -> UInt64:
 
 def _typed_drop[
     T: Movable & Deinitable
-](raw: MutOpaquePointer[MutUntrackedOrigin]):
+](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var typed = raw.unsafe_bitcast[T]()
     _ = typed.unsafe_take_pointee()
     dealloc(
@@ -45,7 +45,7 @@ def _typed_drop[
 struct _ExtEntry(Copyable, Movable):
     var hash: UInt64
     var name: StaticString
-    var ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var drop_fn: _DropFn
 
 
@@ -84,7 +84,7 @@ struct _ExtensionsUpgradeCapture(Deinitable, Movable):
     was sent to and dropped on another thread).
     """
 
-    var _box: Optional[MutPointer[_ExtensionsBox, MutUntrackedOrigin]]
+    var _box: Optional[MutPointer[_ExtensionsBox, MutUnsafeUntrackedOrigin]]
 
     @inline(.always)
     def __init__(out self):
@@ -95,7 +95,7 @@ struct _ExtensionsUpgradeCapture(Deinitable, Movable):
     def __init__(
         out self,
         *,
-        _box: Optional[MutPointer[_ExtensionsBox, MutUntrackedOrigin]],
+        _box: Optional[MutPointer[_ExtensionsBox, MutUnsafeUntrackedOrigin]],
     ):
         self._box = _box
 
@@ -145,7 +145,7 @@ struct Extensions(Defaultable, Deinitable, Movable, Send):
     across modules and LLVM identical-code folding (ICF).
     """
 
-    var _box: Optional[MutPointer[_ExtensionsBox, MutUntrackedOrigin]]
+    var _box: Optional[MutPointer[_ExtensionsBox, MutUnsafeUntrackedOrigin]]
 
     @inline(.always)
     def __init__(out self):
@@ -156,7 +156,7 @@ struct Extensions(Defaultable, Deinitable, Movable, Send):
     def __init__(
         out self,
         *,
-        _box: Optional[MutPointer[_ExtensionsBox, MutUntrackedOrigin]],
+        _box: Optional[MutPointer[_ExtensionsBox, MutUnsafeUntrackedOrigin]],
     ):
         self._box = _box
 
@@ -199,7 +199,9 @@ struct Extensions(Defaultable, Deinitable, Movable, Send):
             return len(box_ptr[].entries)
         return 0
 
-    def _ensure_box(mut self) -> MutPointer[_ExtensionsBox, MutUntrackedOrigin]:
+    def _ensure_box(
+        mut self,
+    ) -> MutPointer[_ExtensionsBox, MutUnsafeUntrackedOrigin]:
         if case .some(box_ptr) = self._box:
             return box_ptr
         var a = alloc(Layout[_ExtensionsBox].single())
@@ -212,7 +214,7 @@ struct Extensions(Defaultable, Deinitable, Movable, Send):
     @inline(.always)
     def _find_idx[
         T: AnyType
-    ](box_ptr: MutPointer[_ExtensionsBox, MutUntrackedOrigin]) -> Int:
+    ](box_ptr: MutPointer[_ExtensionsBox, MutUnsafeUntrackedOrigin]) -> Int:
         comptime key_name: StaticString = reflect[T].name()
         comptime key_hash: UInt64 = _fnv1a_64(key_name)
         ref entries = box_ptr[].entries

@@ -42,9 +42,17 @@ WRK_VER="$( (wrk --version 2>&1 || true) | head -n 1 )"
 OHA_VER="$( (oha --version 2>&1 || true) | head -n 1 )"
 H2LOAD_VER="$( (h2load --version 2>&1 || true) | head -n 1 )"
 
+HAS_WRK=0
+HAS_OHA=0
+HAS_H2LOAD=0
+command -v wrk >/dev/null 2>&1 && HAS_WRK=1
+command -v oha >/dev/null 2>&1 && HAS_OHA=1
+command -v h2load >/dev/null 2>&1 && HAS_H2LOAD=1
+
 echo "=== Perno-HTTP Benchmark Suite ($SUBCMD) ==="
 echo "Host: $HW_MODEL | $OS_DETAIL | P-cores=$P_CORES (multi=$MULTI_CORES)"
 echo "Mojo: $MOJO_VER | Rust: $RUST_VER | Go: $GO_VER | OpenSSL: $OSSL_VER"
+echo "Tools: wrk=[$WRK_VER] | oha=[$OHA_VER] | h2load=[$H2LOAD_VER]"
 
 generate_certs() {
   if [ -f "$CERT_DIR/leaf.crt" ] && [ -f "$CERT_DIR/leaf.key" ] && [ -f "$CERT_DIR/ca.crt" ]; then
@@ -169,13 +177,21 @@ run_wrk_bench() {
   local url="$2"
   local conns="$3"
   local script_arg="${4:-}"
-  # Warmup 1s, measure 4s
-  if [ -n "$script_arg" ]; then
-    wrk -t 2 -c "$conns" -d 1s -s "$script_arg" "$url" >/dev/null 2>&1 || true
-    wrk -t 2 -c "$conns" -d 4s --latency -s "$script_arg" "$url" | tee "$LOG_DIR/${label}.log"
+  # Warmup 1s, measure 4s. Fall back to `oha` on macOS/hosts without `wrk`
+  # for non-Lua-scripted benchmarks.
+  if [ "$HAS_WRK" -eq 1 ]; then
+    if [ -n "$script_arg" ]; then
+      wrk -t 2 -c "$conns" -d 1s -s "$script_arg" "$url" >/dev/null 2>&1 || true
+      wrk -t 2 -c "$conns" -d 4s --latency -s "$script_arg" "$url" | tee "$LOG_DIR/${label}.log"
+    else
+      wrk -t 2 -c "$conns" -d 1s "$url" >/dev/null 2>&1 || true
+      wrk -t 2 -c "$conns" -d 4s --latency "$url" | tee "$LOG_DIR/${label}.log"
+    fi
+  elif [ "$HAS_OHA" -eq 1 ] && [ -z "$script_arg" ]; then
+    echo "INFO: 'wrk' not found; falling back to 'oha' for ${label}"
+    run_oha_bench "$label" "$url" "$conns" "--http-version 1.1"
   else
-    wrk -t 2 -c "$conns" -d 1s "$url" >/dev/null 2>&1 || true
-    wrk -t 2 -c "$conns" -d 4s --latency "$url" | tee "$LOG_DIR/${label}.log"
+    echo "WARN: skipping ${label} ('wrk' unavailable${script_arg:+ and Lua pipeline script requires wrk})" >&2
   fi
 }
 
@@ -346,12 +362,16 @@ def parse_parsers():
     return rows
 
 def parse_wrk(path):
-    if not os.path.exists(path):
-        return None
-    txt = open(path).read()
-    m_rps = re.search(r"Requests/sec:\s+([0-9.]+)", txt)
-    m_lat = re.search(r"Latency\s+([0-9.]+[a-z]+)", txt)
-    return (float(m_rps.group(1)) if m_rps else 0.0, m_lat.group(1) if m_lat else "n/a")
+    if os.path.exists(path):
+        txt = open(path).read()
+        m_rps = re.search(r"Requests/sec:\s+([0-9.]+)", txt)
+        m_lat = re.search(r"Latency\s+([0-9.]+[a-z]+)", txt)
+        return (float(m_rps.group(1)) if m_rps else 0.0, m_lat.group(1) if m_lat else "n/a")
+    oha_json = path[:-4] + ".json" if path.endswith(".log") else path + ".json"
+    oha_res = parse_oha_json(oha_json)
+    if oha_res:
+        return (oha_res[0], f"{oha_res[1]:.2f}ms")
+    return None
 
 def parse_oha_json(path):
     if not os.path.exists(path):

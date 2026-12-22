@@ -990,7 +990,7 @@ struct H1Parser(Defaultable, Deinitable, Movable):
         var base = batch.unsafe_ptr()
 
         # 1. Start-line
-        var rem0 = Span[UInt8, ImmUntrackedOrigin](
+        var rem0 = Span[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_ptr=base, length=head_len
         )
         var start_info = _find_line_end(
@@ -1088,7 +1088,7 @@ struct H1Parser(Defaultable, Deinitable, Movable):
 
         # 2. Headers
         while pos < head_len:
-            var rem = Span[UInt8, ImmUntrackedOrigin](
+            var rem = Span[UInt8, ImmUnsafeUntrackedOrigin](
                 unsafe_ptr=base.unsafe_offset(pos), length=head_len - pos
             )
             var rem_hdr_budget = (

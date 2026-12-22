@@ -19,6 +19,8 @@ from std.testing import TestSuite, assert_equal, assert_true
 from perno import (
     Duration,
     FiberIo,
+    IoGroup,
+    Runtime,
     RuntimeConfig,
     SockAddr,
     StopSource,
@@ -27,9 +29,8 @@ from perno import (
     TcpStream,
 )
 from perno.bytes import Bytes
-from perno.io.traits import Io, IoGroup
 from perno.sched import RuntimeApp
-from perno.spi import Proactor, Runtime, with_default_runtime
+from perno.spi import Io, Proactor, with_default_runtime
 from perno_tls import (
     CertKeyPair,
     MaybeTlsStream,
@@ -97,22 +98,23 @@ def _zero_alloc_handler(var req: Request) -> Response:
 
 
 struct _AllocSrvArg(Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var listener: TcpListener
     var svc: MutPointer[
-        type_of(http_service_fn(_zero_alloc_handler)), MutUntrackedOrigin
+        type_of(http_service_fn(_zero_alloc_handler)), MutUnsafeUntrackedOrigin
     ]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var listener: TcpListener,
         svc: MutPointer[
-            type_of(http_service_fn(_zero_alloc_handler)), MutUntrackedOrigin
+            type_of(http_service_fn(_zero_alloc_handler)),
+            MutUnsafeUntrackedOrigin,
         ],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -143,12 +145,12 @@ def _alloc_srv_entry[
 
 
 struct _H2BatchArg(Copyable, Deinitable, Movable):
-    var client: MutPointer[HttpClient, MutUntrackedOrigin]
+    var client: MutPointer[HttpClient, MutUnsafeUntrackedOrigin]
     var uri: Uri
 
     def __init__(
         out self,
-        client: MutPointer[HttpClient, MutUntrackedOrigin],
+        client: MutPointer[HttpClient, MutUnsafeUntrackedOrigin],
         uri: Uri,
     ):
         self.client = client
@@ -222,7 +224,7 @@ def test_alloc_spy_probe_interception() raises:
     spy.reset()
     for _ in range(16):
         var raw40 = external_call[
-            "malloc", Optional[MutOpaquePointer[MutUntrackedOrigin]]
+            "malloc", Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
         ](c_size_t(40))
         keep(raw40)
         if case .some(p) = raw40:
@@ -237,7 +239,7 @@ def _run_plain_h1_keepalive[
     P: Proactor
 ](
     mut rt: Runtime[P],
-    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+    spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin],
 ) raises -> Bool:
     def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
         var srv = HttpServer(ServerConfig())
@@ -249,9 +251,15 @@ def _run_plain_h1_keepalive[
         var tok = stop_src.token()
         var grp = IoGroup.for_io(io)
 
-        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
-        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
-        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         grp.spawn(
             io,
@@ -319,7 +327,7 @@ def _run_plain_h1_pipelined[
     P: Proactor
 ](
     mut rt: Runtime[P],
-    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+    spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin],
 ) raises -> Bool:
     def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
         var srv = HttpServer(ServerConfig())
@@ -331,9 +339,15 @@ def _run_plain_h1_pipelined[
         var tok = stop_src.token()
         var grp = IoGroup.for_io(io)
 
-        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
-        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
-        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         grp.spawn(
             io,
@@ -421,7 +435,7 @@ def _run_plain_h2c_multiplexed[
     P: Proactor
 ](
     mut rt: Runtime[P],
-    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+    spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin],
 ) raises -> Bool:
     def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
         var srv = HttpServer(ServerConfig())
@@ -433,9 +447,15 @@ def _run_plain_h2c_multiplexed[
         var tok = stop_src.token()
         var grp = IoGroup.for_io(io)
 
-        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
-        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
-        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         grp.spawn(
             io,
@@ -450,11 +470,11 @@ def _run_plain_h2c_multiplexed[
         with cli^.closing(io) as c:
             var url_str = String("http://127.0.0.1:", addr.port(), "/h2c")
             var uri = Uri.parse(Bytes.copy_from(url_str.as_bytes()))
-            var c_ptr = c._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            var c_ptr = c._ptr.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
             def _batch_4(
                 mut io3: FiberIo[P],
-                cptr: MutPointer[HttpClient, MutUntrackedOrigin],
+                cptr: MutPointer[HttpClient, MutUnsafeUntrackedOrigin],
                 ref u: Uri,
             ) raises:
                 var cgrp = IoGroup.for_io(io3)
@@ -504,7 +524,7 @@ def _run_tls_h1[
     P: Proactor
 ](
     mut rt: Runtime[P],
-    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+    spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin],
 ) raises -> Bool:
     def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
         var acc = _make_tls_acceptor("http/1.1")
@@ -518,9 +538,15 @@ def _run_tls_h1[
         var tok = stop_src.token()
         var grp = IoGroup.for_io(io)
 
-        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
-        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
-        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         grp.spawn(
             io,
@@ -589,7 +615,7 @@ def _run_tls_h2[
     P: Proactor
 ](
     mut rt: Runtime[P],
-    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+    spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin],
 ) raises -> Bool:
     def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
         var acc = _make_tls_acceptor("h2")
@@ -603,9 +629,15 @@ def _run_tls_h2[
         var tok = stop_src.token()
         var grp = IoGroup.for_io(io)
 
-        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
-        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
-        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         grp.spawn(
             io,
@@ -624,11 +656,11 @@ def _run_tls_h2[
         with cli^.closing(io) as c:
             var url_ip = String("https://127.0.0.1:", addr.port(), "/tlsh2")
             var uri = Uri.parse(Bytes.copy_from(url_ip.as_bytes()))
-            var c_ptr = c._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+            var c_ptr = c._ptr.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
             def _batch_4(
                 mut io3: FiberIo[P],
-                cptr: MutPointer[HttpClient, MutUntrackedOrigin],
+                cptr: MutPointer[HttpClient, MutUnsafeUntrackedOrigin],
                 ref u: Uri,
             ) raises:
                 var cgrp = IoGroup.for_io(io3)
@@ -684,7 +716,7 @@ def _run_upgraded_io_split_and_h1_batch_parse[
     P: Proactor
 ](
     mut rt: Runtime[P],
-    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+    spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin],
 ) raises -> Bool:
     def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
         # 1. UpgradedIo.into_split(io) + read_with/write_with + reunite() == 0 allocs
@@ -861,7 +893,7 @@ def _run_h1_connection_upgrade_non_upgrade_200[
     P: Proactor
 ](
     mut rt: Runtime[P],
-    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+    spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin],
     use_custom_handler: Bool,
 ) raises -> Bool:
     def _entry(
@@ -876,9 +908,15 @@ def _run_h1_connection_upgrade_non_upgrade_200[
         var tok = stop_src.token()
         var grp = IoGroup.for_io(io)
 
-        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
-        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
-        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         if use_custom_handler:
             grp.spawn(
@@ -972,15 +1010,274 @@ def _run_h1_connection_upgrade_non_upgrade_200[
     return rt.run_fiber(_entry)
 
 
+def _no_ci_zero_alloc_handler(var req: Request) -> Response:
+    var ci_is_none = not Bool(req.connection_info)
+    _ = req^
+    return Response(
+        status=StatusCode.OK if ci_is_none else StatusCode.BAD_REQUEST,
+        body=Body.from_static("ok"),
+    )
+
+
+def _no_tls_ci_zero_alloc_handler(var req: Request) -> Response:
+    var ok = False
+    if case .some(ref ci) = req.connection_info:
+        ok = ci.is_tls() and (not Bool(ci.tls()))
+    _ = req^
+    return Response(
+        status=StatusCode.OK if ok else StatusCode.BAD_REQUEST,
+        body=Body.from_static("ok"),
+    )
+
+
+struct _NoCiSrvArg(Deinitable, Movable):
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
+    var listener: TcpListener
+    var svc: MutPointer[
+        type_of(http_service_fn(_no_ci_zero_alloc_handler)),
+        MutUnsafeUntrackedOrigin,
+    ]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
+    var tok: StopToken
+
+    def __init__(
+        out self,
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
+        var listener: TcpListener,
+        svc: MutPointer[
+            type_of(http_service_fn(_no_ci_zero_alloc_handler)),
+            MutUnsafeUntrackedOrigin,
+        ],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
+        tok: StopToken,
+    ):
+        self.srv = srv
+        self.listener = listener^
+        self.svc = svc
+        self.dc = dc
+        self.tok = tok.copy()
+
+    def into_listener(deinit self) -> TcpListener:
+        return self.listener^
+
+
+def _no_ci_srv_entry[
+    P: Proactor
+](mut io: FiberIo[P], var a: _NoCiSrvArg) raises:
+    var srvp = a.srv
+    var svcp = a.svc
+    var dcp = a.dc
+    var tok = a.tok.copy()
+    srvp[].serve_listener(
+        io,
+        a^.into_listener(),
+        svcp[],
+        dcp[],
+        tok,
+        usable_stack_bytes=256 * 1024,
+    )
+
+
+struct _NoTlsCiSrvArg(Deinitable, Movable):
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
+    var listener: TcpListener
+    var svc: MutPointer[
+        type_of(http_service_fn(_no_tls_ci_zero_alloc_handler)),
+        MutUnsafeUntrackedOrigin,
+    ]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
+    var tok: StopToken
+
+    def __init__(
+        out self,
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
+        var listener: TcpListener,
+        svc: MutPointer[
+            type_of(http_service_fn(_no_tls_ci_zero_alloc_handler)),
+            MutUnsafeUntrackedOrigin,
+        ],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
+        tok: StopToken,
+    ):
+        self.srv = srv
+        self.listener = listener^
+        self.svc = svc
+        self.dc = dc
+        self.tok = tok.copy()
+
+    def into_listener(deinit self) -> TcpListener:
+        return self.listener^
+
+
+def _no_tls_ci_srv_entry[
+    P: Proactor
+](mut io: FiberIo[P], var a: _NoTlsCiSrvArg) raises:
+    var srvp = a.srv
+    var svcp = a.svc
+    var dcp = a.dc
+    var tok = a.tok.copy()
+    srvp[].serve_listener(
+        io,
+        a^.into_listener(),
+        svcp[],
+        dcp[],
+        tok,
+        usable_stack_bytes=256 * 1024,
+    )
+
+
+def _run_capture_ci_disabled_zero_alloc[
+    P: Proactor
+](
+    mut rt: Runtime[P],
+    spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin],
+    use_tls: Bool,
+) raises -> Bool:
+    def _entry(mut io: FiberIo[P]) raises {var spy_ptr, use_tls} -> Bool:
+        if not use_tls:
+            var cfg = ServerConfig(capture_connection_info=False)
+            var srv = HttpServer(cfg^)
+            var svc = http_service_fn(_no_ci_zero_alloc_handler)
+            var dc = DateCache()
+            var listener = TcpListener.bind(io, SockAddr.loopback(0))
+            var addr = listener.local_addr()
+            var stop_src = StopSource()
+            var tok = stop_src.token()
+            var grp = IoGroup.for_io(io)
+            grp.spawn(
+                io,
+                _NoCiSrvArg(
+                    Pointer(to=srv).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
+                    listener^,
+                    Pointer(to=svc).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
+                    Pointer(to=dc).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
+                    tok,
+                ),
+                _no_ci_srv_entry[P],
+                usable_stack_bytes=256 * 1024,
+            )
+            var cli = ClientBuilder().no_tls().http1_only().build_local(io)
+            with cli^.closing(io) as c:
+                var url_str = String("http://127.0.0.1:", addr.port(), "/noci")
+                var uri = Uri.parse(Bytes.copy_from(url_str.as_bytes()))
+                for _ in range(_WARMUP_ROUNDS):
+                    var resp = c.send(
+                        io, Request(method=Method.GET, uri=uri.copy())
+                    )
+                    assert_equal(resp.status, StatusCode.OK)
+                    _ = resp.take_body().collect(io)
+                    _ = resp^
+
+                if spy_ptr[].active:
+                    spy_ptr[].reset()
+                for _ in range(_MEASURED_ROUNDS):
+                    var resp = c.send(
+                        io, Request(method=Method.GET, uri=uri.copy())
+                    )
+                    assert_equal(resp.status, StatusCode.OK)
+                    _ = resp.take_body().collect(io)
+                    _ = resp^
+
+                if spy_ptr[].active:
+                    assert_equal(
+                        spy_ptr[].count(),
+                        UInt64(0),
+                        (
+                            "H1 keep-alive with capture_connection_info=False"
+                            " must hit 0 allocs"
+                        ),
+                    )
+            _ = stop_src.request_stop(io.worker())
+            _ = grp^.wait_all(io)
+            _ = srv^
+            _ = svc^
+            _ = dc^
+            return True
+
+        var cfg = ServerConfig(
+            capture_connection_info=True,
+            capture_tls_connection_info=False,
+        )
+        cfg.tls_acceptor = Optional(_make_tls_acceptor("http/1.1"))
+        var srv = HttpServer(cfg^)
+        var svc = http_service_fn(_no_tls_ci_zero_alloc_handler)
+        var dc = DateCache()
+        var listener = TcpListener.bind(io, SockAddr.loopback(0))
+        var addr = listener.local_addr()
+        var stop_src = StopSource()
+        var tok = stop_src.token()
+        var grp = IoGroup.for_io(io)
+        grp.spawn(
+            io,
+            _NoTlsCiSrvArg(
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                listener^,
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                tok,
+            ),
+            _no_tls_ci_srv_entry[P],
+            usable_stack_bytes=256 * 1024,
+        )
+        var tc = _make_tls_connector("http/1.1")
+        var cli = (
+            ClientBuilder().tls_connector(tc^).http1_only().build_local(io)
+        )
+        with cli^.closing(io) as c:
+            var url_str = String("https://localhost:", addr.port(), "/notlsci")
+            var uri = Uri.parse(Bytes.copy_from(url_str.as_bytes()))
+            for _ in range(_WARMUP_ROUNDS):
+                var resp = c.send(
+                    io, Request(method=Method.GET, uri=uri.copy())
+                )
+                assert_equal(resp.status, StatusCode.OK)
+                _ = resp.take_body().collect(io)
+                _ = resp^
+
+            if spy_ptr[].active:
+                spy_ptr[].reset()
+            for _ in range(_MEASURED_ROUNDS):
+                var resp = c.send(
+                    io, Request(method=Method.GET, uri=uri.copy())
+                )
+                assert_equal(resp.status, StatusCode.OK)
+                _ = resp.take_body().collect(io)
+                _ = resp^
+
+            if spy_ptr[].active:
+                assert_equal(
+                    spy_ptr[].non_wpacket_count(),
+                    UInt64(0),
+                    (
+                        "TLS 1.3 H1 with capture_tls_connection_info=False"
+                        " must hit 0 non-WPACKET allocs"
+                    ),
+                )
+        _ = stop_src.request_stop(io.worker())
+        _ = grp^.wait_all(io)
+        _ = srv^
+        _ = svc^
+        _ = dc^
+        return True
+
+    return rt.run_fiber(_entry)
+
+
 struct _HttpAllocSpyApp(RuntimeApp):
     comptime Result = Bool
     var mode: Int
-    var spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin]
+    var spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         mode: Int,
-        spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+        spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin],
     ):
         self.mode = mode
         self.spy_ptr = spy_ptr
@@ -1004,14 +1301,22 @@ struct _HttpAllocSpyApp(RuntimeApp):
             return _run_h1_connection_upgrade_non_upgrade_200[P](
                 rt, self.spy_ptr, use_custom_handler=False
             )
-        return _run_h1_connection_upgrade_non_upgrade_200[P](
-            rt, self.spy_ptr, use_custom_handler=True
+        elif self.mode == 7:
+            return _run_h1_connection_upgrade_non_upgrade_200[P](
+                rt, self.spy_ptr, use_custom_handler=True
+            )
+        elif self.mode == 8:
+            return _run_capture_ci_disabled_zero_alloc[P](
+                rt, self.spy_ptr, use_tls=False
+            )
+        return _run_capture_ci_disabled_zero_alloc[P](
+            rt, self.spy_ptr, use_tls=True
         )
 
 
 def test_alloc_spy_plain_h1_keepalive() raises:
     var spy = AllocSpy()
-    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var app = _HttpAllocSpyApp(0, spy_ptr)
     assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = spy
@@ -1019,7 +1324,7 @@ def test_alloc_spy_plain_h1_keepalive() raises:
 
 def test_alloc_spy_plain_h1_pipelined() raises:
     var spy = AllocSpy()
-    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var app = _HttpAllocSpyApp(1, spy_ptr)
     assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = spy
@@ -1027,7 +1332,7 @@ def test_alloc_spy_plain_h1_pipelined() raises:
 
 def test_alloc_spy_plain_h2c_multiplexed() raises:
     var spy = AllocSpy()
-    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var app = _HttpAllocSpyApp(2, spy_ptr)
     assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = spy
@@ -1035,7 +1340,7 @@ def test_alloc_spy_plain_h2c_multiplexed() raises:
 
 def test_alloc_spy_tls13_h1() raises:
     var spy = AllocSpy()
-    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var app = _HttpAllocSpyApp(3, spy_ptr)
     assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = spy
@@ -1043,7 +1348,7 @@ def test_alloc_spy_tls13_h1() raises:
 
 def test_alloc_spy_tls13_h2() raises:
     var spy = AllocSpy()
-    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var app = _HttpAllocSpyApp(4, spy_ptr)
     assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = spy
@@ -1051,7 +1356,7 @@ def test_alloc_spy_tls13_h2() raises:
 
 def test_alloc_spy_upgraded_io_into_split_and_h1_batch_parse() raises:
     var spy = AllocSpy()
-    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var app = _HttpAllocSpyApp(5, spy_ptr)
     assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = spy
@@ -1059,11 +1364,21 @@ def test_alloc_spy_upgraded_io_into_split_and_h1_batch_parse() raises:
 
 def test_alloc_spy_h1_connection_upgrade_non_upgrade_200() raises:
     var spy = AllocSpy()
-    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var app_noop = _HttpAllocSpyApp(6, spy_ptr)
     assert_true(with_default_runtime(app_noop, RuntimeConfig(num_p_shards=1)))
     var app_custom = _HttpAllocSpyApp(7, spy_ptr)
     assert_true(with_default_runtime(app_custom, RuntimeConfig(num_p_shards=1)))
+    _ = spy
+
+
+def test_alloc_spy_capture_connection_info_disabled() raises:
+    var spy = AllocSpy()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var app_plain = _HttpAllocSpyApp(8, spy_ptr)
+    assert_true(with_default_runtime(app_plain, RuntimeConfig(num_p_shards=1)))
+    var app_tls = _HttpAllocSpyApp(9, spy_ptr)
+    assert_true(with_default_runtime(app_tls, RuntimeConfig(num_p_shards=1)))
     _ = spy
 
 

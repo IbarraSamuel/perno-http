@@ -475,7 +475,7 @@ struct _DialFlight(Deinitable, not Movable):
         self.notify = LocalNotify()
 
     @staticmethod
-    def allocate() -> MutPointer[Self, MutUntrackedOrigin]:
+    def allocate() -> MutPointer[Self, MutUnsafeUntrackedOrigin]:
         var a = alloc(Layout[Self].single())
         var ptr = a^.unsafe_leak()
 
@@ -490,7 +490,7 @@ struct _DialFlight(Deinitable, not Movable):
         self.refs += 1
 
     @staticmethod
-    def release_ptr(ptr: MutPointer[Self, MutUntrackedOrigin]):
+    def release_ptr(ptr: MutPointer[Self, MutUnsafeUntrackedOrigin]):
         ptr[].refs -= 1
         if ptr[].refs <= 0:
             ptr.unsafe_deinit_pointee()
@@ -509,20 +509,24 @@ struct _DialFlight(Deinitable, not Movable):
 
 struct _HostBucket(Deinitable, Movable):
     var key: PoolKey
-    var h1_idle: List[MutPointer[_H1ClientBox, MutUntrackedOrigin]]
-    var h2_active: List[MutPointer[_H2ClientCore, MutUntrackedOrigin]]
-    var dial_flight: Optional[MutPointer[_DialFlight, MutUntrackedOrigin]]
+    var h1_idle: List[MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin]]
+    var h2_active: List[MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]]
+    var dial_flight: Optional[MutPointer[_DialFlight, MutUnsafeUntrackedOrigin]]
 
     def __init__(out self, var key: PoolKey):
         self.key = key^
-        self.h1_idle = List[MutPointer[_H1ClientBox, MutUntrackedOrigin]]()
-        self.h2_active = List[MutPointer[_H2ClientCore, MutUntrackedOrigin]]()
+        self.h1_idle = List[
+            MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin]
+        ]()
+        self.h2_active = List[
+            MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]
+        ]()
         self.dial_flight = None
 
 
 def _pool_h1_return_cb(
-    pool_ctx: MutOpaquePointer[MutUntrackedOrigin],
-    box_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    pool_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    box_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var pool = pool_ctx.unsafe_bitcast[_ClientPoolBox]()
     var box = box_opaque.unsafe_bitcast[_H1ClientBox]()
@@ -542,8 +546,8 @@ def _pool_h1_return_cb(
 
 
 def _pool_h1_evict_cb(
-    pool_ctx: MutOpaquePointer[MutUntrackedOrigin],
-    box_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    pool_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    box_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var pool = pool_ctx.unsafe_bitcast[_ClientPoolBox]()
     var box = box_opaque.unsafe_bitcast[_H1ClientBox]()
@@ -556,8 +560,8 @@ def _pool_h1_evict_cb(
 
 
 def _pool_h2_goaway_cb(
-    pool_ctx: MutOpaquePointer[MutUntrackedOrigin],
-    core_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    pool_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    core_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var pool = pool_ctx.unsafe_bitcast[_ClientPoolBox]()
     var core = core_opaque.unsafe_bitcast[_H2ClientCore]()
@@ -628,8 +632,10 @@ struct _ClientPoolBox(Deinitable, not Movable):
     var buckets: List[_HostBucket]
     var _slot_buckets: List[Int]
     var _last_full_reap_ns: UInt64
-    var h2_draining: List[MutPointer[_H2ClientCore, MutUntrackedOrigin]]
-    var pending_h1_evict: List[MutPointer[_H1ClientBox, MutUntrackedOrigin]]
+    var h2_draining: List[MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]]
+    var pending_h1_evict: List[
+        MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin]
+    ]
     var total_conns: Int
     var refs: Int
     var closed: Bool
@@ -655,9 +661,11 @@ struct _ClientPoolBox(Deinitable, not Movable):
         for _ in range(32):
             self._slot_buckets.append(-1)
         self._last_full_reap_ns = 0
-        self.h2_draining = List[MutPointer[_H2ClientCore, MutUntrackedOrigin]]()
+        self.h2_draining = List[
+            MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]
+        ]()
         self.pending_h1_evict = List[
-            MutPointer[_H1ClientBox, MutUntrackedOrigin]
+            MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin]
         ]()
         self.total_conns = 0
         self.refs = 1
@@ -668,7 +676,7 @@ struct _ClientPoolBox(Deinitable, not Movable):
         self.refs += 1
 
     @staticmethod
-    def release_ptr(ptr: MutPointer[Self, MutUntrackedOrigin]):
+    def release_ptr(ptr: MutPointer[Self, MutUnsafeUntrackedOrigin]):
         ptr[].refs -= 1
         if ptr[].refs <= 0:
             ptr.unsafe_deinit_pointee()
@@ -687,14 +695,14 @@ struct _ClientPoolBox(Deinitable, not Movable):
         var dns_resolver: Optional[AsyncDnsResolver],
         h2_settings: H2Config,
         h1_limits: H1Limits,
-    ) -> MutPointer[Self, MutUntrackedOrigin]:
+    ) -> MutPointer[Self, MutUnsafeUntrackedOrigin]:
         var a = alloc(Layout[Self].single())
         var ptr = a^.unsafe_leak()
         var tc_ptr = Pointer(to=tls_connector).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var dr_ptr = Pointer(to=dns_resolver).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         def _mk() {
@@ -828,7 +836,7 @@ struct _ClientPoolBox(Deinitable, not Movable):
 
     @inline(.always)
     def can_keep_h1_box(
-        self, box: MutPointer[_H1ClientBox, MutUntrackedOrigin]
+        self, box: MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin]
     ) -> Bool:
         return (
             not self.closed
@@ -847,7 +855,7 @@ struct _ClientPoolBox(Deinitable, not Movable):
     def push_h1_idle(
         mut self,
         bucket_idx: Int,
-        box: MutPointer[_H1ClientBox, MutUntrackedOrigin],
+        box: MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin],
     ):
         var max_idle = self.pool_config.max_idle_per_host
         if max_idle <= 0:
@@ -864,7 +872,7 @@ struct _ClientPoolBox(Deinitable, not Movable):
         idle.append(box)
 
     def evict_h2_to_draining(
-        mut self, core: MutPointer[_H2ClientCore, MutUntrackedOrigin]
+        mut self, core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]
     ):
         for b in range(len(self.buckets)):
             ref act = self.buckets[b].h2_active
@@ -902,7 +910,11 @@ struct _ClientPoolBox(Deinitable, not Movable):
 
     def _close_h1_box[
         I: Io
-    ](mut self, mut io: I, box: MutPointer[_H1ClientBox, MutUntrackedOrigin]):
+    ](
+        mut self,
+        mut io: I,
+        box: MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin],
+    ):
         var had_pool_ref = Bool(box[].on_pool_return_fn) or Bool(
             box[].on_pool_evict_fn
         )
@@ -917,7 +929,11 @@ struct _ClientPoolBox(Deinitable, not Movable):
 
     def _close_h2_core[
         I: Io
-    ](mut self, mut io: I, core: MutPointer[_H2ClientCore, MutUntrackedOrigin]):
+    ](
+        mut self,
+        mut io: I,
+        core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin],
+    ):
         core[].on_goaway_fn = None
         var conn = H2ClientConn(_core=core)
         conn^.close(io)
@@ -1109,7 +1125,7 @@ struct _ClientPoolBox(Deinitable, not Movable):
     def pop_healthy_h1[
         I: Io
     ](mut self, mut io: I, bucket_idx: Int) -> Optional[
-        MutPointer[_H1ClientBox, MutUntrackedOrigin]
+        MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin]
     ]:
         var now_ns = io.io_now_ns()
         while len(self.buckets[bucket_idx].h1_idle) > 0:
@@ -1127,7 +1143,7 @@ struct _ClientPoolBox(Deinitable, not Movable):
 
     def find_usable_h2(
         self, bucket_idx: Int, now_ns: UInt64
-    ) -> Optional[MutPointer[_H2ClientCore, MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]]:
         ref h2s = self.buckets[bucket_idx].h2_active
         for i in range(len(h2s)):
             var core = h2s[i]
@@ -1175,7 +1191,7 @@ struct ClientPool(
 ):
     """Shard-local lock-free HTTP/1.1 & HTTP/2 connection pool."""
 
-    var _box: MutPointer[_ClientPoolBox, MutUntrackedOrigin]
+    var _box: MutPointer[_ClientPoolBox, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
@@ -1223,7 +1239,7 @@ struct ClientPool(
         mut self,
         mut io: I,
         bucket_idx: Int,
-        box: MutPointer[_H1ClientBox, MutUntrackedOrigin],
+        box: MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin],
         var req: Request,
         is_reused: Bool,
         stop_token: StopToken,
@@ -1273,7 +1289,7 @@ struct ClientPool(
     ](
         mut self,
         mut io: I,
-        core: MutPointer[_H2ClientCore, MutUntrackedOrigin],
+        core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin],
         var req: Request,
         stop_token: StopToken,
     ) raises HttpError -> Response:

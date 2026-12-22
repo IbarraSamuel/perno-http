@@ -192,6 +192,7 @@ struct ServerConfig(Copyable, Defaultable, Deinitable, Movable, Send):
     var h2: H2SettingsConfig
     var header_read_timeout: Optional[Duration]
     var idle_keepalive_timeout: Optional[Duration]
+    var body_read_timeout: Optional[Duration]
     var body_drain_timeout: Optional[Duration]
     var tls_handshake_timeout: Optional[Duration]
     var graceful_shutdown_timeout: Duration
@@ -199,6 +200,8 @@ struct ServerConfig(Copyable, Defaultable, Deinitable, Movable, Send):
     var enable_h2: Bool
     var enable_h2c_prior_knowledge: Bool
     var inject_date_header: Bool
+    var capture_connection_info: Bool
+    var capture_tls_connection_info: Bool
     var backlog: Int32
     var reuse_port: Bool
     var max_connections_per_shard: Int
@@ -209,6 +212,7 @@ struct ServerConfig(Copyable, Defaultable, Deinitable, Movable, Send):
         self.h2 = H2SettingsConfig()
         self.header_read_timeout = Optional(Duration.secs(10))
         self.idle_keepalive_timeout = Optional(Duration.secs(60))
+        self.body_read_timeout = Optional(Duration.secs(30))
         self.body_drain_timeout = Optional(Duration.secs(5))
         self.tls_handshake_timeout = Optional(Duration.secs(10))
         self.graceful_shutdown_timeout = Duration.secs(5)
@@ -216,6 +220,8 @@ struct ServerConfig(Copyable, Defaultable, Deinitable, Movable, Send):
         self.enable_h2 = True
         self.enable_h2c_prior_knowledge = True
         self.inject_date_header = True
+        self.capture_connection_info = True
+        self.capture_tls_connection_info = True
         self.backlog = 1024
         self.reuse_port = True
         self.max_connections_per_shard = 0
@@ -230,6 +236,7 @@ struct ServerConfig(Copyable, Defaultable, Deinitable, Movable, Send):
         idle_keepalive_timeout: Optional[Duration] = Optional(
             Duration.secs(60)
         ),
+        body_read_timeout: Optional[Duration] = Optional(Duration.secs(30)),
         body_drain_timeout: Optional[Duration] = Optional(Duration.secs(5)),
         tls_handshake_timeout: Optional[Duration] = Optional(Duration.secs(10)),
         graceful_shutdown_timeout: Duration = Duration.secs(5),
@@ -237,6 +244,8 @@ struct ServerConfig(Copyable, Defaultable, Deinitable, Movable, Send):
         enable_h2: Bool = True,
         enable_h2c_prior_knowledge: Bool = True,
         inject_date_header: Bool = True,
+        capture_connection_info: Bool = True,
+        capture_tls_connection_info: Bool = True,
         backlog: Int32 = 1024,
         reuse_port: Bool = True,
         max_connections_per_shard: Int = 0,
@@ -246,6 +255,7 @@ struct ServerConfig(Copyable, Defaultable, Deinitable, Movable, Send):
         self.h2 = h2
         self.header_read_timeout = header_read_timeout
         self.idle_keepalive_timeout = idle_keepalive_timeout
+        self.body_read_timeout = body_read_timeout
         self.body_drain_timeout = body_drain_timeout
         self.tls_handshake_timeout = tls_handshake_timeout
         self.graceful_shutdown_timeout = graceful_shutdown_timeout
@@ -253,6 +263,8 @@ struct ServerConfig(Copyable, Defaultable, Deinitable, Movable, Send):
         self.enable_h2 = enable_h2
         self.enable_h2c_prior_knowledge = enable_h2c_prior_knowledge
         self.inject_date_header = inject_date_header
+        self.capture_connection_info = capture_connection_info
+        self.capture_tls_connection_info = capture_tls_connection_info
         self.backlog = backlog
         self.reuse_port = reuse_port
         self.max_connections_per_shard = max_connections_per_shard
@@ -263,6 +275,7 @@ struct ServerConfig(Copyable, Defaultable, Deinitable, Movable, Send):
         self.h2 = copy.h2
         self.header_read_timeout = copy.header_read_timeout
         self.idle_keepalive_timeout = copy.idle_keepalive_timeout
+        self.body_read_timeout = copy.body_read_timeout
         self.body_drain_timeout = copy.body_drain_timeout
         self.tls_handshake_timeout = copy.tls_handshake_timeout
         self.graceful_shutdown_timeout = copy.graceful_shutdown_timeout
@@ -270,6 +283,8 @@ struct ServerConfig(Copyable, Defaultable, Deinitable, Movable, Send):
         self.enable_h2 = copy.enable_h2
         self.enable_h2c_prior_knowledge = copy.enable_h2c_prior_knowledge
         self.inject_date_header = copy.inject_date_header
+        self.capture_connection_info = copy.capture_connection_info
+        self.capture_tls_connection_info = copy.capture_tls_connection_info
         self.backlog = copy.backlog
         self.reuse_port = copy.reuse_port
         self.max_connections_per_shard = copy.max_connections_per_shard

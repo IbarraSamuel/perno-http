@@ -39,16 +39,21 @@ from perno_compress.deflate import (
 from perno_compress.error import (
     CompressError,
     CompressErrorCode,
+    DecompressionBudget,
     DecompressionLimits,
     check_decompression_limits,
 )
 from perno_compress.ffi.brotli import (
     BROTLI_COMMON_SONAME,
     BROTLI_DEC_SONAME,
+    BROTLI_DEFAULT_DEC_ARENA_BYTES,
+    BROTLI_DEFAULT_ENC_ARENA_BYTES,
     BROTLI_DEFAULT_LGWIN,
     BROTLI_DEFAULT_MAX_WBITS,
     BROTLI_DEFAULT_QUALITY,
     BROTLI_ENC_SONAME,
+    BROTLI_LARGE_DEC_ARENA_BYTES,
+    BROTLI_LARGE_ENC_ARENA_BYTES,
     BrotliDecoder,
     BrotliEncoder,
     BrotliLib,

@@ -12,8 +12,8 @@ Security & Lifecycle Invariants:
     `(BrotliEncoderVersion() >> 24) == 1`.
   - All C symbols resolved once in `BrotliLib.__init__` (zero hot-path `dlsym`);
     `_pin_lib(self)` inline-asm barrier invoked after EVERY indirect C call.
-  - Lazy process-wide `ArcPointer[BrotliLib]` singleton via zero-init
-    `pop.global_alloc` atomic + spinlock (`BrotliLib.shared()`), PLUS public
+  - Lazy process-wide `ArcPointer[BrotliLib]` singleton via `std.ffi._Global`
+    atomic + spin/yield backoff lock (`BrotliLib.shared()`), PLUS public
     non-singleton `BrotliLib()` constructor for clean LSan leak verification.
   - Web-tier default quality **`4`** (NOT quality 11!).
   - Custom shard-local `brotli_alloc_func` / `brotli_free_func` arena wired into
@@ -29,6 +29,7 @@ from std.collections import Array, List, Span
 from std.ffi import (
     OwnedDLHandle,
     RTLD,
+    _Global,
     c_int,
     c_size_t,
     c_uint,
@@ -48,14 +49,20 @@ from std.memory import (
 from std.sys import CompilationTarget, align_of, inlined_assembly, size_of
 
 from perno.bytes import Bytes, BytesMut
-from perno.spi import Send, Sync, cpu_relax
-from perno_compress._compat import _get_kgen_string
+from perno.spi import Send, Sync
 from perno_compress.error import (
     CompressError,
+    DecompressionBudget,
     DecompressionLimits,
-    check_decompression_limits,
 )
-from perno_compress.ffi import open_dl_with_search, resolve_sym
+from perno_compress.ffi import (
+    _FfiSingletonSlot,
+    _init_ffi_singleton_slot,
+    acquire_singleton_lock,
+    open_dl_with_search,
+    release_singleton_lock,
+    resolve_sym,
+)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -101,15 +108,17 @@ comptime BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT: c_int = 2
 comptime BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT: c_int = 3
 
 comptime _BROTLI_SCRATCH_BYTES: Int = 16384
-comptime _BROTLI_ENC_ARENA_BYTES: Int = 12 * 1024 * 1024  # 12 MiB slab (fits q4/lgwin20 at >= 1 MiB with 0 fallbacks)
-comptime _BROTLI_DEC_ARENA_BYTES: Int = 5 * 1024 * 1024  # 5 MiB slab (fits WBITS <= 22 with 0 fallbacks)
+comptime BROTLI_DEFAULT_ENC_ARENA_BYTES: Int = 4 * 1024 * 1024  # 4 MiB default slab (configurable)
+comptime BROTLI_DEFAULT_DEC_ARENA_BYTES: Int = 2 * 1024 * 1024  # 2 MiB default slab (fits lgwin <= 20; configurable)
+comptime BROTLI_LARGE_ENC_ARENA_BYTES: Int = 12 * 1024 * 1024  # 12 MiB slab for >= 1 MiB q4/lgwin20 0-fallback workloads
+comptime BROTLI_LARGE_DEC_ARENA_BYTES: Int = 5 * 1024 * 1024  # 5 MiB slab for WBITS == 22 0-fallback workloads
 comptime _ARENA_MAX_FREELIST: Int = 64
 
-comptime _BrotliOpaque = MutOpaquePointer[MutUntrackedOrigin]
+comptime _BrotliOpaque = MutOpaquePointer[MutUnsafeUntrackedOrigin]
 comptime _BrotliOpaqueOpt = Optional[_BrotliOpaque]
-comptime _BytePtr = MutPointer[UInt8, MutUntrackedOrigin]
-comptime _ImmBytePtr = ImmPointer[UInt8, ImmUntrackedOrigin]
-comptime _SizePtr = MutPointer[c_size_t, MutUntrackedOrigin]
+comptime _BytePtr = MutPointer[UInt8, MutUnsafeUntrackedOrigin]
+comptime _ImmBytePtr = ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
+comptime _SizePtr = MutPointer[c_size_t, MutUnsafeUntrackedOrigin]
 comptime _SizePtrOpt = Optional[_SizePtr]
 
 
@@ -138,17 +147,17 @@ comptime _FnBrotliEncCompressStream = def(
     _BrotliOpaque,
     c_int,
     _SizePtr,
-    MutPointer[Optional[_ImmBytePtr], MutUntrackedOrigin],
+    MutPointer[Optional[_ImmBytePtr], MutUnsafeUntrackedOrigin],
     _SizePtr,
-    MutPointer[Optional[_BytePtr], MutUntrackedOrigin],
+    MutPointer[Optional[_BytePtr], MutUnsafeUntrackedOrigin],
     _SizePtrOpt,
 ) thin abi(.c) -> c_int
 comptime _FnBrotliDecDecompressStream = def(
     _BrotliOpaque,
     _SizePtr,
-    MutPointer[Optional[_ImmBytePtr], MutUntrackedOrigin],
+    MutPointer[Optional[_ImmBytePtr], MutUnsafeUntrackedOrigin],
     _SizePtr,
-    MutPointer[Optional[_BytePtr], MutUntrackedOrigin],
+    MutPointer[Optional[_BytePtr], MutUnsafeUntrackedOrigin],
     _SizePtrOpt,
 ) thin abi(.c) -> c_int
 
@@ -247,6 +256,10 @@ struct _BrotliArena(Deinitable, not Movable):
         dealloc(self._slab^)
 
     @inline(.always)
+    def capacity(self) -> Int:
+        return self._slab_end - self._slab_start
+
+    @inline(.always)
     def fallback_alloc_count(self) -> UInt64:
         return self._fallback_allocs
 
@@ -277,7 +290,7 @@ struct _BrotliArena(Deinitable, not Movable):
                     self._free_count -= 1
 
                 var slab_base = self._slab.unsafe_ptr().unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var hdr_ptr = slab_base.unsafe_offset(off).unsafe_bitcast[Int]()
                 hdr_ptr[] = total
@@ -301,7 +314,7 @@ struct _BrotliArena(Deinitable, not Movable):
             var off = addr - 16 - self._slab_start
             var hdr_ptr = (
                 self._slab.unsafe_ptr()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 .unsafe_offset(off)
                 .unsafe_bitcast[Int]()
             )
@@ -384,12 +397,14 @@ def _brotli_arena_free_cb(
 
 
 # ===-----------------------------------------------------------------------===#
-# Lazy Process-Wide Singleton Slots (Zero-Init BSS, LD-5 Safe)
+# Lazy Process-Wide Singleton Slot (`std.ffi._Global`, LD-5 Safe)
 # ===-----------------------------------------------------------------------===#
 
 
-comptime _BROTLI_ZERO_U64: UInt64 = 0
 comptime _BROTLI_LOAD_FAILED: UInt64 = 1
+comptime _BROTLI_SINGLETON_GLOBAL = _Global[
+    "_perno_compress_brotli_singleton", _init_ffi_singleton_slot
+]
 
 
 @inline(.always)
@@ -413,34 +428,15 @@ def _parse_brotli_wbits(first_byte: UInt8) -> Int:
     return 8 + m
 
 
-@inline(.never)
-def _shared_brotli_lock_slot() -> (
-    MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+def _shared_brotli_slot() raises CompressError -> (
+    MutPointer[_FfiSingletonSlot, MutUnsafeUntrackedOrigin]
 ):
-    var raw = Pointer[UInt64, MutUntrackedOrigin](
-        kgen_pointer=__mlir_op.`pop.global_alloc`[
-            name=_get_kgen_string["_perno_compress_brotli_lock"](),
-            count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
-            alignment=align_of[UInt64]().__mlir_index__(),
-            initializer=_BROTLI_ZERO_U64,
+    try:
+        return _BROTLI_SINGLETON_GLOBAL.get_or_create_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
         ]()
-    )
-    return raw.unsafe_bitcast[Atomic[UInt64]]()
-
-
-@inline(.never)
-def _shared_brotli_ptr_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
-    var raw = Pointer[UInt64, MutUntrackedOrigin](
-        kgen_pointer=__mlir_op.`pop.global_alloc`[
-            name=_get_kgen_string["_perno_compress_brotli_ptr"](),
-            count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
-            alignment=align_of[UInt64]().__mlir_index__(),
-            initializer=_BROTLI_ZERO_U64,
-        ]()
-    )
-    return raw.unsafe_bitcast[Atomic[UInt64]]()
+    except:
+        raise CompressError.internal("failed to access brotli singleton slot")
 
 
 @inline(.always)
@@ -584,55 +580,47 @@ struct BrotliLib(Deinitable, Movable, Send, Sync):
         Caches both successful load and load failure so missing native libraries
         never repeatedly re-probe the filesystem or contend on the init lock.
         """
-        var ptr_slot = _shared_brotli_ptr_slot()
-        var raw = ptr_slot[].load[ordering=.acquire]()
+        var slot = _shared_brotli_slot()
+        var raw = slot[].ptr.load[ordering=.acquire]()
         if raw == _BROTLI_LOAD_FAILED:
             raise CompressError.codec_unavailable(
                 "libbrotli unavailable (cached load failure)"
             )
         if raw != UInt64(0):
-            var p = MutPointer[ArcPointer[Self], MutUntrackedOrigin](
+            var p = MutPointer[ArcPointer[Self], MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(raw)
             ).as_imm()
             return p[].copy()
 
-        var lock = _shared_brotli_lock_slot()
-        while True:
-            var expected = UInt64(0)
-            if lock[].compare_exchange[
-                success_ordering=.acquire, failure_ordering=.relaxed
-            ](expected, UInt64(1)):
-                break
-            while lock[].load[ordering=.relaxed]() != UInt64(0):
-                cpu_relax()
+        acquire_singleton_lock(slot[].lock)
 
-        raw = ptr_slot[].load[ordering=.relaxed]()
+        raw = slot[].ptr.load[ordering=.relaxed]()
         if raw == _BROTLI_LOAD_FAILED:
-            lock[].store[ordering=.release](UInt64(0))
+            release_singleton_lock(slot[].lock)
             raise CompressError.codec_unavailable(
                 "libbrotli unavailable (cached load failure)"
             )
         if raw != UInt64(0):
-            var p = MutPointer[ArcPointer[Self], MutUntrackedOrigin](
+            var p = MutPointer[ArcPointer[Self], MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(raw)
             ).as_imm()
             var cloned = p[].copy()
-            lock[].store[ordering=.release](UInt64(0))
+            release_singleton_lock(slot[].lock)
             return cloned^
 
         var arc: ArcPointer[Self]
         try:
             arc = ArcPointer(Self())
         except err:
-            ptr_slot[].store[ordering=.release](_BROTLI_LOAD_FAILED)
-            lock[].store[ordering=.release](UInt64(0))
+            slot[].ptr.store[ordering=.release](_BROTLI_LOAD_FAILED)
+            release_singleton_lock(slot[].lock)
             raise err^
 
         var mem = alloc(Layout[ArcPointer[Self]].single())
         var box_ptr = mem^.into_thin().unsafe_leak()
         box_ptr.unsafe_write(arc.copy())
-        ptr_slot[].store[ordering=.release](UInt64(Int(box_ptr)))
-        lock[].store[ordering=.release](UInt64(0))
+        slot[].ptr.store[ordering=.release](UInt64(Int(box_ptr)))
+        release_singleton_lock(slot[].lock)
         return arc^
 
     @staticmethod
@@ -641,12 +629,13 @@ struct BrotliLib(Deinitable, Movable, Send, Sync):
 
         Result is cached process-wide on first call.
         """
-        var raw = _shared_brotli_ptr_slot()[].load[ordering=.acquire]()
-        if raw == _BROTLI_LOAD_FAILED:
-            return False
-        if raw != UInt64(0):
-            return True
         try:
+            var slot = _shared_brotli_slot()
+            var raw = slot[].ptr.load[ordering=.acquire]()
+            if raw == _BROTLI_LOAD_FAILED:
+                return False
+            if raw != UInt64(0):
+                return True
             _ = Self.shared()
             return True
         except:
@@ -696,10 +685,14 @@ struct BrotliLib(Deinitable, Movable, Send, Sync):
         var r = self._fn_enc_compress_stream(
             state,
             op,
-            Pointer(to=available_in).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=next_in).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=available_out).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=next_out).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=available_in).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
+            Pointer(to=next_in).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=available_out).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
+            Pointer(to=next_out).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             None,
         )
         _pin_lib(self)
@@ -755,10 +748,14 @@ struct BrotliLib(Deinitable, Movable, Send, Sync):
     ) -> c_int:
         var r = self._fn_dec_decompress_stream(
             state,
-            Pointer(to=available_in).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=next_in).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=available_out).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=next_out).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=available_in).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
+            Pointer(to=next_in).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=available_out).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
+            Pointer(to=next_out).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             None,
         )
         _pin_lib(self)
@@ -782,7 +779,7 @@ struct BrotliLib(Deinitable, Movable, Send, Sync):
 
 def _alloc_arena(
     capacity: Int,
-) -> MutPointer[_BrotliArena, MutUntrackedOrigin]:
+) -> MutPointer[_BrotliArena, MutUnsafeUntrackedOrigin]:
     var a = alloc(Layout[_BrotliArena].single())
     var ptr = a^.unsafe_leak()
 
@@ -793,7 +790,7 @@ def _alloc_arena(
     return ptr
 
 
-def _free_arena(ptr: MutPointer[_BrotliArena, MutUntrackedOrigin]):
+def _free_arena(ptr: MutPointer[_BrotliArena, MutUnsafeUntrackedOrigin]):
     ptr.unsafe_deinit_pointee()
     dealloc(
         Allocation[_BrotliArena](
@@ -806,13 +803,15 @@ def _free_arena(ptr: MutPointer[_BrotliArena, MutUntrackedOrigin]):
 struct BrotliEncoder(Deinitable, Movable):
     """Shard-local (`!Send`) streaming Brotli encoder backed by a custom arena.
 
-    Defaults to web-tier **quality `4`** (`lgwin = 20`) achieving `alloc_spy == 0`
-    across `reset()` / `encode_into()` cycles, while transparently falling back to
-    `malloc`/`free` for caller-configured large windows (e.g. quality 11 / lgwin 24).
+    Defaults to web-tier **quality `4`** (`lgwin = 20`) with a configurable
+    `arena_bytes` slab (default `BROTLI_DEFAULT_ENC_ARENA_BYTES = 4 MiB`)
+    achieving `alloc_spy == 0` across `reset()` / `encode_into()` cycles,
+    while transparently falling back to `malloc`/`free` for larger windows or
+    high-quality configurations (e.g. quality 11 / lgwin 24).
     """
 
     var _lib: ArcPointer[BrotliLib]
-    var _arena: Optional[MutPointer[_BrotliArena, MutUntrackedOrigin]]
+    var _arena: Optional[MutPointer[_BrotliArena, MutUnsafeUntrackedOrigin]]
     var _state: _BrotliOpaqueOpt
     var _quality: Int
     var _lgwin: Int
@@ -823,15 +822,17 @@ struct BrotliEncoder(Deinitable, Movable):
         out self,
         quality: Int = BROTLI_DEFAULT_QUALITY,
         lgwin: Int = BROTLI_DEFAULT_LGWIN,
+        arena_bytes: Int = BROTLI_DEFAULT_ENC_ARENA_BYTES,
     ) raises CompressError:
         var lib = BrotliLib.shared()
-        self = Self(lib^, quality=quality, lgwin=lgwin)
+        self = Self(lib^, quality=quality, lgwin=lgwin, arena_bytes=arena_bytes)
 
     def __init__(
         out self,
         var lib: ArcPointer[BrotliLib],
         quality: Int = BROTLI_DEFAULT_QUALITY,
         lgwin: Int = BROTLI_DEFAULT_LGWIN,
+        arena_bytes: Int = BROTLI_DEFAULT_ENC_ARENA_BYTES,
     ) raises CompressError:
         if quality < 0 or quality > 11:
             raise CompressError.invalid_config(
@@ -839,8 +840,15 @@ struct BrotliEncoder(Deinitable, Movable):
             )
         if lgwin < 10 or lgwin > 24:
             raise CompressError.invalid_config("brotli lgwin must be in 10..24")
+        if arena_bytes < 0:
+            raise CompressError.invalid_config(
+                "brotli arena_bytes must be >= 0"
+            )
 
-        var arena = _alloc_arena(_BROTLI_ENC_ARENA_BYTES)
+        var eff_arena = (
+            arena_bytes if arena_bytes > 0 else BROTLI_DEFAULT_ENC_ARENA_BYTES
+        )
+        var arena = _alloc_arena(eff_arena)
         var scratch = List[UInt8]()
         scratch.resize(_BROTLI_SCRATCH_BYTES, UInt8(0))
 
@@ -907,6 +915,13 @@ struct BrotliEncoder(Deinitable, Movable):
         self._finished = False
 
     @inline(.always)
+    def arena_capacity(self) -> Int:
+        """Capacity in bytes of this encoder's custom slab arena."""
+        if case .some(ap) = self._arena:
+            return ap[].capacity()
+        return 0
+
+    @inline(.always)
     def fallback_alloc_count(self) -> UInt64:
         """Number of times the custom arena fell back to system `malloc`."""
         if case .some(ap) = self._arena:
@@ -929,12 +944,12 @@ struct BrotliEncoder(Deinitable, Movable):
             Optional(
                 src.unsafe_ptr()
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             ) if len(src)
             > 0 else None
         )
         var sptr = self._scratch.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var slen = c_size_t(len(self._scratch))
 
@@ -1021,38 +1036,48 @@ struct BrotliEncoder(Deinitable, Movable):
 struct BrotliDecoder(Deinitable, Movable):
     """Shard-local (`!Send`) streaming Brotli decoder backed by a custom arena.
 
-    Enforces `DecompressionLimits` on EVERY output chunk, achieves
-    `alloc_spy == 0` in steady state for standard windows, and gracefully falls
-    back to `malloc`/`free` for oversized windows.
+    Enforces `DecompressionLimits` on EVERY output chunk, uses a configurable
+    slab arena (default `BROTLI_DEFAULT_DEC_ARENA_BYTES = 2 MiB`) to achieve
+    `alloc_spy == 0` in steady state for standard web windows, and gracefully
+    falls back to `malloc`/`free` for oversized windows.
     """
 
     var _lib: ArcPointer[BrotliLib]
-    var _arena: Optional[MutPointer[_BrotliArena, MutUntrackedOrigin]]
+    var _arena: Optional[MutPointer[_BrotliArena, MutUnsafeUntrackedOrigin]]
     var _state: _BrotliOpaqueOpt
     var _scratch: List[UInt8]
     var _max_wbits: Int
     var _header_checked: Bool
-    var _total_in: Int
-    var _total_out: Int
+    var _budget: DecompressionBudget
     var _finished: Bool
     var _saw_input: Bool
 
     def __init__(
-        out self, max_wbits: Int = BROTLI_DEFAULT_MAX_WBITS
+        out self,
+        max_wbits: Int = BROTLI_DEFAULT_MAX_WBITS,
+        arena_bytes: Int = BROTLI_DEFAULT_DEC_ARENA_BYTES,
     ) raises CompressError:
         var lib = BrotliLib.shared()
-        self = Self(lib^, max_wbits=max_wbits)
+        self = Self(lib^, max_wbits=max_wbits, arena_bytes=arena_bytes)
 
     def __init__(
         out self,
         var lib: ArcPointer[BrotliLib],
         max_wbits: Int = BROTLI_DEFAULT_MAX_WBITS,
+        arena_bytes: Int = BROTLI_DEFAULT_DEC_ARENA_BYTES,
     ) raises CompressError:
         if max_wbits < 10 or max_wbits > 24:
             raise CompressError.invalid_config(
                 "brotli max_wbits must be in 10..24"
             )
-        var arena = _alloc_arena(_BROTLI_DEC_ARENA_BYTES)
+        if arena_bytes < 0:
+            raise CompressError.invalid_config(
+                "brotli arena_bytes must be >= 0"
+            )
+        var eff_arena = (
+            arena_bytes if arena_bytes > 0 else BROTLI_DEFAULT_DEC_ARENA_BYTES
+        )
+        var arena = _alloc_arena(eff_arena)
         var scratch = List[UInt8]()
         scratch.resize(_BROTLI_SCRATCH_BYTES, UInt8(0))
 
@@ -1062,8 +1087,7 @@ struct BrotliDecoder(Deinitable, Movable):
         self._scratch = scratch^
         self._max_wbits = max_wbits
         self._header_checked = False
-        self._total_in = 0
-        self._total_out = 0
+        self._budget = DecompressionBudget()
         self._finished = False
         self._saw_input = False
 
@@ -1085,8 +1109,7 @@ struct BrotliDecoder(Deinitable, Movable):
         self._scratch = move._scratch^
         self._max_wbits = move._max_wbits
         self._header_checked = move._header_checked
-        self._total_in = move._total_in
-        self._total_out = move._total_out
+        self._budget = move._budget
         self._finished = move._finished
         self._saw_input = move._saw_input
 
@@ -1109,10 +1132,16 @@ struct BrotliDecoder(Deinitable, Movable):
             raise CompressError.internal("BrotliDecoderCreateInstance failed")
         self._state = Optional(st)
         self._header_checked = False
-        self._total_in = 0
-        self._total_out = 0
+        self._budget.reset()
         self._finished = False
         self._saw_input = False
+
+    @inline(.always)
+    def arena_capacity(self) -> Int:
+        """Capacity in bytes of this decoder's custom slab arena."""
+        if case .some(ap) = self._arena:
+            return ap[].capacity()
+        return 0
 
     @inline(.always)
     def fallback_alloc_count(self) -> UInt64:
@@ -1150,26 +1179,18 @@ struct BrotliDecoder(Deinitable, Movable):
                 )
             self._header_checked = True
         self._saw_input = True
-        self._total_in += n
-        if (
-            limits.max_compressed_bytes >= 0
-            and self._total_in > limits.max_compressed_bytes
-        ):
-            raise CompressError.input_too_large(
-                "brotli compressed input exceeds max_compressed_bytes"
-            )
-        var basis = (
-            compressed_basis if compressed_basis >= 0 else self._total_in
+        self._budget.account_input(
+            n, limits, "brotli compressed input exceeds max_compressed_bytes"
         )
 
         var avail_in = c_size_t(n)
         var next_in: Optional[_ImmBytePtr] = Optional(
             chunk.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var sptr = self._scratch.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var slen = c_size_t(len(self._scratch))
 
@@ -1185,15 +1206,12 @@ struct BrotliDecoder(Deinitable, Movable):
             )
             var produced = Int(slen - avail_out)
             if produced > 0:
-                check_decompression_limits(
-                    self._total_out + produced, basis, limits
-                )
+                self._budget.account_output(produced, compressed_basis, limits)
                 out.extend(
                     Span(self._scratch).unsafe_subspan(
                         offset=0, length=produced
                     )
                 )
-                self._total_out += produced
 
             if res == BROTLI_DECODER_RESULT_SUCCESS:
                 self._finished = True

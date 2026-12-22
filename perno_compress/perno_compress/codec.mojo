@@ -21,10 +21,12 @@ from perno_compress.deflate import (
 )
 from perno_compress.error import (
     CompressError,
+    DecompressionBudget,
     DecompressionLimits,
-    check_decompression_limits,
 )
 from perno_compress.ffi.brotli import (
+    BROTLI_DEFAULT_DEC_ARENA_BYTES,
+    BROTLI_DEFAULT_ENC_ARENA_BYTES,
     BROTLI_DEFAULT_LGWIN,
     BROTLI_DEFAULT_MAX_WBITS,
     BROTLI_DEFAULT_QUALITY,
@@ -167,6 +169,7 @@ struct CompressionConfig(
     var zstd_level: Int
     var brotli_quality: Int
     var brotli_lgwin: Int
+    var brotli_encoder_arena_bytes: Int
     var deflate_level: Int
     var min_compress_bytes: Int
 
@@ -181,6 +184,7 @@ struct CompressionConfig(
         zstd_level: Int = ZSTD_DEFAULT_LEVEL,
         brotli_quality: Int = BROTLI_DEFAULT_QUALITY,
         brotli_lgwin: Int = BROTLI_DEFAULT_LGWIN,
+        brotli_encoder_arena_bytes: Int = BROTLI_DEFAULT_ENC_ARENA_BYTES,
         deflate_level: Int = DEFLATE_DEFAULT_LEVEL,
         min_compress_bytes: Int = 256,
     ):
@@ -191,6 +195,10 @@ struct CompressionConfig(
         self.zstd_level = zstd_level
         self.brotli_quality = brotli_quality
         self.brotli_lgwin = brotli_lgwin
+        self.brotli_encoder_arena_bytes = (
+            brotli_encoder_arena_bytes if brotli_encoder_arena_bytes
+            > 0 else BROTLI_DEFAULT_ENC_ARENA_BYTES
+        )
         self.deflate_level = deflate_level
         self.min_compress_bytes = (
             min_compress_bytes if min_compress_bytes >= 0 else 0
@@ -441,7 +449,9 @@ struct StreamEncoder(Deinitable, Movable):
         elif encoding == ContentEncoding.BROTLI:
             self._brotli = Optional(
                 BrotliEncoder(
-                    quality=config.brotli_quality, lgwin=config.brotli_lgwin
+                    quality=config.brotli_quality,
+                    lgwin=config.brotli_lgwin,
+                    arena_bytes=config.brotli_encoder_arena_bytes,
                 )
             )
 
@@ -515,7 +525,7 @@ struct StreamDecoder(Deinitable, Movable):
     var _zlib: Optional[ZlibDecoder]
     var _zstd: Optional[ZstdDecoder]
     var _brotli: Optional[BrotliDecoder]
-    var _id_total: Int
+    var _id_budget: DecompressionBudget
 
     def __init__(
         out self,
@@ -523,6 +533,7 @@ struct StreamDecoder(Deinitable, Movable):
         limits: DecompressionLimits = DecompressionLimits(),
         zstd_window_log_max: Int = ZSTD_WINDOW_LOG_MAX,
         brotli_max_wbits: Int = BROTLI_DEFAULT_MAX_WBITS,
+        brotli_arena_bytes: Int = BROTLI_DEFAULT_DEC_ARENA_BYTES,
     ) raises CompressError:
         self._encoding = encoding
         self._limits = limits
@@ -530,7 +541,7 @@ struct StreamDecoder(Deinitable, Movable):
         self._zlib = None
         self._zstd = None
         self._brotli = None
-        self._id_total = 0
+        self._id_budget = DecompressionBudget()
         if encoding == ContentEncoding.GZIP:
             self._gzip = Optional(GzipDecoder())
         elif encoding == ContentEncoding.DEFLATE:
@@ -540,7 +551,11 @@ struct StreamDecoder(Deinitable, Movable):
                 ZstdDecoder(window_log_max=zstd_window_log_max)
             )
         elif encoding == ContentEncoding.BROTLI:
-            self._brotli = Optional(BrotliDecoder(max_wbits=brotli_max_wbits))
+            self._brotli = Optional(
+                BrotliDecoder(
+                    max_wbits=brotli_max_wbits, arena_bytes=brotli_arena_bytes
+                )
+            )
 
     @inline(.always)
     def encoding(self) -> ContentEncoding:
@@ -551,7 +566,7 @@ struct StreamDecoder(Deinitable, Movable):
         self._limits = limits
 
     def reset(mut self) raises CompressError:
-        self._id_total = 0
+        self._id_budget.reset()
         if self._gzip:
             self._gzip.value().reset()
         elif self._zlib:
@@ -570,22 +585,13 @@ struct StreamDecoder(Deinitable, Movable):
         if self._encoding == ContentEncoding.IDENTITY:
             var n = len(chunk)
             if n > 0:
-                if (
-                    self._limits.max_compressed_bytes >= 0
-                    and self._id_total + n > self._limits.max_compressed_bytes
-                ):
-                    raise CompressError.input_too_large(
-                        "input exceeds max_compressed_bytes"
-                    )
-                var basis = (
-                    compressed_basis if compressed_basis
-                    >= 0 else self._id_total + n
+                self._id_budget.account_input(
+                    n, self._limits, "input exceeds max_compressed_bytes"
                 )
-                check_decompression_limits(
-                    self._id_total + n, basis, self._limits
+                self._id_budget.account_output(
+                    n, compressed_basis, self._limits
                 )
                 out.extend(chunk)
-                self._id_total += n
         elif self._gzip:
             self._gzip.value().write(
                 chunk, out, self._limits, compressed_basis=compressed_basis

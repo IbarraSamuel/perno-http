@@ -299,3 +299,77 @@ def check_decompression_limits(
             raise CompressError.bomb(
                 "decompression expansion ratio exceeds limit"
             )
+
+
+struct DecompressionBudget(
+    Copyable,
+    Defaultable,
+    Equatable,
+    Movable,
+    Send,
+    Sync,
+    TrivialRegisterPassable,
+):
+    """Shared zero-overhead incremental anti-bomb input/output accountant.
+
+    Centralizes compressed-byte tracking, overflow-safe output accumulation,
+    effective expansion-ratio basis selection, and `DecompressionLimits`
+    enforcement across pure-Mojo DEFLATE/gzip/zlib, Zstd, Brotli, and identity
+    streaming decoders.
+    """
+
+    var total_in: Int
+    var total_out: Int
+
+    @inline(.always)
+    def __init__(out self):
+        self.total_in = 0
+        self.total_out = 0
+
+    @inline(.always)
+    def reset(mut self):
+        self.total_in = 0
+        self.total_out = 0
+
+    @inline(.always)
+    def account_input(
+        mut self,
+        n: Int,
+        limits: DecompressionLimits,
+        msg: StaticString = "compressed input exceeds max_compressed_bytes",
+    ) raises CompressError:
+        if n > 0:
+            self.total_in += n
+            if (
+                limits.max_compressed_bytes >= 0
+                and self.total_in > limits.max_compressed_bytes
+            ):
+                raise CompressError.input_too_large(msg)
+
+    @inline(.always)
+    def effective_basis(self, compressed_basis: Int) -> Int:
+        return compressed_basis if compressed_basis >= 0 else self.total_in
+
+    @inline(.always)
+    def check_output(
+        self,
+        delta: Int,
+        compressed_basis: Int,
+        limits: DecompressionLimits,
+    ) raises CompressError:
+        check_decompression_limits(
+            self.total_out + delta,
+            self.effective_basis(compressed_basis),
+            limits,
+        )
+
+    @inline(.always)
+    def account_output(
+        mut self,
+        delta: Int,
+        compressed_basis: Int,
+        limits: DecompressionLimits,
+    ) raises CompressError:
+        if delta > 0:
+            self.check_output(delta, compressed_basis, limits)
+            self.total_out += delta

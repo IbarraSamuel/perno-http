@@ -39,7 +39,7 @@ struct _PingService(Copyable, Deinitable, Movable, Service):
     comptime Error = HttpError
 
     var shard_idx: Int
-    var shutdown_count: MutPointer[Int, MutUntrackedOrigin]
+    var shutdown_count: MutPointer[Int, MutUnsafeUntrackedOrigin]
 
     def call[
         I: Io
@@ -64,9 +64,11 @@ struct _PingService(Copyable, Deinitable, Movable, Service):
 struct _PingMakeService(MakeService, Movable):
     comptime Svc = _PingService
 
-    var shutdown_count: MutPointer[Int, MutUntrackedOrigin]
+    var shutdown_count: MutPointer[Int, MutUnsafeUntrackedOrigin]
 
-    def __init__(out self, shutdown_count: MutPointer[Int, MutUntrackedOrigin]):
+    def __init__(
+        out self, shutdown_count: MutPointer[Int, MutUnsafeUntrackedOrigin]
+    ):
         self.shutdown_count = shutdown_count
 
     def make_service(mut self, shard_idx: Int) raises -> _PingService:
@@ -76,13 +78,13 @@ struct _PingMakeService(MakeService, Movable):
 struct _ServerArgs(Deinitable, Movable):
     var listener: TcpListener
     var stop_token: StopToken
-    var shutdown_count: MutPointer[Int, MutUntrackedOrigin]
+    var shutdown_count: MutPointer[Int, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         var listener: TcpListener,
         stop_token: StopToken,
-        shutdown_count: MutPointer[Int, MutUntrackedOrigin],
+        shutdown_count: MutPointer[Int, MutUnsafeUntrackedOrigin],
     ):
         self.listener = listener^
         self.stop_token = stop_token.copy()
@@ -90,7 +92,9 @@ struct _ServerArgs(Deinitable, Movable):
 
     def into_parts(
         deinit self,
-    ) -> Tuple[TcpListener, StopToken, MutPointer[Int, MutUntrackedOrigin]]:
+    ) -> Tuple[
+        TcpListener, StopToken, MutPointer[Int, MutUnsafeUntrackedOrigin]
+    ]:
         return (self.listener^, self.stop_token^, self.shutdown_count)
 
 
@@ -123,7 +127,7 @@ def main() raises:
                 listener^,
                 stop_src.token(),
                 Pointer(to=shutdown_count).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ](),
             ),
             _serve_task,

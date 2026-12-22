@@ -1,4 +1,4 @@
-from perno.io.traits import Io
+from perno.spi import Io
 
 from perno_http import ClosingClient
 

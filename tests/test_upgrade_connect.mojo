@@ -161,19 +161,19 @@ def _read_until_close[I: Io](mut io: I, mut s: TcpStream) raises -> String:
 
 
 struct _UpgSrvArg(Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var listener: TcpListener
-    var svc: MutPointer[_UpgradeTestService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[_UpgradeTestService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var uh: _EchoUpgradeHandler
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var listener: TcpListener,
-        svc: MutPointer[_UpgradeTestService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[_UpgradeTestService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         uh: _EchoUpgradeHandler,
         tok: StopToken,
     ):
@@ -217,10 +217,10 @@ def test_h1_upgrade_prebuf_and_pipelining_stop() raises:
         var grp = IoGroup.for_io(io)
         var tok = stop_src.token()
         var sarg = _UpgSrvArg(
-            Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             listener^,
-            Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             uh,
             tok,
         )
@@ -265,10 +265,10 @@ def test_h1_connect_tunnel_split_and_reunite() raises:
         var grp = IoGroup.for_io(io)
         var tok = stop_src.token()
         var sarg = _UpgSrvArg(
-            Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             listener^,
-            Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             uh,
             tok,
         )
@@ -327,11 +327,13 @@ def _hold_open_peer[I: Io](mut sio: I, var a: _HoldOpenArg) raises:
 
 
 struct _DelayedStopArg(Deinitable, Movable):
-    var ss: MutPointer[StopSource, MutUntrackedOrigin]
+    var ss: MutPointer[StopSource, MutUnsafeUntrackedOrigin]
     var delay_ms: Int
 
     def __init__(
-        out self, ss: MutPointer[StopSource, MutUntrackedOrigin], delay_ms: Int
+        out self,
+        ss: MutPointer[StopSource, MutUnsafeUntrackedOrigin],
+        delay_ms: Int,
     ):
         self.ss = ss
         self.delay_ms = delay_ms
@@ -386,7 +388,10 @@ def _run_upgraded_read_with_suite[I: Io](mut io: I) raises:
     stop_grp1.spawn(
         io,
         _DelayedStopArg(
-            Pointer(to=read_stop1).unsafe_origin_cast[MutUntrackedOrigin](), 10
+            Pointer(to=read_stop1).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
+            10,
         ),
         _delayed_stop_fiber[I],
         usable_stack_bytes=64 * 1024,
@@ -440,7 +445,10 @@ def _run_upgraded_read_with_suite[I: Io](mut io: I) raises:
     stop_grp2.spawn(
         io,
         _DelayedStopArg(
-            Pointer(to=read_stop2).unsafe_origin_cast[MutUntrackedOrigin](), 10
+            Pointer(to=read_stop2).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
+            10,
         ),
         _delayed_stop_fiber[I],
         usable_stack_bytes=64 * 1024,

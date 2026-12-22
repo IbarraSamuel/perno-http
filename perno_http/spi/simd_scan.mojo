@@ -145,7 +145,7 @@ def find_cr_or_lf(data: Span[UInt8, _]) -> Int:
     var ptr = (
         data.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     comptime w = SIMD_WIDTH
     var cr_v = SIMD[DType.uint8, w](UInt8(13))
@@ -197,7 +197,7 @@ def scan_header_name_end(data: Span[UInt8, _]) -> Tuple[Int, Bool]:
     var ptr = (
         data.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     comptime w = SIMD_WIDTH
     var colon_v = SIMD[DType.uint8, w](UInt8(ord(":")))
@@ -251,7 +251,7 @@ def validate_header_name_simd(data: Span[UInt8, _]) -> Bool:
     var ptr = (
         data.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     comptime w = SIMD_WIDTH
     var i = 0
@@ -282,7 +282,7 @@ def validate_header_value_simd(data: Span[UInt8, _]) -> Bool:
     var ptr = (
         data.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     comptime w = SIMD_WIDTH
     var i = 0
@@ -324,12 +324,12 @@ def ascii_eq_ignore_case_simd(a: Span[UInt8, _], b: Span[UInt8, _]) -> Bool:
     var pa = (
         a.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var pb = (
         b.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     comptime w = SIMD_WIDTH
     var a_upper = SIMD[DType.uint8, w](UInt8(65))
@@ -375,12 +375,12 @@ def is_h2_preface_prefix(data: Span[UInt8, _]) -> PrefaceMatch:
         var pa = (
             data.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var pb = (
             pref.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var va = pa.unsafe_load[width=16](0)
         var vb = pb.unsafe_load[width=16](0)

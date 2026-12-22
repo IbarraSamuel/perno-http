@@ -28,6 +28,9 @@ from perno_compress import (
     ZstdEncoder,
 )
 from perno_compress.spi import (
+    BROTLI_DEFAULT_DEC_ARENA_BYTES,
+    BROTLI_DEFAULT_ENC_ARENA_BYTES,
+    BROTLI_LARGE_ENC_ARENA_BYTES,
     RawDeflateStreamDecoder,
     RawDeflateStreamEncoder,
     adler32,
@@ -71,6 +74,8 @@ def test_alloc_spy_zero_steady_state_all_codecs() raises:
     var zs_dec = ZstdDecoder()
     var br_enc = BrotliEncoder()
     var br_dec = BrotliDecoder()
+    assert_equal(br_enc.arena_capacity(), BROTLI_DEFAULT_ENC_ARENA_BYTES)
+    assert_equal(br_dec.arena_capacity(), BROTLI_DEFAULT_DEC_ARENA_BYTES)
 
     # Warmup (initializes ZSTD_CCtx/DCtx internal tables and verifies buffers)
     for _ in range(4):
@@ -252,8 +257,14 @@ def test_alloc_spy_brotli_q4_1mib_zero_fallback() raises:
 
     var comp_buf = BytesMut(capacity=1536 * 1024)
     var dec_buf = BytesMut(capacity=1536 * 1024)
-    var br_enc = BrotliEncoder()  # default q4, lgwin 20
-    var br_dec = BrotliDecoder()
+    var br_enc = BrotliEncoder(
+        arena_bytes=BROTLI_LARGE_ENC_ARENA_BYTES
+    )  # large-payload 12 MiB arena; default 4 MiB covers typical web payloads
+    var br_dec = (
+        BrotliDecoder()
+    )  # default 2 MiB arena fits lgwin <= 20 with 0 fallbacks
+    assert_equal(br_enc.arena_capacity(), BROTLI_LARGE_ENC_ARENA_BYTES)
+    assert_equal(br_dec.arena_capacity(), BROTLI_DEFAULT_DEC_ARENA_BYTES)
 
     # Warmup
     br_enc.encode_into(psp, comp_buf)

@@ -3,22 +3,28 @@
 from std.memory import MutPointer, Pointer
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
-from perno import sim_run
+from perno import (
+    Duration,
+    FiberIo,
+    IoError,
+    IoGroup,
+    SockAddr,
+    StopSource,
+    StopToken,
+    TcpListener,
+    TcpStream,
+    sim_run,
+)
 from perno.bytes import Bytes, BytesMut
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.stop import StopSource, StopToken
-from perno.io.tcp import SockAddr, TcpListener, TcpStream
-from perno.io.traits import Io, IoGroup
-from perno.sched.runtime import FiberIo, SimProactor
 from perno.service import Service
+from perno.spi import Io, SimProactor
 
 from perno_http.body import Body
 from perno_http.date_cache import DateCache
 from perno_http.error import H2ErrorCode, HttpError
 from perno_http.h1_client import H1ClientConn
 from perno_http.headers import HeaderMap
-from perno_tls.maybe_tls import MaybeTlsStream
+from perno_tls import MaybeTlsStream
 from perno_http.method import Method
 from perno_http.request import Request
 from perno_http.response import Response
@@ -101,18 +107,18 @@ def _assert_h1_rejected(wire: String) raises:
 
 
 struct _SecSrvArg(Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var listener: TcpListener
-    var svc: MutPointer[_SecEchoService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[_SecEchoService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var listener: TcpListener,
-        svc: MutPointer[_SecEchoService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[_SecEchoService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -151,10 +157,10 @@ def test_h1_smuggling_rejections_and_encoding_passthrough() raises:
         var grp = IoGroup.for_io(io)
         var tok = stop_src.token()
         var sarg = _SecSrvArg(
-            Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             listener^,
-            Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             tok,
         )
         grp.spawn(io, sarg^, _sec_srv_entry, usable_stack_bytes=256 * 1024)
@@ -309,10 +315,10 @@ def test_h2_cve_2024_27316_and_2023_44487_mitigations() raises:
         var grp = IoGroup.for_io(io)
         var tok = stop_src.token()
         var sarg = _SecSrvArg(
-            Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             listener^,
-            Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             tok,
         )
         grp.spawn(io, sarg^, _sec_srv_entry, usable_stack_bytes=256 * 1024)

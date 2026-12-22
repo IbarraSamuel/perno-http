@@ -88,7 +88,8 @@ from perno_tls import (
 
 
 comptime H2GoawayCallbackFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], MutOpaquePointer[MutUntrackedOrigin]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) thin -> None
 
 
@@ -175,8 +176,8 @@ struct _H2StreamSlot(Deinitable, not Movable):
     var response_headers: HeaderMap
     var headers_err: Optional[HttpError]
     var headers_notify: LocalNotify
-    var reader_bslot: Optional[MutPointer[H2BodySlot, MutUntrackedOrigin]]
-    var caller_bslot: Optional[MutPointer[H2BodySlot, MutUntrackedOrigin]]
+    var reader_bslot: Optional[MutPointer[H2BodySlot, MutUnsafeUntrackedOrigin]]
+    var caller_bslot: Optional[MutPointer[H2BodySlot, MutUnsafeUntrackedOrigin]]
 
     def __init__(out self):
         self.stream_id = 0
@@ -209,7 +210,7 @@ struct _H2StreamSlot(Deinitable, not Movable):
         self.caller_bslot = None
 
     @staticmethod
-    def allocate() -> MutPointer[Self, MutUntrackedOrigin]:
+    def allocate() -> MutPointer[Self, MutUnsafeUntrackedOrigin]:
         var a = alloc(Layout[Self].single())
         var ptr = a^.unsafe_leak()
 
@@ -220,7 +221,7 @@ struct _H2StreamSlot(Deinitable, not Movable):
         return ptr
 
     @staticmethod
-    def free_slot(ptr: MutPointer[Self, MutUntrackedOrigin]):
+    def free_slot(ptr: MutPointer[Self, MutUnsafeUntrackedOrigin]):
         ptr.unsafe_deinit_pointee()
         dealloc(
             Allocation[Self](
@@ -233,17 +234,21 @@ struct _H2StreamSlot(Deinitable, not Movable):
 struct _H2BodySlotTag(Deinitable, not Movable):
     """Per-stream context attached to `H2BodySlot.ctx`."""
 
-    var core: MutPointer[_H2ClientCore, MutUntrackedOrigin]
+    var core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]
     var stream_id: UInt32
-    var bslot: MutPointer[H2BodySlot, MutUntrackedOrigin]
-    var stream_slot: Optional[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
+    var bslot: MutPointer[H2BodySlot, MutUnsafeUntrackedOrigin]
+    var stream_slot: Optional[
+        MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]
+    ]
 
     def __init__(
         out self,
-        core: MutPointer[_H2ClientCore, MutUntrackedOrigin],
+        core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin],
         stream_id: UInt32,
-        bslot: MutPointer[H2BodySlot, MutUntrackedOrigin],
-        stream_slot: Optional[MutPointer[_H2StreamSlot, MutUntrackedOrigin]],
+        bslot: MutPointer[H2BodySlot, MutUnsafeUntrackedOrigin],
+        stream_slot: Optional[
+            MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]
+        ],
     ):
         self.core = core
         self.stream_id = stream_id
@@ -252,11 +257,11 @@ struct _H2BodySlotTag(Deinitable, not Movable):
 
     @staticmethod
     def allocate(
-        core: MutPointer[_H2ClientCore, MutUntrackedOrigin],
+        core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin],
         stream_id: UInt32,
-        bslot: MutPointer[H2BodySlot, MutUntrackedOrigin],
-        stream_slot: MutPointer[_H2StreamSlot, MutUntrackedOrigin],
-    ) -> MutPointer[Self, MutUntrackedOrigin]:
+        bslot: MutPointer[H2BodySlot, MutUnsafeUntrackedOrigin],
+        stream_slot: MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin],
+    ) -> MutPointer[Self, MutUnsafeUntrackedOrigin]:
         var a = alloc(Layout[Self].single())
         var ptr = a^.unsafe_leak()
 
@@ -267,7 +272,7 @@ struct _H2BodySlotTag(Deinitable, not Movable):
         return ptr
 
     @staticmethod
-    def free_tag(ptr: MutPointer[Self, MutUntrackedOrigin]):
+    def free_tag(ptr: MutPointer[Self, MutUnsafeUntrackedOrigin]):
         ptr.unsafe_deinit_pointee()
         dealloc(
             Allocation[Self](
@@ -278,7 +283,7 @@ struct _H2BodySlotTag(Deinitable, not Movable):
 
 
 def _h2_client_on_consume(
-    ctx: MutOpaquePointer[MutUntrackedOrigin], consumed: Int
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], consumed: Int
 ):
     if consumed <= 0:
         return
@@ -291,7 +296,7 @@ def _h2_client_on_consume(
     core[].push_ctrl_buf(cbuf^)
 
 
-def _h2_client_on_abort(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _h2_client_on_abort(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var tag = ctx.unsafe_bitcast[_H2BodySlotTag]()
     var core = tag[].core
     var sid = tag[].stream_id
@@ -318,7 +323,7 @@ def _h2_client_on_abort(ctx: MutOpaquePointer[MutUntrackedOrigin]):
     core[].finish_slot_from_abort(sid)
 
 
-def _h2_client_free_body_slot(raw: MutOpaquePointer[MutUntrackedOrigin]):
+def _h2_client_free_body_slot(raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var bslot = raw.unsafe_bitcast[H2BodySlot]()
     var tag = bslot[].ctx.unsafe_bitcast[_H2BodySlotTag]()
     var core = tag[].core
@@ -334,7 +339,9 @@ def _h2_client_free_body_slot(raw: MutOpaquePointer[MutUntrackedOrigin]):
 
     if core[].shutting_down_slots:
         _H2BodySlotTag.free_tag(tag)
-        bslot[].ctx = MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+        bslot[].ctx = MutOpaquePointer[
+            MutUnsafeUntrackedOrigin
+        ].unsafe_dangling()
         bslot.unsafe_deinit_pointee()
         dealloc(
             Allocation[H2BodySlot](
@@ -550,10 +557,10 @@ struct _H2ClientCore(Deinitable, not Movable):
     var hpack_scratch: BytesMut
 
     # Active & pooled stream slots
-    var active_slots: List[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
+    var active_slots: List[MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]]
     var active_slot_index: H2StreamIndexMap
-    var free_slots: List[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
-    var free_body_slots: List[MutPointer[H2BodySlot, MutUntrackedOrigin]]
+    var free_slots: List[MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]]
+    var free_body_slots: List[MutPointer[H2BodySlot, MutUnsafeUntrackedOrigin]]
     var shutting_down_slots: Bool
 
     # Notifications
@@ -578,7 +585,7 @@ struct _H2ClientCore(Deinitable, not Movable):
     var owned_conn_abort_requested: Bool
 
     # Pool GOAWAY callback
-    var pool_ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var pool_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var on_goaway_fn: Optional[H2GoawayCallbackFn]
 
     def __init__(
@@ -611,16 +618,16 @@ struct _H2ClientCore(Deinitable, not Movable):
 
         self.hpack_scratch = BytesMut(capacity=4096)
 
-        self.active_slots = List[MutPointer[_H2StreamSlot, MutUntrackedOrigin]](
-            capacity=32
-        )
+        self.active_slots = List[
+            MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]
+        ](capacity=32)
         self.active_slot_index = H2StreamIndexMap(initial_buckets=256)
-        self.free_slots = List[MutPointer[_H2StreamSlot, MutUntrackedOrigin]](
-            capacity=32
-        )
-        self.free_body_slots = List[MutPointer[H2BodySlot, MutUntrackedOrigin]](
-            capacity=32
-        )
+        self.free_slots = List[
+            MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]
+        ](capacity=32)
+        self.free_body_slots = List[
+            MutPointer[H2BodySlot, MutUnsafeUntrackedOrigin]
+        ](capacity=32)
         self.shutting_down_slots = False
 
         self.slot_freed_notify = LocalNotify()
@@ -637,7 +644,9 @@ struct _H2ClientCore(Deinitable, not Movable):
         self.reap_on_supervisor_exit = False
         self.owned_conn_abort_requested = False
 
-        self.pool_ctx = MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+        self.pool_ctx = MutOpaquePointer[
+            MutUnsafeUntrackedOrigin
+        ].unsafe_dangling()
         self.on_goaway_fn = None
 
     def __deinit__(deinit self):
@@ -649,7 +658,9 @@ struct _H2ClientCore(Deinitable, not Movable):
             var bs = self.free_body_slots[i]
             var tag = bs[].ctx.unsafe_bitcast[_H2BodySlotTag]()
             _H2BodySlotTag.free_tag(tag)
-            bs[].ctx = MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+            bs[].ctx = MutOpaquePointer[
+                MutUnsafeUntrackedOrigin
+            ].unsafe_dangling()
             bs.unsafe_deinit_pointee()
             dealloc(
                 Allocation[H2BodySlot](
@@ -666,12 +677,14 @@ struct _H2ClientCore(Deinitable, not Movable):
         config: H2Config,
         is_https: Bool,
         max_unread_body_drain_bytes: Int,
-    ) -> MutPointer[Self, MutUntrackedOrigin]:
+    ) -> MutPointer[Self, MutUnsafeUntrackedOrigin]:
         var a = alloc(Layout[Self].single())
         var ptr = a^.unsafe_leak()
-        var s_ptr = Pointer(to=stream).unsafe_origin_cast[MutUntrackedOrigin]()
+        var s_ptr = Pointer(to=stream).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var ci_ptr = Pointer(to=conn_info).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         def _init_core() {
@@ -701,7 +714,7 @@ struct _H2ClientCore(Deinitable, not Movable):
         self.refs += 1
 
     @staticmethod
-    def release_ptr(ptr: MutPointer[Self, MutUntrackedOrigin]):
+    def release_ptr(ptr: MutPointer[Self, MutUnsafeUntrackedOrigin]):
         ptr[].refs -= 1
         if ptr[].refs <= 0:
             ptr.unsafe_deinit_pointee()
@@ -714,7 +727,7 @@ struct _H2ClientCore(Deinitable, not Movable):
 
     @inline(.always)
     def release(mut self):
-        var p = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var p = Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         Self.release_ptr(p)
 
     @inline(.always)
@@ -744,17 +757,17 @@ struct _H2ClientCore(Deinitable, not Movable):
 
     def acquire_slot(
         mut self,
-        self_ptr: MutPointer[Self, MutUntrackedOrigin],
+        self_ptr: MutPointer[Self, MutUnsafeUntrackedOrigin],
         stream_id: UInt32,
-    ) -> MutPointer[_H2StreamSlot, MutUntrackedOrigin]:
-        var slot: MutPointer[_H2StreamSlot, MutUntrackedOrigin]
+    ) -> MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]:
+        var slot: MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]
         if len(self.free_slots) > 0:
             slot = self.free_slots.pop()
             slot[].reset_for_reuse()
         else:
             slot = _H2StreamSlot.allocate()
 
-        var bslot: MutPointer[H2BodySlot, MutUntrackedOrigin]
+        var bslot: MutPointer[H2BodySlot, MutUnsafeUntrackedOrigin]
         self_ptr[].retain()
         if len(self.free_body_slots) > 0:
             bslot = self.free_body_slots.pop()
@@ -767,7 +780,9 @@ struct _H2ClientCore(Deinitable, not Movable):
         else:
             bslot = H2BodySlot.allocate(
                 capacity=256,
-                ctx=MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling(),
+                ctx=MutOpaquePointer[
+                    MutUnsafeUntrackedOrigin
+                ].unsafe_dangling(),
                 on_consume_fn=Optional[H2ConsumeFn](_h2_client_on_consume),
                 on_abort_fn=Optional[H2AbortFn](_h2_client_on_abort),
             )
@@ -820,7 +835,7 @@ struct _H2ClientCore(Deinitable, not Movable):
         self.slot_freed_notify.notify_all()
 
     def release_caller_slot(
-        mut self, slot: MutPointer[_H2StreamSlot, MutUntrackedOrigin]
+        mut self, slot: MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]
     ):
         if not slot[].caller_attached:
             return
@@ -873,7 +888,7 @@ struct _H2ClientCore(Deinitable, not Movable):
 
 def _h2_writer_fiber[
     I: Io
-](mut io: I, var core: MutPointer[_H2ClientCore, MutUntrackedOrigin],):
+](mut io: I, var core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin],):
     var w_half = core[].init_w_half.unsafe_take()
     var wbuf = ConnWriteBuf(scratch_size=1024, chain_capacity=128)
     var in_ctrl = List[BytesMut](capacity=64)
@@ -982,7 +997,7 @@ def _h2_writer_fiber[
 
 def _h2_reader_fiber[
     I: Io
-](mut io: I, var core: MutPointer[_H2ClientCore, MutUntrackedOrigin],):
+](mut io: I, var core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin],):
     var r_half = core[].init_r_half.unsafe_take()
     var slab = ConnReadSlab(slab_size=ConnReadSlab.DEFAULT_SLAB_SIZE)
     var pseudo = HpackPseudoHeaders()
@@ -1215,8 +1230,8 @@ def _h2_reader_fiber[
 def _h2_supervisor_entry[
     I: Io
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     ref io = io_opaque.unsafe_bitcast[I]()[]
     var core = arg.unsafe_bitcast[_H2ClientCore]()
@@ -1277,12 +1292,12 @@ struct H2ClientConn(
 ):
     """Linear multiplexed HTTP/2 client connection driver."""
 
-    var _core: MutPointer[_H2ClientCore, MutUntrackedOrigin]
+    var _core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]
 
     @doc_hidden
     @inline(.always)
     def __init__(
-        out self, *, _core: MutPointer[_H2ClientCore, MutUntrackedOrigin]
+        out self, *, _core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]
     ):
         self._core = _core
 
@@ -1326,7 +1341,7 @@ struct H2ClientConn(
         core[].push_ctrl_buf(init_cbuf^)
 
         var wn_ptr = Pointer(to=core[].supervisor_wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         # The detached supervisor holds its own ref; see `_h2_supervisor_done_cb`.
         core[].worker = Optional(io.worker())
@@ -1353,7 +1368,7 @@ struct H2ClientConn(
         return Self(_core=core)
 
     @inline(.always)
-    def core_ptr(self) -> MutPointer[_H2ClientCore, MutUntrackedOrigin]:
+    def core_ptr(self) -> MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]:
         return self._core
 
     @inline(.always)
@@ -1424,7 +1439,7 @@ struct H2ClientConn(
     @inline(.always)
     def set_goaway_callback(
         self,
-        pool_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        pool_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         cb: Optional[H2GoawayCallbackFn],
     ):
         self._core[].pool_ctx = pool_ctx
@@ -2006,7 +2021,7 @@ struct H2ClientConn(
 
 def _h2_close_core[
     I: Io
-](mut io: I, core: MutPointer[_H2ClientCore, MutUntrackedOrigin]):
+](mut io: I, core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]):
     if not core[].closed:
         core[].closed = True
         if not core[].supervisor_exited:
@@ -2022,7 +2037,7 @@ def _h2_close_core[
         try:
             var wn_ptr = Pointer(
                 to=core[].supervisor_wait_node
-            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             io.io_await_wait_node(wn_ptr)
         except:
             pass
@@ -2031,7 +2046,7 @@ def _h2_close_core[
 
 def _h2_abort_core[
     I: Io
-](mut io: I, core: MutPointer[_H2ClientCore, MutUntrackedOrigin]):
+](mut io: I, core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]):
     if not core[].closed:
         core[].closed = True
         core[].outbound.close()
@@ -2040,7 +2055,7 @@ def _h2_abort_core[
         try:
             var wn_ptr = Pointer(
                 to=core[].supervisor_wait_node
-            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             io.io_await_wait_node(wn_ptr)
         except:
             pass
@@ -2048,7 +2063,8 @@ def _h2_abort_core[
 
 
 def _h2_supervisor_done_cb(
-    node: MutPointer[WaitNode, MutUntrackedOrigin], mut worker: WorkerHandle
+    node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
+    mut worker: WorkerHandle,
 ):
     """Supervisor completion hook (runs as the trampoline's final `notify_done`).
 
@@ -2066,7 +2082,7 @@ def _h2_supervisor_done_cb(
 
 
 def _h2_release_supervisor_ref(
-    core: MutPointer[_H2ClientCore, MutUntrackedOrigin]
+    core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]
 ):
     """Releases the supervisor's ref once it has finished, else defers to the reap hook.
 
@@ -2085,7 +2101,9 @@ def _h2_release_supervisor_ref(
         core[].reap_on_supervisor_exit = True
 
 
-def _h2_drop_shutdown_core(core: MutPointer[_H2ClientCore, MutUntrackedOrigin]):
+def _h2_drop_shutdown_core(
+    core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]
+):
     """Non-blocking abortive shutdown used when the last owned stream half is dropped.
 
     Requests the supervisor/reader/writer fibers to stop without awaiting them;
@@ -2111,7 +2129,7 @@ def _h2_drop_shutdown_core(core: MutPointer[_H2ClientCore, MutUntrackedOrigin]):
 
 
 def _drop_owned_h2_conn_ref(
-    core: MutPointer[_H2ClientCore, MutUntrackedOrigin]
+    core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]
 ):
     """Implicit-drop counterpart of `_release_owned_h2_conn` (no `Io` available).
     """
@@ -2124,7 +2142,11 @@ def _drop_owned_h2_conn_ref(
 
 def _release_owned_h2_conn[
     I: Io
-](mut io: I, core: MutPointer[_H2ClientCore, MutUntrackedOrigin], abort: Bool):
+](
+    mut io: I,
+    core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin],
+    abort: Bool,
+):
     if abort:
         core[].owned_conn_abort_requested = True
     if core[].owned_by_stream_refs <= 0:
@@ -2164,7 +2186,7 @@ def _h2_client_send_stream_data[
     I: Io
 ](
     mut io: I,
-    core: MutPointer[_H2ClientCore, MutUntrackedOrigin],
+    core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin],
     sid: UInt32,
     var data: Bytes,
     end_stream: Bool,
@@ -2272,7 +2294,7 @@ struct H2StreamReadHalf(Deinitable, Movable):
     var _prebuf: Bytes
     var _eof: Bool
     var _owned_conn_core: Optional[
-        MutPointer[_H2ClientCore, MutUntrackedOrigin]
+        MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]
     ]
 
     def __init__(out self, var stream: BodyStream):
@@ -2450,7 +2472,9 @@ struct H2StreamWriteHalf(Deinitable, Movable):
 
     var _is_client: Bool
     var _sender: Optional[BodySender]
-    var _client_core: Optional[MutPointer[_H2ClientCore, MutUntrackedOrigin]]
+    var _client_core: Optional[
+        MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]
+    ]
     var _stream_id: UInt32
     var _closed: Bool
     var _owns_conn: Bool
@@ -2467,7 +2491,7 @@ struct H2StreamWriteHalf(Deinitable, Movable):
     @doc_hidden
     def __init__(
         out self,
-        core: MutPointer[_H2ClientCore, MutUntrackedOrigin],
+        core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin],
         stream_id: UInt32,
     ):
         self._is_client = True
@@ -2732,7 +2756,7 @@ struct H2StreamIo(Deinitable, Movable):
     @staticmethod
     @doc_hidden
     def _from_client_parts(
-        core: MutPointer[_H2ClientCore, MutUntrackedOrigin],
+        core: MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin],
         stream_id: UInt32,
         var body_stream: BodyStream,
         var conn_info: Optional[ArcConnectionInfo] = None,

@@ -837,7 +837,7 @@ struct HeaderMap(
             move._inline.unsafe_ptr()
             .unsafe_bitcast[HeaderEntry]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         self._overflow = move._overflow^
         var dst = self._inline_base_ptr()
@@ -856,12 +856,12 @@ struct HeaderMap(
     @inline(.always)
     def _inline_base_ptr(
         ref self,
-    ) -> MutPointer[HeaderEntry, MutUntrackedOrigin]:
+    ) -> MutPointer[HeaderEntry, MutUnsafeUntrackedOrigin]:
         return (
             self._inline.unsafe_ptr()
             .unsafe_bitcast[HeaderEntry]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     @inline(.always)
@@ -1023,7 +1023,7 @@ struct HeaderMap(
         var over_len = len(self._overflow)
         if over_len > 0:
             var over_base = self._overflow.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var write_over = 0
             for i in range(over_len):
@@ -1072,7 +1072,7 @@ struct HeaderMap(
         var over_len = len(self._overflow)
         if over_len > 0:
             var over_base = self._overflow.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var write_over = 0
             for i in range(over_len):

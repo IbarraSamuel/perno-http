@@ -19,8 +19,8 @@ from perno.bytes import Bytes, BytesMut
 from perno.spi import Send, Sync
 from perno_compress.error import (
     CompressError,
+    DecompressionBudget,
     DecompressionLimits,
-    check_decompression_limits,
 )
 
 
@@ -682,8 +682,7 @@ struct _InflateCore(Deinitable, Movable):
     var dyn_dt: _HuffDecodeTable
     var cl_tbl: _HuffDecodeTable
 
-    var total_in: Int
-    var total_out: Int
+    var budget: DecompressionBudget
 
     def __init__(out self):
         self.window = List[UInt8]()
@@ -713,8 +712,7 @@ struct _InflateCore(Deinitable, Movable):
         self.dyn_lt = _HuffDecodeTable()
         self.dyn_dt = _HuffDecodeTable()
         self.cl_tbl = _HuffDecodeTable()
-        self.total_in = 0
-        self.total_out = 0
+        self.budget = DecompressionBudget()
 
     @inline(.always)
     def reset_for_next_sync_message(mut self):
@@ -733,8 +731,7 @@ struct _InflateCore(Deinitable, Movable):
         self.code_idx = 0
         self.total_codes = 0
         self.rep_sym = 0
-        self.total_in = 0
-        self.total_out = 0
+        self.budget.reset()
 
     @inline(.always)
     def reset_all(mut self):
@@ -782,15 +779,9 @@ struct _InflateCore(Deinitable, Movable):
         """
         var n = len(data)
         if count_input and n > 0:
-            self.total_in += n
-            if (
-                limits.max_compressed_bytes >= 0
-                and self.total_in > limits.max_compressed_bytes
-            ):
-                raise CompressError.input_too_large(
-                    "compressed input exceeds max_compressed_bytes"
-                )
-        var basis = compressed_basis if compressed_basis >= 0 else self.total_in
+            self.budget.account_input(
+                n, limits, "compressed input exceeds max_compressed_bytes"
+            )
 
         ref fixed_lt = global_constant[_FIXED_LIT_TABLE]()
         ref fixed_dt = global_constant[_FIXED_DIST_TABLE]()
@@ -860,15 +851,12 @@ struct _InflateCore(Deinitable, Movable):
 
                 # Drain any aligned bytes buffered in bitbuf first.
                 while self.bitcnt >= 8 and self.stored_rem > 0:
-                    check_decompression_limits(
-                        self.total_out + 1, basis, limits
-                    )
+                    self.budget.account_output(1, compressed_basis, limits)
                     var b = UInt8(self.bitbuf & UInt64(0xFF))
                     self.bitbuf >>= UInt64(8)
                     self.bitcnt -= 8
                     out.push(b)
                     self._push_win_byte(b)
-                    self.total_out += 1
                     self.stored_rem -= 1
 
                 if self.stored_rem > 0:
@@ -882,9 +870,7 @@ struct _InflateCore(Deinitable, Movable):
                     var take = (
                         self.stored_rem if self.stored_rem < avail else avail
                     )
-                    check_decompression_limits(
-                        self.total_out + take, basis, limits
-                    )
+                    self.budget.account_output(take, compressed_basis, limits)
                     var slice = data.unsafe_subspan(offset=pos, length=take)
                     out.extend(slice)
                     # Update 32 KiB sliding window with the tail of slice.
@@ -929,7 +915,6 @@ struct _InflateCore(Deinitable, Movable):
                         if self.win_avail > _LZ_WINDOW:
                             self.win_avail = _LZ_WINDOW
                     pos += take
-                    self.total_out += take
                     self.stored_rem -= take
 
             elif self.state == _INF_DYN_HDR:
@@ -1074,13 +1059,10 @@ struct _InflateCore(Deinitable, Movable):
                         )
                     break
                 if sym < 256:
-                    check_decompression_limits(
-                        self.total_out + 1, basis, limits
-                    )
+                    self.budget.account_output(1, compressed_basis, limits)
                     var b = UInt8(sym)
                     out.push(b)
                     self._push_win_byte(b)
-                    self.total_out += 1
                 elif sym == 256:
                     if self.bfinal != 0:
                         self._align_byte()
@@ -1163,8 +1145,8 @@ struct _InflateCore(Deinitable, Movable):
                     raise CompressError.corrupt(
                         "distance exceeds sliding window"
                     )
-                check_decompression_limits(
-                    self.total_out + self.match_len, basis, limits
+                self.budget.account_output(
+                    self.match_len, compressed_basis, limits
                 )
                 out.reserve(self.match_len)
                 var wptr = self.window.unsafe_ptr()
@@ -1188,7 +1170,6 @@ struct _InflateCore(Deinitable, Movable):
                 self.win_avail += mlen
                 if self.win_avail > _LZ_WINDOW:
                     self.win_avail = _LZ_WINDOW
-                self.total_out += mlen
                 self.state = _INF_HUFF_LIT
 
         return pos
@@ -1494,7 +1475,7 @@ struct _DeflateEncoderCore(Deinitable, Movable):
         preserving all `pos & _LZ_WINDOW_MASK` slots in `prev`.
         """
         var wptr = self.win.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         unsafe_memmove(
             dest=wptr,
@@ -2172,7 +2153,7 @@ struct GzipDecoder(Deinitable, Movable):
     var _trailer_pos: Int
     var _out_crc: Crc32
     var _out_isize: UInt32
-    var _total_in: Int
+    var _budget: DecompressionBudget
 
     def __init__(out self):
         self._inf = _InflateCore()
@@ -2190,7 +2171,7 @@ struct GzipDecoder(Deinitable, Movable):
         self._trailer_pos = 0
         self._out_crc = Crc32()
         self._out_isize = 0
-        self._total_in = 0
+        self._budget = DecompressionBudget()
 
     def reset(mut self):
         self._inf.reset_all()
@@ -2204,7 +2185,7 @@ struct GzipDecoder(Deinitable, Movable):
         self._trailer_pos = 0
         self._out_crc.reset()
         self._out_isize = 0
-        self._total_in = 0
+        self._budget.reset()
 
     def _advance_header_stage(mut self, from_stage: UInt8):
         if from_stage < _GZ_HDR_FEXTRA_LEN and (self._flg & 0x04) != 0:
@@ -2230,17 +2211,10 @@ struct GzipDecoder(Deinitable, Movable):
         var n = len(chunk)
         if n == 0:
             return
-        self._total_in += n
-        if (
-            limits.max_compressed_bytes >= 0
-            and self._total_in > limits.max_compressed_bytes
-        ):
-            raise CompressError.input_too_large(
-                "gzip compressed input exceeds max_compressed_bytes"
-            )
-        var basis = (
-            compressed_basis if compressed_basis >= 0 else self._total_in
+        self._budget.account_input(
+            n, limits, "gzip compressed input exceeds max_compressed_bytes"
         )
+        var basis = self._budget.effective_basis(compressed_basis)
 
         var pos = 0
         while pos < n:
@@ -2509,7 +2483,7 @@ struct ZlibDecoder(Deinitable, Movable):
     var _trailer_buf: Array[UInt8, 4]
     var _trailer_pos: Int
     var _adler: Adler32
-    var _total_in: Int
+    var _budget: DecompressionBudget
 
     def __init__(out self):
         self._inf = _InflateCore()
@@ -2519,7 +2493,7 @@ struct ZlibDecoder(Deinitable, Movable):
         self._trailer_buf = Array[UInt8, 4](fill=UInt8(0))
         self._trailer_pos = 0
         self._adler = Adler32()
-        self._total_in = 0
+        self._budget = DecompressionBudget()
 
     def reset(mut self):
         self._inf.reset_all()
@@ -2527,7 +2501,7 @@ struct ZlibDecoder(Deinitable, Movable):
         self._hdr_pos = 0
         self._trailer_pos = 0
         self._adler.reset()
-        self._total_in = 0
+        self._budget.reset()
 
     def write(
         mut self,
@@ -2539,17 +2513,10 @@ struct ZlibDecoder(Deinitable, Movable):
         var n = len(chunk)
         if n == 0:
             return
-        self._total_in += n
-        if (
-            limits.max_compressed_bytes >= 0
-            and self._total_in > limits.max_compressed_bytes
-        ):
-            raise CompressError.input_too_large(
-                "zlib compressed input exceeds max_compressed_bytes"
-            )
-        var basis = (
-            compressed_basis if compressed_basis >= 0 else self._total_in
+        self._budget.account_input(
+            n, limits, "zlib compressed input exceeds max_compressed_bytes"
         )
+        var basis = self._budget.effective_basis(compressed_basis)
 
         var pos = 0
         while pos < n:

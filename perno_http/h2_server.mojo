@@ -300,25 +300,29 @@ struct _H2StreamSlot(Deinitable, not Movable):
 
     var body_slot: H2BodySlot
     var stream_id: UInt32
-    var conn_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var conn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var hpack_scratch: BytesMut
     var req_headers: HeaderMap
     var extended_protocol: Optional[Bytes]
     var pending_overflow: List[BodyEvent]
-    var pool_next: Optional[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
-    var alloc_prev: Optional[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
-    var alloc_next: Optional[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
+    var pool_next: Optional[MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]]
+    var alloc_prev: Optional[
+        MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]
+    ]
+    var alloc_next: Optional[
+        MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]
+    ]
     var detached_from_core: Bool
     var reader_open: Bool
     var abort_req_after_resp: Bool
 
     def __init__(
         out self,
-        conn_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        conn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         self.body_slot = H2BodySlot(
             capacity=32,
-            ctx=MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling(),
+            ctx=MutOpaquePointer[MutUnsafeUntrackedOrigin].unsafe_dangling(),
             on_consume_fn=_h2_slot_on_consume,
             on_abort_fn=_h2_slot_on_abort,
             free_slot_fn=_h2_slot_free,
@@ -340,7 +344,7 @@ struct _H2StreamSlot(Deinitable, not Movable):
         self.body_slot.ctx = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     def push_body_event(mut self, var ev: BodyEvent):
@@ -365,12 +369,12 @@ struct _H2StreamSlot(Deinitable, not Movable):
 @fieldwise_init
 struct _H2ActiveStream(Copyable, Defaultable, Movable, TrivialRegisterPassable):
     var stream_id: UInt32
-    var slot: MutPointer[_H2StreamSlot, MutUntrackedOrigin]
+    var slot: MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]
 
     def __init__(out self):
         self.stream_id = 0
         self.slot = MutPointer[
-            _H2StreamSlot, MutUntrackedOrigin
+            _H2StreamSlot, MutUnsafeUntrackedOrigin
         ].unsafe_dangling()
 
 
@@ -381,25 +385,29 @@ struct _H2ConnCore(Deinitable, not Movable):
     var codec: H2Codec
     var queue: _H2OutboundQueue
     var ctrl_scratch: BytesMut
-    var conn_info: ArcConnectionInfo
-    var date_cache: MutPointer[DateCache, MutUntrackedOrigin]
+    var conn_info: Optional[ArcConnectionInfo]
+    var date_cache: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var config: ServerConfig
 
     var active_streams: List[_H2ActiveStream]
     var active_index: H2StreamIndexMap
-    var slot_free_list: Optional[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
-    var alloc_head: Optional[MutPointer[_H2StreamSlot, MutUntrackedOrigin]]
+    var slot_free_list: Optional[
+        MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]
+    ]
+    var alloc_head: Optional[
+        MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]
+    ]
     var tearing_down: Bool
     var teardown_stop: StopSource
-    var stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]]
+    var stats: Optional[MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
-        conn_info: ArcConnectionInfo,
-        date_cache: MutPointer[DateCache, MutUntrackedOrigin],
+        conn_info: Optional[ArcConnectionInfo],
+        date_cache: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         config: ServerConfig,
         stats: Optional[
-            MutPointer[HttpRuntimeStats, MutUntrackedOrigin]
+            MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.codec = H2Codec(
@@ -421,7 +429,7 @@ struct _H2ConnCore(Deinitable, not Movable):
         self.stats = stats
 
     def _unlink_alloc(
-        mut self, sp: MutPointer[_H2StreamSlot, MutUntrackedOrigin]
+        mut self, sp: MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]
     ):
         if case .some(prev) = sp[].alloc_prev:
             prev[].alloc_next = sp[].alloc_next
@@ -455,7 +463,7 @@ struct _H2ConnCore(Deinitable, not Movable):
             sp[].alloc_prev = None
             sp[].alloc_next = None
             sp[].conn_ptr = MutOpaquePointer[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ].unsafe_dangling()
             sp[].detached_from_core = True
 
@@ -468,8 +476,8 @@ struct _H2ConnCore(Deinitable, not Movable):
 
     def acquire_slot(
         mut self, stream_id: UInt32
-    ) -> MutPointer[_H2StreamSlot, MutUntrackedOrigin]:
-        var sp: MutPointer[_H2StreamSlot, MutUntrackedOrigin]
+    ) -> MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]:
+        var sp: MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]
         if self.slot_free_list:
             var head = self.slot_free_list.unsafe_take()
             self.slot_free_list = head[].pool_next
@@ -481,7 +489,7 @@ struct _H2ConnCore(Deinitable, not Movable):
             var core_opaque = (
                 Pointer(to=self)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
 
             def _mk_slot() {imm core_opaque} -> _H2StreamSlot:
@@ -509,7 +517,7 @@ struct _H2ConnCore(Deinitable, not Movable):
     def add_active(
         mut self,
         stream_id: UInt32,
-        slot: MutPointer[_H2StreamSlot, MutUntrackedOrigin],
+        slot: MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin],
     ):
         var idx = len(self.active_streams)
         self.active_streams.append(_H2ActiveStream(stream_id, slot))
@@ -521,7 +529,7 @@ struct _H2ConnCore(Deinitable, not Movable):
 
     def remove_active_at(
         mut self, idx: Int
-    ) -> MutPointer[_H2StreamSlot, MutUntrackedOrigin]:
+    ) -> MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]:
         var removed_sid = self.active_streams[idx].stream_id
         var sp = self.active_streams[idx].slot
         var last = len(self.active_streams) - 1
@@ -535,7 +543,7 @@ struct _H2ConnCore(Deinitable, not Movable):
 
 
 def _h2_slot_on_consume(
-    ctx: MutOpaquePointer[MutUntrackedOrigin], consumed_bytes: Int
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], consumed_bytes: Int
 ):
     var sp = ctx.unsafe_bitcast[_H2StreamSlot]()
     sp[].drain_overflow_into_channel()
@@ -551,8 +559,8 @@ def _h2_slot_on_consume(
 
 
 def _h2_drain_slot_buffered(
-    sp: MutPointer[_H2StreamSlot, MutUntrackedOrigin],
-    core: MutPointer[_H2ConnCore, MutUntrackedOrigin],
+    sp: MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin],
+    core: MutPointer[_H2ConnCore, MutUnsafeUntrackedOrigin],
 ):
     # Drain unconsumed buffered DATA bytes so connection recv window never leaks
     var unconsumed = 0
@@ -575,7 +583,7 @@ def _h2_drain_slot_buffered(
         core[].flush_ctrl()
 
 
-def _h2_slot_on_abort(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _h2_slot_on_abort(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var sp = ctx.unsafe_bitcast[_H2StreamSlot]()
     if sp[].detached_from_core:
         while case .some(_) = sp[].body_slot.channel.try_recv():
@@ -597,14 +605,14 @@ def _h2_slot_on_abort(ctx: MutOpaquePointer[MutUntrackedOrigin]):
             active_sp[].reader_open = False
             H2BodySlot.release(
                 Pointer(to=active_sp[].body_slot).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
         else:
             sp[].reader_open = False
 
 
-def _h2_slot_free(slot_opaque: MutOpaquePointer[MutUntrackedOrigin]):
+def _h2_slot_free(slot_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var sp = slot_opaque.unsafe_bitcast[_H2StreamSlot]()
     while case .some(_) = sp[].body_slot.channel.try_recv():
         pass
@@ -650,8 +658,8 @@ def _send_h2_data_slice[
     I: Io
 ](
     mut io: I,
-    core: MutPointer[_H2ConnCore, MutUntrackedOrigin],
-    slot: MutPointer[_H2StreamSlot, MutUntrackedOrigin],
+    core: MutPointer[_H2ConnCore, MutUnsafeUntrackedOrigin],
+    slot: MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin],
     stream_id: UInt32,
     var data: Bytes,
     end_stream: Bool,
@@ -731,8 +739,8 @@ def _send_h2_response[
     I: Io
 ](
     mut io: I,
-    core: MutPointer[_H2ConnCore, MutUntrackedOrigin],
-    slot: MutPointer[_H2StreamSlot, MutUntrackedOrigin],
+    core: MutPointer[_H2ConnCore, MutUnsafeUntrackedOrigin],
+    slot: MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin],
     stream_id: UInt32,
     var resp: Response,
     is_head_req: Bool,
@@ -900,8 +908,8 @@ def _send_h2_response[
 struct _H2StreamTaskArg[S: Service & Copyable & Deinitable](
     Deinitable, Movable
 ):
-    var core: MutPointer[_H2ConnCore, MutUntrackedOrigin]
-    var slot: MutPointer[_H2StreamSlot, MutUntrackedOrigin]
+    var core: MutPointer[_H2ConnCore, MutUnsafeUntrackedOrigin]
+    var slot: MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin]
     var svc: Self.S
     var stream_id: UInt32
     var method: Method
@@ -913,8 +921,8 @@ struct _H2StreamTaskArg[S: Service & Copyable & Deinitable](
 
     def __init__(
         out self,
-        core: MutPointer[_H2ConnCore, MutUntrackedOrigin],
-        slot: MutPointer[_H2StreamSlot, MutUntrackedOrigin],
+        core: MutPointer[_H2ConnCore, MutUnsafeUntrackedOrigin],
+        slot: MutPointer[_H2StreamSlot, MutUnsafeUntrackedOrigin],
         var svc: Self.S,
         stream_id: UInt32,
         var method: Method,
@@ -970,7 +978,7 @@ def _h2_stream_fiber[
     if has_body:
         var bs = BodyStream.from_h2_slot(
             Pointer(to=slot[].body_slot).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ](),
             retain=True,
         )
@@ -985,7 +993,7 @@ def _h2_stream_fiber[
         headers=req_hdrs^,
         body=body^,
         extensions=req_ext^,
-        connection_info=Optional(core[].conn_info.copy()),
+        connection_info=core[].conn_info.copy(),
     )
 
     var resp: Response
@@ -1022,7 +1030,7 @@ def _h2_stream_fiber[
                 active_sp[].reader_open = False
                 H2BodySlot.release(
                     Pointer(to=active_sp[].body_slot).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 )
             else:
@@ -1039,7 +1047,9 @@ def _h2_stream_fiber[
         _ = core[].queue.enqueue_data_buf(io, rst_fbuf^, Bytes(), StopToken())
 
     H2BodySlot.release(
-        Pointer(to=slot[].body_slot).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=slot[].body_slot).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
     )
 
 
@@ -1050,12 +1060,12 @@ def _h2_stream_fiber[
 
 struct _H2WriterArg(Deinitable, Movable):
     var w_half: MaybeTlsWriteHalf[OwnedReadHalf, OwnedWriteHalf]
-    var core: MutPointer[_H2ConnCore, MutUntrackedOrigin]
+    var core: MutPointer[_H2ConnCore, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         var w_half: MaybeTlsWriteHalf[OwnedReadHalf, OwnedWriteHalf],
-        core: MutPointer[_H2ConnCore, MutUntrackedOrigin],
+        core: MutPointer[_H2ConnCore, MutUnsafeUntrackedOrigin],
     ):
         self.w_half = w_half^
         self.core = core
@@ -1168,12 +1178,14 @@ def serve_h2_connection[
 ](
     mut io: I,
     var stream: MaybeTlsStream[TcpStream],
-    conn_info: ArcConnectionInfo,
+    conn_info: Optional[ArcConnectionInfo],
     mut svc: S,
     mut date_cache: DateCache,
     config: ServerConfig,
     stop_token: StopToken = StopToken(),
-    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
+    stats: Optional[
+        MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
+    ] = None,
 ) raises:
     var slab = ConnReadSlab(
         slab_size=config.limits.read_slab_size,
@@ -1198,13 +1210,15 @@ def serve_h2_connection_with_slab[
 ](
     mut io: I,
     var stream: MaybeTlsStream[TcpStream],
-    conn_info: ArcConnectionInfo,
+    conn_info: Optional[ArcConnectionInfo],
     var initial_slab: ConnReadSlab,
     mut svc: S,
     mut date_cache: DateCache,
     config: ServerConfig,
     stop_token: StopToken = StopToken(),
-    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
+    stats: Optional[
+        MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
+    ] = None,
 ) raises:
     """Drives an HTTP/2 server connection over `MaybeTlsStream[TcpStream].into_split(io)`.
     """
@@ -1221,11 +1235,13 @@ def serve_h2_connection_with_slab[
     var slab = initial_slab^
     var core = _H2ConnCore(
         conn_info,
-        Pointer(to=date_cache).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=date_cache).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         config,
         stats,
     )
-    var core_ptr = Pointer(to=core).unsafe_origin_cast[MutUntrackedOrigin]()
+    var core_ptr = Pointer(to=core).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     # Queue server initial SETTINGS + optional conn WINDOW_UPDATE
     core.codec.encode_local_initial_settings(core.ctrl_scratch)
@@ -1290,7 +1306,7 @@ def serve_h2_connection_with_slab[
                             _ = core.remove_active_at(aidx)
                             H2BodySlot.release(
                                 Pointer(to=sp[].body_slot).unsafe_origin_cast[
-                                    MutUntrackedOrigin
+                                    MutUnsafeUntrackedOrigin
                                 ]()
                             )
                     else:
@@ -1360,7 +1376,7 @@ def serve_h2_connection_with_slab[
                         sp[].reader_open = True
                         H2BodySlot.retain(
                             Pointer(to=sp[].body_slot).unsafe_origin_cast[
-                                MutUntrackedOrigin
+                                MutUnsafeUntrackedOrigin
                             ]()
                         )
                         core.add_active(ev.stream_id, sp)
@@ -1398,19 +1414,23 @@ def serve_h2_connection_with_slab[
                                 H2BodySlot.release(
                                     Pointer(
                                         to=active_sp2[].body_slot
-                                    ).unsafe_origin_cast[MutUntrackedOrigin]()
+                                    ).unsafe_origin_cast[
+                                        MutUnsafeUntrackedOrigin
+                                    ]()
                                 )
                             elif sp[].reader_open:
                                 sp[].reader_open = False
                                 H2BodySlot.release(
                                     Pointer(
                                         to=sp[].body_slot
-                                    ).unsafe_origin_cast[MutUntrackedOrigin]()
+                                    ).unsafe_origin_cast[
+                                        MutUnsafeUntrackedOrigin
+                                    ]()
                                 )
                         # Release the unspawned stream task's initial ref
                         H2BodySlot.release(
                             Pointer(to=sp[].body_slot).unsafe_origin_cast[
-                                MutUntrackedOrigin
+                                MutUnsafeUntrackedOrigin
                             ]()
                         )
                         core.codec.mark_local_rst_stream(
@@ -1439,7 +1459,7 @@ def serve_h2_connection_with_slab[
                         _ = core.remove_active_at(aidx)
                         H2BodySlot.release(
                             Pointer(to=sp[].body_slot).unsafe_origin_cast[
-                                MutUntrackedOrigin
+                                MutUnsafeUntrackedOrigin
                             ]()
                         )
                 else:
@@ -1469,7 +1489,7 @@ def serve_h2_connection_with_slab[
                     _ = core.remove_active_at(aidx)
                     H2BodySlot.release(
                         Pointer(to=sp[].body_slot).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ]()
                     )
                 core.queue.window_notify.notify_all()
@@ -1621,7 +1641,9 @@ def serve_h2_connection_with_slab[
         )
         sp[].reader_open = False
         H2BodySlot.release(
-            Pointer(to=sp[].body_slot).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=sp[].body_slot).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
         )
 
     core.queue.mark_closed()

@@ -65,7 +65,7 @@ from perno_http.version import Version
 struct _H1LeaseGuard(Deinitable, Movable):
     """RAII holder for lazily allocated per-connection `H1ServerBodyLease`."""
 
-    var lease: Optional[MutPointer[H1ServerBodyLease, MutUntrackedOrigin]]
+    var lease: Optional[MutPointer[H1ServerBodyLease, MutUnsafeUntrackedOrigin]]
 
     @inline(.always)
     def __init__(out self):
@@ -74,10 +74,12 @@ struct _H1LeaseGuard(Deinitable, Movable):
     @inline(.always)
     def get_or_alloc(
         mut self,
-        stream_ptr: MutPointer[MaybeTlsStream[TcpStream], MutUntrackedOrigin],
-        slab_ptr: MutPointer[ConnReadSlab, MutUntrackedOrigin],
-        state_ptr: MutOpaquePointer[MutUntrackedOrigin],
-    ) -> MutPointer[H1ServerBodyLease, MutUntrackedOrigin]:
+        stream_ptr: MutPointer[
+            MaybeTlsStream[TcpStream], MutUnsafeUntrackedOrigin
+        ],
+        slab_ptr: MutPointer[ConnReadSlab, MutUnsafeUntrackedOrigin],
+        state_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    ) -> MutPointer[H1ServerBodyLease, MutUnsafeUntrackedOrigin]:
         if case .some(ptr) = self.lease:
             return ptr
         var ptr = H1ServerBodyLease.allocate(stream_ptr, slab_ptr, state_ptr)
@@ -109,24 +111,28 @@ struct _H1LeaseGuard(Deinitable, Movable):
 
 
 struct _H1ServerBodyState(Defaultable, Deinitable, Movable):
-    var parser: MutPointer[H1Parser, MutUntrackedOrigin]
+    var parser: MutPointer[H1Parser, MutUnsafeUntrackedOrigin]
     var aborted: Bool
     var had_error: Bool
 
     def __init__(out self):
-        self.parser = MutPointer[H1Parser, MutUntrackedOrigin].unsafe_dangling()
+        self.parser = MutPointer[
+            H1Parser, MutUnsafeUntrackedOrigin
+        ].unsafe_dangling()
         self.aborted = False
         self.had_error = False
 
-    def __init__(out self, parser: MutPointer[H1Parser, MutUntrackedOrigin]):
+    def __init__(
+        out self, parser: MutPointer[H1Parser, MutUnsafeUntrackedOrigin]
+    ):
         self.parser = parser
         self.aborted = False
         self.had_error = False
 
 
 def _h1_server_body_step(
-    state_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    slab_ptr: MutPointer[ConnReadSlab, MutUntrackedOrigin],
+    state_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    slab_ptr: MutPointer[ConnReadSlab, MutUnsafeUntrackedOrigin],
     is_eof: Bool,
     mut out_event: Optional[BodyEvent],
 ) -> Int32:
@@ -139,7 +145,9 @@ def _h1_server_body_step(
         return H1_STEP_EVENT
 
 
-def _h1_server_body_abort(state_opaque: MutOpaquePointer[MutUntrackedOrigin]):
+def _h1_server_body_abort(
+    state_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+):
     var st = state_opaque.unsafe_bitcast[_H1ServerBodyState]()
     st[].aborted = True
 
@@ -364,7 +372,7 @@ def serve_h1_connection[
 ](
     mut io: I,
     var stream: MaybeTlsStream[TcpStream],
-    conn_info: ArcConnectionInfo,
+    conn_info: Optional[ArcConnectionInfo],
     mut svc: S,
     mut date_cache: DateCache,
     config: ServerConfig,
@@ -395,13 +403,15 @@ def serve_h1_connection[
 ](
     mut io: I,
     var stream: MaybeTlsStream[TcpStream],
-    conn_info: ArcConnectionInfo,
+    conn_info: Optional[ArcConnectionInfo],
     mut svc: S,
     mut date_cache: DateCache,
     config: ServerConfig,
     mut upgrade_handler: U,
     stop_token: StopToken = StopToken(),
-    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
+    stats: Optional[
+        MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
+    ] = None,
 ) raises:
     var slab = ConnReadSlab(
         slab_size=config.limits.read_slab_size,
@@ -428,14 +438,16 @@ def serve_h1_connection_with_slab[
 ](
     mut io: I,
     var stream: MaybeTlsStream[TcpStream],
-    conn_info: ArcConnectionInfo,
+    conn_info: Optional[ArcConnectionInfo],
     var initial_slab: ConnReadSlab,
     mut svc: S,
     mut date_cache: DateCache,
     config: ServerConfig,
     mut upgrade_handler: U,
     stop_token: StopToken = StopToken(),
-    stats: Optional[MutPointer[HttpRuntimeStats, MutUntrackedOrigin]] = None,
+    stats: Optional[
+        MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]
+    ] = None,
 ) raises:
     """Drives an HTTP/1.1 connection over `MaybeTlsStream[TcpStream]` using `initial_slab`.
 
@@ -456,7 +468,7 @@ def serve_h1_connection_with_slab[
     comptime if U != NoopUpgradeHandler:
         _ = spare_upgrade_ext._ensure_box()
     var body_state = _H1ServerBodyState(
-        Pointer(to=parser).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=parser).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var lease_guard = _H1LeaseGuard()
 
@@ -677,18 +689,18 @@ def serve_h1_connection_with_slab[
                 if not fast_buffered:
                     var lease = lease_guard.get_or_alloc(
                         Pointer(to=stream).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ](),
                         Pointer(to=slab).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ](),
                         Pointer(to=body_state)
                         .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin](),
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                     )
                     var gen = lease[].begin_request(
                         pending_100_continue=pending_100,
-                        read_timeout=None,
+                        read_timeout=config.body_read_timeout,
                         stop_token=stop_token,
                     )
                     used_stream_lease = True
@@ -726,7 +738,7 @@ def serve_h1_connection_with_slab[
                 headers=headers^,
                 body=req_body^,
                 extensions=req_extensions^,
-                connection_info=Optional(conn_info.copy()),
+                connection_info=conn_info.copy(),
             )
             headers = HeaderMap()
 
@@ -863,7 +875,7 @@ def serve_h1_connection_with_slab[
                     version=head.version,
                     headers=saved_upgrade_headers^,
                     extensions=upgrade_capture^.try_into_unique_extensions(),
-                    connection_info=Optional(conn_info.copy()),
+                    connection_info=conn_info.copy(),
                 )
                 try:
                     upgrade_handler.on_upgrade(

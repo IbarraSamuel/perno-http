@@ -35,7 +35,7 @@ from perno_compress.spi import (
 )
 
 
-comptime _PthreadOpaque = MutOpaquePointer[MutUntrackedOrigin]
+comptime _PthreadOpaque = MutOpaquePointer[MutUnsafeUntrackedOrigin]
 comptime _PthreadStartFn = def(_PthreadOpaque) thin abi(.c) -> Optional[
     _PthreadOpaque
 ]
@@ -116,14 +116,14 @@ struct _WorkerArg(Movable):
     var tid: Int
     var zstd_lib: ArcPointer[ZstdLib]
     var brotli_lib: ArcPointer[BrotliLib]
-    var ok_count: MutPointer[Atomic[Int], MutUntrackedOrigin]
+    var ok_count: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         tid: Int,
         var zstd_lib: ArcPointer[ZstdLib],
         var brotli_lib: ArcPointer[BrotliLib],
-        ok_count: MutPointer[Atomic[Int], MutUntrackedOrigin],
+        ok_count: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin],
     ):
         self.tid = tid
         self.zstd_lib = zstd_lib^
@@ -195,7 +195,9 @@ def test_multithread_tsan_shared_libs_and_shard_local_codecs() raises:
     var zstd_lib = ArcPointer(ZstdLib())
     var brotli_lib = ArcPointer(BrotliLib())
     var ok_count = Atomic[Int](0)
-    var ok_ptr = Pointer(to=ok_count).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ok_ptr = Pointer(to=ok_count).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     var args = List[_WorkerArg](capacity=N_THREADS)
     for t in range(N_THREADS):
@@ -208,12 +210,12 @@ def test_multithread_tsan_shared_libs_and_shard_local_codecs() raises:
         var tid_ptr = (
             Pointer(to=tids[t])
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var arg_ptr = (
             Pointer(to=args[t])
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var rc = external_call["pthread_create", c_int](
             tid_ptr,

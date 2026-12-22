@@ -3,26 +3,32 @@
 from std.memory import MutPointer, Pointer
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
-from perno import sim_run
+from perno import (
+    Duration,
+    FiberIo,
+    IoError,
+    IoGroup,
+    SockAddr,
+    StopSource,
+    StopToken,
+    TcpListener,
+    TcpStream,
+    sim_run,
+)
 from perno.bytes import Bytes, BytesMut
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.stop import StopSource, StopToken
-from perno.io.tcp import SockAddr, TcpListener, TcpStream
-from perno.io.traits import Io, IoGroup
-from perno.sched.runtime import FiberIo, SimProactor
 from perno.service import Service
-from perno.sync.primitives import LocalNotify
-from perno_tls.acceptor import TlsAcceptor
-from perno_tls.certs import CertKeyPair, RootCertStore
-from perno_tls.config import (
+from perno.spi import Io, LocalNotify, SimProactor
+from perno_tls import (
+    CertKeyPair,
+    RootCertStore,
+    TlsAcceptor,
     TlsClientConfig,
     TlsConfig,
+    TlsConnector,
     TlsProtocolPreset,
     TlsServerConfig,
+    TlsStream,
 )
-from perno_tls.connector import TlsConnector
-from perno_tls.stream import TlsStream
 
 from perno_http.body import Body, BodyStream
 from perno_http.date_cache import DateCache
@@ -328,18 +334,18 @@ def _set_sim_wall_secs_h2(mut io: FiberIo[SimProactor], target_secs: Int64):
 
 
 struct _H2SrvArg(Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var listener: TcpListener
-    var svc: MutPointer[_H2SuiteService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[_H2SuiteService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var listener: TcpListener,
-        svc: MutPointer[_H2SuiteService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[_H2SuiteService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -379,10 +385,10 @@ def test_h2_multiplexing_trailers_and_unread_rst() raises:
         var grp = IoGroup.for_io(io)
         var tok = stop_src.token()
         var sarg = _H2SrvArg(
-            Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             listener^,
-            Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             tok,
         )
         grp.spawn(io, sarg^, _h2_srv_entry, usable_stack_bytes=256 * 1024)
@@ -508,10 +514,10 @@ def test_h2_flow_control_large_bodies_and_ctrl_priority() raises:
         var grp = IoGroup.for_io(io)
         var tok = stop_src.token()
         var sarg = _H2SrvArg(
-            Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             listener^,
-            Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             tok,
         )
         grp.spawn(io, sarg^, _h2_srv_entry, usable_stack_bytes=256 * 1024)
@@ -637,10 +643,10 @@ def test_h2_connect_and_two_phase_goaway_drain() raises:
         var grp = IoGroup.for_io(io)
         var tok = stop_src.token()
         var sarg = _H2SrvArg(
-            Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             listener^,
-            Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             tok,
         )
         grp.spawn(io, sarg^, _h2_srv_entry, usable_stack_bytes=256 * 1024)
@@ -765,10 +771,10 @@ def test_h2_tls13_alpn_h2() raises:
         var tok = stop_src.token()
 
         var sarg = _H2SrvArg(
-            Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             listener^,
-            Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             tok,
         )
         grp.spawn(io, sarg^, _h2_srv_entry, usable_stack_bytes=256 * 1024)
@@ -826,7 +832,7 @@ struct _H2SlowBigService(Copyable, Deinitable, Movable, Service):
     comptime Response = Response
     comptime Error = HttpError
 
-    var entered: MutPointer[LocalNotify, MutUntrackedOrigin]
+    var entered: MutPointer[LocalNotify, MutUnsafeUntrackedOrigin]
 
     def call[
         I: Io
@@ -848,18 +854,18 @@ struct _H2SlowBigService(Copyable, Deinitable, Movable, Service):
 
 
 struct _H2SlowSrvArg(Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var listener: TcpListener
-    var svc: MutPointer[_H2SlowBigService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[_H2SlowBigService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var listener: TcpListener,
-        svc: MutPointer[_H2SlowBigService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[_H2SlowBigService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -899,7 +905,7 @@ def test_h2_inflight_large_response_finishes_on_stop_drain() raises:
         var srv = HttpServer(cfg^)
         var entered = LocalNotify()
         var svc = _H2SlowBigService(
-            Pointer(to=entered).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=entered).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var dc = DateCache()
         var listener = TcpListener.bind(io, SockAddr.localhost(0))
@@ -910,10 +916,10 @@ def test_h2_inflight_large_response_finishes_on_stop_drain() raises:
         grp.spawn(
             io,
             _H2SlowSrvArg(
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 listener^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _h2_slow_srv_entry,

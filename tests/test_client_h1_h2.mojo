@@ -17,11 +17,16 @@ from perno import (
     sim_run,
 )
 from perno.bytes import Bytes, BytesMut
-from perno.io.traits import Io, IoGroup
-from perno.proactor import SimProactor
 from perno.sched import RuntimeApp
 from perno.service import Service
-from perno.spi import Proactor, Runtime, with_default_runtime
+from perno.spi import (
+    Io,
+    IoGroup,
+    Proactor,
+    Runtime,
+    SimProactor,
+    with_default_runtime,
+)
 from perno_tls import (
     CertKeyPair,
     MaybeTlsStream,
@@ -176,7 +181,7 @@ struct _ClientTestService(Copyable, Deinitable, Movable, Service):
     comptime Response = Response
     comptime Error = HttpError
 
-    var accept_count: MutPointer[Int, MutUntrackedOrigin]
+    var accept_count: MutPointer[Int, MutUnsafeUntrackedOrigin]
     var redirect_port: UInt16
     var alt_port: UInt16
 
@@ -420,18 +425,18 @@ struct _ClientTestService(Copyable, Deinitable, Movable, Service):
 
 
 struct _SrvListenArg(Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var l: TcpListener
-    var svc: MutPointer[_ClientTestService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[_ClientTestService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var l: TcpListener,
-        svc: MutPointer[_ClientTestService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[_ClientTestService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -472,7 +477,7 @@ def test_client_service_and_direct_client_connection() raises:
         var acc_cnt = 0
         var srv = HttpServer(ServerConfig())
         var svc = _ClientTestService(
-            Pointer(to=acc_cnt).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=acc_cnt).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             UInt16(0),
             UInt16(0),
         )
@@ -485,10 +490,10 @@ def test_client_service_and_direct_client_connection() raises:
         grp.spawn(
             io,
             _SrvListenArg(
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 l^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _srv_listen_entry,
@@ -577,15 +582,15 @@ def test_client_service_and_direct_client_connection() raises:
 
 
 struct _LifoReqArg(Deinitable, Movable):
-    var client: MutPointer[HttpClient, MutUntrackedOrigin]
+    var client: MutPointer[HttpClient, MutUnsafeUntrackedOrigin]
     var url: String
-    var out_port: MutPointer[String, MutUntrackedOrigin]
+    var out_port: MutPointer[String, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
-        client: MutPointer[HttpClient, MutUntrackedOrigin],
+        client: MutPointer[HttpClient, MutUnsafeUntrackedOrigin],
         url: String,
-        out_port: MutPointer[String, MutUntrackedOrigin],
+        out_port: MutPointer[String, MutUnsafeUntrackedOrigin],
     ):
         self.client = client
         self.url = url
@@ -603,7 +608,7 @@ def test_h1_lifo_pool_reuse_and_unread_body_drain_vs_eviction() raises:
         var acc_cnt = 0
         var srv = HttpServer(ServerConfig())
         var svc = _ClientTestService(
-            Pointer(to=acc_cnt).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=acc_cnt).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             UInt16(0),
             UInt16(0),
         )
@@ -616,10 +621,10 @@ def test_h1_lifo_pool_reuse_and_unread_body_drain_vs_eviction() raises:
         grp.spawn(
             io,
             _SrvListenArg(
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 l^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _srv_listen_entry,
@@ -643,9 +648,11 @@ def test_h1_lifo_pool_reuse_and_unread_body_drain_vs_eviction() raises:
             cgrp.spawn(
                 io,
                 _LifoReqArg(
-                    c._ptr.unsafe_origin_cast[MutUntrackedOrigin](),
+                    c._ptr.unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                     slow_url,
-                    Pointer(to=p1).unsafe_origin_cast[MutUntrackedOrigin](),
+                    Pointer(to=p1).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                 ),
                 _lifo_req_task,
                 usable_stack_bytes=256 * 1024,
@@ -655,9 +662,11 @@ def test_h1_lifo_pool_reuse_and_unread_body_drain_vs_eviction() raises:
             cgrp.spawn(
                 io,
                 _LifoReqArg(
-                    c._ptr.unsafe_origin_cast[MutUntrackedOrigin](),
+                    c._ptr.unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                     slow_url,
-                    Pointer(to=p2).unsafe_origin_cast[MutUntrackedOrigin](),
+                    Pointer(to=p2).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                 ),
                 _lifo_req_task,
                 usable_stack_bytes=256 * 1024,
@@ -719,19 +728,19 @@ def test_h1_lifo_pool_reuse_and_unread_body_drain_vs_eviction() raises:
 
 
 struct _H2PoolReqArg(Deinitable, Movable):
-    var client: MutPointer[HttpClient, MutUntrackedOrigin]
+    var client: MutPointer[HttpClient, MutUnsafeUntrackedOrigin]
     var url: String
     var stop_token: StopToken
-    var ok_count: MutPointer[Int, MutUntrackedOrigin]
-    var err_count: MutPointer[Int, MutUntrackedOrigin]
+    var ok_count: MutPointer[Int, MutUnsafeUntrackedOrigin]
+    var err_count: MutPointer[Int, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
-        client: MutPointer[HttpClient, MutUntrackedOrigin],
+        client: MutPointer[HttpClient, MutUnsafeUntrackedOrigin],
         url: String,
         stop_token: StopToken,
-        ok_count: MutPointer[Int, MutUntrackedOrigin],
-        err_count: MutPointer[Int, MutUntrackedOrigin],
+        ok_count: MutPointer[Int, MutUnsafeUntrackedOrigin],
+        err_count: MutPointer[Int, MutUnsafeUntrackedOrigin],
     ):
         self.client = client
         self.url = url
@@ -757,10 +766,10 @@ def _h2_pool_req_task(
 struct _CountingTlsAcceptArg(Deinitable, Movable):
     var l: TcpListener
     var acc: TlsAcceptor
-    var svc: MutPointer[_ClientTestService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
-    var cfg: MutPointer[ServerConfig, MutUntrackedOrigin]
-    var accept_count: MutPointer[Int, MutUntrackedOrigin]
+    var svc: MutPointer[_ClientTestService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
+    var cfg: MutPointer[ServerConfig, MutUnsafeUntrackedOrigin]
+    var accept_count: MutPointer[Int, MutUnsafeUntrackedOrigin]
     var delay_first_ms: Int
     var tok: StopToken
 
@@ -768,10 +777,10 @@ struct _CountingTlsAcceptArg(Deinitable, Movable):
         out self,
         var l: TcpListener,
         var acc: TlsAcceptor,
-        svc: MutPointer[_ClientTestService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
-        cfg: MutPointer[ServerConfig, MutUntrackedOrigin],
-        accept_count: MutPointer[Int, MutUntrackedOrigin],
+        svc: MutPointer[_ClientTestService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
+        cfg: MutPointer[ServerConfig, MutUnsafeUntrackedOrigin],
+        accept_count: MutPointer[Int, MutUnsafeUntrackedOrigin],
         delay_first_ms: Int,
         tok: StopToken,
     ):
@@ -789,18 +798,18 @@ struct _CountingTlsAcceptArg(Deinitable, Movable):
 
 
 struct _TlsConnSrvArg(Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var stream: MaybeTlsStream[TcpStream]
-    var svc: MutPointer[_ClientTestService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[_ClientTestService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var stream: MaybeTlsStream[TcpStream],
-        svc: MutPointer[_ClientTestService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[_ClientTestService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -851,7 +860,7 @@ def _counting_tls_accept_loop(
     var delay_ms = a.delay_first_ms
     var tok = a.tok.copy()
     var srv = HttpServer(cfgp[].copy())
-    var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
+    var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var l = a^.into_listener()
     var grp = IoGroup.for_io(io)
     var first = True
@@ -895,7 +904,7 @@ def test_h2_alpn_coalescing_leader_cancel_alpn_fallback_and_rst() raises:
         var conn = _make_tls_connector([String("h2"), String("http/1.1")])
         var cfg = ServerConfig()
         var svc = _ClientTestService(
-            Pointer(to=acc_cnt).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=acc_cnt).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             UInt16(0),
             UInt16(0),
         )
@@ -910,10 +919,12 @@ def test_h2_alpn_coalescing_leader_cancel_alpn_fallback_and_rst() raises:
             _CountingTlsAcceptArg(
                 l^,
                 acc^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=cfg).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=acc_cnt).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=cfg).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=acc_cnt).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 0,
                 tok,
             ),
@@ -933,14 +944,16 @@ def test_h2_alpn_coalescing_leader_cancel_alpn_fallback_and_rst() raises:
                     cgrp.spawn(
                         io,
                         _H2PoolReqArg(
-                            c._ptr.unsafe_origin_cast[MutUntrackedOrigin](),
+                            c._ptr.unsafe_origin_cast[
+                                MutUnsafeUntrackedOrigin
+                            ](),
                             url,
                             StopToken(),
                             Pointer(to=ok_cnt).unsafe_origin_cast[
-                                MutUntrackedOrigin
+                                MutUnsafeUntrackedOrigin
                             ](),
                             Pointer(to=err_cnt).unsafe_origin_cast[
-                                MutUntrackedOrigin
+                                MutUnsafeUntrackedOrigin
                             ](),
                         ),
                         _h2_pool_req_task,
@@ -997,7 +1010,7 @@ def test_h2_alpn_coalescing_leader_cancel_alpn_fallback_and_rst() raises:
         var conn = _make_tls_connector([String("h2"), String("http/1.1")])
         var cfg = ServerConfig()
         var svc = _ClientTestService(
-            Pointer(to=acc_cnt).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=acc_cnt).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             UInt16(0),
             UInt16(0),
         )
@@ -1012,10 +1025,12 @@ def test_h2_alpn_coalescing_leader_cancel_alpn_fallback_and_rst() raises:
             _CountingTlsAcceptArg(
                 l^,
                 acc^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=cfg).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=acc_cnt).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=cfg).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=acc_cnt).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 20,  # delay first accept so leader can be cancelled mid-flight!
                 tok,
             ),
@@ -1036,14 +1051,14 @@ def test_h2_alpn_coalescing_leader_cancel_alpn_fallback_and_rst() raises:
                 cgrp.spawn(
                     io,
                     _H2PoolReqArg(
-                        c._ptr.unsafe_origin_cast[MutUntrackedOrigin](),
+                        c._ptr.unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                         url,
                         leader_ss.token(),
                         Pointer(to=leader_ok).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ](),
                         Pointer(to=leader_err).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ](),
                     ),
                     _h2_pool_req_task,
@@ -1052,14 +1067,14 @@ def test_h2_alpn_coalescing_leader_cancel_alpn_fallback_and_rst() raises:
                 cgrp.spawn(
                     io,
                     _H2PoolReqArg(
-                        c._ptr.unsafe_origin_cast[MutUntrackedOrigin](),
+                        c._ptr.unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                         url,
                         StopToken(),
                         Pointer(to=waiter_ok).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ](),
                         Pointer(to=waiter_err).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ](),
                     ),
                     _h2_pool_req_task,
@@ -1098,7 +1113,7 @@ def test_h2_alpn_coalescing_leader_cancel_alpn_fallback_and_rst() raises:
         var conn = _make_tls_connector([String("h2"), String("http/1.1")])
         var cfg = ServerConfig()
         var svc = _ClientTestService(
-            Pointer(to=acc_cnt).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=acc_cnt).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             UInt16(0),
             UInt16(0),
         )
@@ -1113,10 +1128,12 @@ def test_h2_alpn_coalescing_leader_cancel_alpn_fallback_and_rst() raises:
             _CountingTlsAcceptArg(
                 l^,
                 acc^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=cfg).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=acc_cnt).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=cfg).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=acc_cnt).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 0,
                 tok,
             ),
@@ -1176,12 +1193,12 @@ def test_h2_alpn_coalescing_leader_cancel_alpn_fallback_and_rst() raises:
 
 struct _GoawayRawServerArg(Deinitable, Movable):
     var listener: TcpListener
-    var goaway_sent: MutPointer[Bool, MutUntrackedOrigin]
+    var goaway_sent: MutPointer[Bool, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         var listener: TcpListener,
-        goaway_sent: MutPointer[Bool, MutUntrackedOrigin],
+        goaway_sent: MutPointer[Bool, MutUnsafeUntrackedOrigin],
     ):
         self.listener = listener^
         self.goaway_sent = goaway_sent
@@ -1283,15 +1300,15 @@ def _goaway_raw_server_task(
 
 
 struct _GoawayReqArg(Deinitable, Movable):
-    var client: MutPointer[HttpClient, MutUntrackedOrigin]
+    var client: MutPointer[HttpClient, MutUnsafeUntrackedOrigin]
     var url: String
-    var out_body: MutPointer[String, MutUntrackedOrigin]
+    var out_body: MutPointer[String, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
-        client: MutPointer[HttpClient, MutUntrackedOrigin],
+        client: MutPointer[HttpClient, MutUnsafeUntrackedOrigin],
         url: String,
-        out_body: MutPointer[String, MutUntrackedOrigin],
+        out_body: MutPointer[String, MutUnsafeUntrackedOrigin],
     ):
         self.client = client
         self.url = url
@@ -1315,7 +1332,7 @@ def test_h2_goaway_immediate_eviction_while_inflight_finishes() raises:
             _GoawayRawServerArg(
                 l^,
                 Pointer(to=goaway_sent).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ](),
             ),
             _goaway_raw_server_task,
@@ -1331,9 +1348,11 @@ def test_h2_goaway_immediate_eviction_while_inflight_finishes() raises:
             cgrp.spawn(
                 io,
                 _GoawayReqArg(
-                    c._ptr.unsafe_origin_cast[MutUntrackedOrigin](),
+                    c._ptr.unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                     url,
-                    Pointer(to=b1).unsafe_origin_cast[MutUntrackedOrigin](),
+                    Pointer(to=b1).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                 ),
                 _goaway_req_task,
                 usable_stack_bytes=256 * 1024,
@@ -1370,14 +1389,14 @@ def test_h2_goaway_immediate_eviction_while_inflight_finishes() raises:
 
 struct _StaleRetryServerArg(Deinitable, Movable):
     var listener: TcpListener
-    var post_attempts: MutPointer[Int, MutUntrackedOrigin]
-    var get_after_write_attempts: MutPointer[Int, MutUntrackedOrigin]
+    var post_attempts: MutPointer[Int, MutUnsafeUntrackedOrigin]
+    var get_after_write_attempts: MutPointer[Int, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         var listener: TcpListener,
-        post_attempts: MutPointer[Int, MutUntrackedOrigin],
-        get_after_write_attempts: MutPointer[Int, MutUntrackedOrigin],
+        post_attempts: MutPointer[Int, MutUnsafeUntrackedOrigin],
+        get_after_write_attempts: MutPointer[Int, MutUnsafeUntrackedOrigin],
     ):
         self.listener = listener^
         self.post_attempts = post_attempts
@@ -1451,10 +1470,10 @@ def test_h1_stale_detection_and_no_auto_retry_after_wire_write() raises:
             _StaleRetryServerArg(
                 l^,
                 Pointer(to=post_attempts).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ](),
                 Pointer(to=get_attempts).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ](),
             ),
             _stale_retry_server_task,
@@ -1770,12 +1789,12 @@ def test_redirects_policy_and_rfc_semantics() raises:
         var srv_tls = HttpServer(ServerConfig(tls_acceptor=Optional(tls_acc^)))
 
         var svc1 = _ClientTestService(
-            Pointer(to=acc_cnt1).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=acc_cnt1).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             addr1.port(),
             addr2.port(),
         )
         var svc2 = _ClientTestService(
-            Pointer(to=acc_cnt2).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=acc_cnt2).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             addr2.port(),
             addr1.port(),
         )
@@ -1786,10 +1805,10 @@ def test_redirects_policy_and_rfc_semantics() raises:
         sgrp.spawn(
             io,
             _SrvListenArg(
-                Pointer(to=srv1).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv1).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 l1^,
-                Pointer(to=svc1).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc1).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _srv_listen_entry,
@@ -1798,10 +1817,10 @@ def test_redirects_policy_and_rfc_semantics() raises:
         sgrp.spawn(
             io,
             _SrvListenArg(
-                Pointer(to=srv2).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv2).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 l2^,
-                Pointer(to=svc2).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc2).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _srv_listen_entry,
@@ -1810,10 +1829,12 @@ def test_redirects_policy_and_rfc_semantics() raises:
         sgrp.spawn(
             io,
             _SrvListenArg(
-                Pointer(to=srv_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv_tls).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 l_tls^,
-                Pointer(to=svc1).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc1).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _srv_listen_entry,
@@ -1858,12 +1879,12 @@ def test_redirects_policy_and_rfc_semantics() raises:
 
 struct _RawGoawaySrvArg(Deinitable, Movable):
     var listener: TcpListener
-    var saw_goaway: MutPointer[Bool, MutUntrackedOrigin]
+    var saw_goaway: MutPointer[Bool, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         var listener: TcpListener,
-        saw_goaway: MutPointer[Bool, MutUntrackedOrigin],
+        saw_goaway: MutPointer[Bool, MutUnsafeUntrackedOrigin],
     ):
         self.listener = listener^
         self.saw_goaway = saw_goaway
@@ -1969,7 +1990,7 @@ def test_client_no_tls_tier1_config_bounded_redirect_drain_and_h2_close_goaway()
         var acc_cnt = 0
         var srv = HttpServer(ServerConfig())
         var svc = _ClientTestService(
-            Pointer(to=acc_cnt).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=acc_cnt).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             UInt16(0),
             UInt16(0),
         )
@@ -1982,10 +2003,10 @@ def test_client_no_tls_tier1_config_bounded_redirect_drain_and_h2_close_goaway()
         sgrp.spawn(
             io,
             _SrvListenArg(
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 l^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _srv_listen_entry,
@@ -2032,7 +2053,9 @@ def test_client_no_tls_tier1_config_bounded_redirect_drain_and_h2_close_goaway()
             io,
             _RawGoawaySrvArg(
                 l2^,
-                Pointer(to=saw_goaway).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=saw_goaway).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
             ),
             _raw_goaway_h2_srv,
             usable_stack_bytes=256 * 1024,
@@ -2059,18 +2082,18 @@ def test_client_no_tls_tier1_config_bounded_redirect_drain_and_h2_close_goaway()
 
 
 struct _ProbePlainConnArg(Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var stream: MaybeTlsStream[TcpStream]
-    var svc: MutPointer[_ClientTestService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[_ClientTestService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var stream: MaybeTlsStream[TcpStream],
-        svc: MutPointer[_ClientTestService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[_ClientTestService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -2115,20 +2138,20 @@ def _probe_conn_srv_task[
 struct _ProbeAcceptArg(Deinitable, Movable):
     var l: TcpListener
     var acc: Optional[TlsAcceptor]
-    var svc: MutPointer[_ClientTestService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
-    var cfg: MutPointer[ServerConfig, MutUntrackedOrigin]
-    var accept_count: MutPointer[Int, MutUntrackedOrigin]
+    var svc: MutPointer[_ClientTestService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
+    var cfg: MutPointer[ServerConfig, MutUnsafeUntrackedOrigin]
+    var accept_count: MutPointer[Int, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
         var l: TcpListener,
         var acc: Optional[TlsAcceptor],
-        svc: MutPointer[_ClientTestService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
-        cfg: MutPointer[ServerConfig, MutUntrackedOrigin],
-        accept_count: MutPointer[Int, MutUntrackedOrigin],
+        svc: MutPointer[_ClientTestService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
+        cfg: MutPointer[ServerConfig, MutUnsafeUntrackedOrigin],
+        accept_count: MutPointer[Int, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.l = l^
@@ -2153,7 +2176,7 @@ def _probe_accept_loop[
     var cnt_ptr = a.accept_count
     var tok = a.tok.copy()
     var srv = HttpServer(cfgp[].copy())
-    var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
+    var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var l = a^.into_listener()
     var grp = IoGroup.for_io(io)
     with l^.closing(io) as lc:
@@ -2205,7 +2228,7 @@ def _run_probe_idle_healthy_suite[
     var acc_plain = 0
     var cfg_plain = ServerConfig(idle_keepalive_timeout=Duration.ms(25))
     var svc_plain = _ClientTestService(
-        Pointer(to=acc_plain).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=acc_plain).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         UInt16(0),
         UInt16(0),
     )
@@ -2220,10 +2243,16 @@ def _run_probe_idle_healthy_suite[
         _ProbeAcceptArg(
             lp^,
             None,
-            Pointer(to=svc_plain).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=cfg_plain).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=acc_plain).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc_plain).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=cfg_plain).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
+            Pointer(to=acc_plain).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
             tok_p,
         ),
         _probe_accept_loop[P],
@@ -2301,7 +2330,7 @@ def _run_probe_idle_healthy_suite[
 
     var cfg_tls = ServerConfig()
     var svc_tls = _ClientTestService(
-        Pointer(to=acc_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=acc_tls).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         UInt16(0),
         UInt16(0),
     )
@@ -2315,10 +2344,10 @@ def _run_probe_idle_healthy_suite[
         _ProbeAcceptArg(
             lt^,
             Optional(tls_acc^),
-            Pointer(to=svc_tls).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=cfg_tls).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=acc_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc_tls).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=cfg_tls).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=acc_tls).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             tok_t,
         ),
         _probe_accept_loop[P],
@@ -2402,12 +2431,12 @@ def test_wave3_client_probe_idle_healthy_dst_and_live() raises:
 
 
 struct _StopLaterArg(Copyable, Deinitable, Movable):
-    var ss: MutPointer[StopSource, MutUntrackedOrigin]
+    var ss: MutPointer[StopSource, MutUnsafeUntrackedOrigin]
     var delay_ms: Int
 
     def __init__(
         out self,
-        ss: MutPointer[StopSource, MutUntrackedOrigin],
+        ss: MutPointer[StopSource, MutUnsafeUntrackedOrigin],
         delay_ms: Int,
     ):
         self.ss = ss
@@ -2505,7 +2534,7 @@ def test_streaming_client_body_timeout_and_stop_h1_and_h2() raises:
                     io,
                     _StopLaterArg(
                         Pointer(to=stop2).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ](),
                         15,
                     ),
@@ -2581,7 +2610,7 @@ def test_streaming_client_body_timeout_and_stop_h1_and_h2() raises:
                     io,
                     _StopLaterArg(
                         Pointer(to=stop4).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ](),
                         15,
                     ),

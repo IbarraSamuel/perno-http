@@ -543,8 +543,8 @@ struct ClientConnection(
     comptime Error = HttpError
 
     var _is_h2: Bool
-    var _h1_box: Optional[MutPointer[_H1ClientBox, MutUntrackedOrigin]]
-    var _h2_core: Optional[MutPointer[_H2ClientCore, MutUntrackedOrigin]]
+    var _h1_box: Optional[MutPointer[_H1ClientBox, MutUnsafeUntrackedOrigin]]
+    var _h2_core: Optional[MutPointer[_H2ClientCore, MutUnsafeUntrackedOrigin]]
 
     def __init__(out self, var h1: H1ClientConn):
         self._is_h2 = False

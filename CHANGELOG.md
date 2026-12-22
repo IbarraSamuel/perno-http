@@ -5,10 +5,39 @@ Perno-HTTP follows semantic versioning across lockstep `0.x` ecosystem releases 
 
 ## [Unreleased]
 
+### Added
+
+- **Configurable Connection Metadata & Multi-Shard Observability (`perno_http`)**:
+  - Added backward-compatible `ServerConfig.capture_connection_info: Bool = True` (skipping `ArcConnectionInfo` allocation and `getsockname`/`getpeername` per accept when `False`) and `ServerConfig.capture_tls_connection_info: Bool = True` (skipping eager `tls.connection_info()` DER/`BIO_new`/`X509_NAME_print_ex` serialization on TLS accept while preserving `is_tls` and `alpn`).
+  - Added `ServerConfig.body_read_timeout: Optional[Duration] = Optional(Duration.secs(30))` wired into HTTP/1.1 server streaming body leases (`H1ServerBodyLease`) to mitigate Slow-POST / stalled-chunk clients.
+  - Added `stats: Optional[MutPointer[HttpRuntimeStats, MutUnsafeUntrackedOrigin]]` across all `HttpServer.serve_all_shards` overloads (zero-contention per-shard counters aggregated on shutdown via `HttpRuntimeStats.add_from`) plus the `(Service, UpgradeHandler)` convenience overload.
+- **Configurable Brotli Arenas & Pool Caps (`perno_compress`)**:
+  - Added configurable `arena_bytes` on `BrotliEncoder` (`BROTLI_DEFAULT_ENC_ARENA_BYTES = 4 MiB`, `BROTLI_LARGE_ENC_ARENA_BYTES = 12 MiB`) and `BrotliDecoder` (`BROTLI_DEFAULT_DEC_ARENA_BYTES = 2 MiB`, `BROTLI_LARGE_DEC_ARENA_BYTES = 5 MiB`), plus `CompressionConfig.brotli_encoder_arena_bytes` and `DecompressionClientLayer` pool caps (`max_pooled_brotli_decoders = 1`, `max_pooled_decoders_per_codec = 4`, `brotli_decoder_arena_bytes`) cutting idle client Brotli reservations from 20+ MiB/shard to <= 2 MiB/shard at `alloc_spy == 0`.
+  - Consolidated anti-bomb input/output accounting into `DecompressionBudget` (`perno_compress.spi`) across DEFLATE/gzip/zlib, Zstd, Brotli, and identity decoders.
+- **Benchmarks & Interop**:
+  - Added HPACK (`encode`, `decode`, Huffman) and HTTP/2 (`H2FrameHeader.decode`, `H2Codec.step`) microbenchmarks to `bench/bench_http_parsers.mojo`, live RFC 8441 Extended CONNECT interop coverage in `tests/test_curl_h2spec_interop.mojo`, and `oha` macOS fallback in `bench/run_benchmarks.sh`.
+
+### Changed
+
+- **Mojo `1.3.0` Idioms & Upstream Hygiene**:
+  - Migrated 100% of `ImmUntrackedOrigin` / `MutUntrackedOrigin` to `ImmUnsafeUntrackedOrigin` / `MutUnsafeUntrackedOrigin` across `perno_http`, `perno_compress`, `tests`, `bench`, and `examples`.
+  - Replaced raw `__mlir_op."pop.global_alloc"` singletons in `perno_compress/ffi/{zstd,brotli}.mojo` with `std.ffi._Global` and added `cpu_relax()` + `sched_yield` backoff during cold-start FFI `dlopen` contention.
+  - Cleaned internal upstream `perno.{core,io,sched}.*` and `perno_tls.backend.openssl3` imports in `tests/` and `bench/` to public `perno` / `perno.spi` / `perno_tls` / `perno_tls.spi` facades.
+  - Refreshed `PERNO_WEB_GUIDE.md` to `0.2.0` / `v1.3.0` tags and stable `mojo ==1.3.0`.
+
+### Fixed
+
+- **Wave 1 Hardening (`e6ae19f`, `5cf125a`)**:
+  - Threaded `request_timeout` and `StopToken` into streaming client request body reads (`H1ClientConn`, `H2ClientConn`), raised `H2Codec` `_RECENT_RESET_CAP` to `256`, tightened `Extensions` `Send` / upgrade-capture semantics (eliminating speculative heap allocation on untrusted `Connection: upgrade` headers), added peak buffer high-water shrinking, aligned RFC 8441 `2xx` CONNECT responses, tightened `alloc_spy.c` 40-byte `WPACKET` caller attribution, and hardened `perno_ws` split control frames, H1 close bounds, linear guards, TLS caching, and sanitizers.
+
+## [v1.3.0] - 2026-12-20
+
+Tagged at commit `d148542` (package version `0.2.0`, aligned to stable Mojo `1.3.0` (`421b1046`)).
+
 ### Changed
 
 - Upgraded `perno-http`, `perno-compress`, and `perno-ws` to stable **Mojo `1.3.0` (`421b1046`)** on `https://conda.modular.com/max/`, exact-pinning `mojo ==1.3.0` / `mojo-compiler ==1.3.0` across Pixi manifests, Conda recipes, CI workflows, `_compat` version metadata, and documentation.
-- Updated pinned upstream dependencies to `perno` `d839428eb5e2684244b9b1ed4fa287af25576ca0` (`d839428`) and `perno-tls` `cac2fa978261487ae4610eb13d381228838d7d36` (`cac2fa9`), refreshing `pixi.lock` for `osx-arm64`, `linux-64`, and `linux-aarch64`.
+- Updated pinned upstream dependencies to `perno` `v1.3.0` (`14a2689`) and `perno-tls` `v1.3.0` (`43c1cff`), refreshing `pixi.lock` for `osx-arm64`, `linux-64`, and `linux-aarch64`.
 
 ### Performance
 
