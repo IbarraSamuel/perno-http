@@ -206,6 +206,14 @@ struct WsMessage(Copyable, Defaultable, Deinitable, Equatable, Movable, Send):
         return String(unsafe_from_utf8=self.data.as_span())
 
     @inline(.always)
+    def as_text_slice(
+        ref self,
+    ) -> StringSpan[ImmOrigin(origin_of(self))]:
+        """Returns a zero-copy UTF-8 `StringSpan` borrowing the message payload.
+        """
+        return StringSpan(unsafe_from_utf8=self.as_bytes())
+
+    @inline(.always)
     def as_bytes(
         ref self,
     ) -> Span[UInt8, ImmOrigin(origin_of(self))]:
@@ -285,7 +293,7 @@ struct WsFrameCodec(Deinitable, Movable):
     var _deflate_enabled: Bool
     var _peer_no_context_takeover: Bool
     var _deflate_decoder: Optional[
-        MutPointer[RawDeflateStreamDecoder, MutUntrackedOrigin]
+        MutPointer[RawDeflateStreamDecoder, MutUnsafeUntrackedOrigin]
     ]
     var _decomp_slab: BytesMut
 
@@ -887,7 +895,7 @@ struct _WsOutboundDeflate(Deinitable, Movable):
     var min_compress_bytes: Int
     var max_retained_buffer_bytes: Int
     var encoder: Optional[
-        MutPointer[RawDeflateStreamEncoder, MutUntrackedOrigin]
+        MutPointer[RawDeflateStreamEncoder, MutUnsafeUntrackedOrigin]
     ]
     var scratch: BytesMut
 

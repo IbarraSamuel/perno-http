@@ -2,6 +2,7 @@
 
 from std.collections import Array, List, Span
 
+from perno.bytes import BytesMut
 from perno_ws.error import WsError, WsErrorCode
 
 
@@ -100,42 +101,111 @@ def sha1(data: Span[UInt8, _]) -> Array[UInt8, 20]:
     return out^
 
 
-def base64_encode(data: Span[UInt8, _]) -> String:
-    """Encodes bytes into standard RFC 4648 Base64 with `=` padding."""
+@inline(.always)
+def base64_encoded_len(input_len: Int) -> Int:
+    """Returns the exact RFC 4648 Base64 output byte length (including `=` padding).
+    """
+    if input_len <= 0:
+        return 0
+    return ((input_len + 2) // 3) * 4
+
+
+@inline(.always)
+def _base64_encode_unchecked(
+    data: Span[UInt8, _], dst: MutSpan[UInt8, _]
+) -> Int:
     var n = len(data)
     if n == 0:
-        return String()
+        return 0
     var alpha = _B64_ALPHABET.as_bytes()
-    var out_cap = ((n + 2) // 3) * 4
-    var out = List[UInt8](capacity=out_cap)
     var i = 0
+    var o = 0
     while i + 3 <= n:
         var b0 = UInt32(data[i])
         var b1 = UInt32(data[i + 1])
         var b2 = UInt32(data[i + 2])
         var triple = (b0 << 16) | (b1 << 8) | b2
-        out.append(alpha[Int((triple >> 18) & 0x3F)])
-        out.append(alpha[Int((triple >> 12) & 0x3F)])
-        out.append(alpha[Int((triple >> 6) & 0x3F)])
-        out.append(alpha[Int(triple & 0x3F)])
+        dst[o] = alpha[Int((triple >> 18) & 0x3F)]
+        dst[o + 1] = alpha[Int((triple >> 12) & 0x3F)]
+        dst[o + 2] = alpha[Int((triple >> 6) & 0x3F)]
+        dst[o + 3] = alpha[Int(triple & 0x3F)]
         i += 3
+        o += 4
     var rem = n - i
     if rem == 1:
         var b0 = UInt32(data[i])
         var triple = b0 << 16
-        out.append(alpha[Int((triple >> 18) & 0x3F)])
-        out.append(alpha[Int((triple >> 12) & 0x3F)])
-        out.append(UInt8(ord("=")))
-        out.append(UInt8(ord("=")))
+        dst[o] = alpha[Int((triple >> 18) & 0x3F)]
+        dst[o + 1] = alpha[Int((triple >> 12) & 0x3F)]
+        dst[o + 2] = UInt8(ord("="))
+        dst[o + 3] = UInt8(ord("="))
+        o += 4
     elif rem == 2:
         var b0 = UInt32(data[i])
         var b1 = UInt32(data[i + 1])
         var triple = (b0 << 16) | (b1 << 8)
-        out.append(alpha[Int((triple >> 18) & 0x3F)])
-        out.append(alpha[Int((triple >> 12) & 0x3F)])
-        out.append(alpha[Int((triple >> 6) & 0x3F)])
-        out.append(UInt8(ord("=")))
-    return String(unsafe_from_utf8=Span(out))
+        dst[o] = alpha[Int((triple >> 18) & 0x3F)]
+        dst[o + 1] = alpha[Int((triple >> 12) & 0x3F)]
+        dst[o + 2] = alpha[Int((triple >> 6) & 0x3F)]
+        dst[o + 3] = UInt8(ord("="))
+        o += 4
+    return o
+
+
+def base64_encode_into(
+    data: Span[UInt8, _], dst: MutSpan[UInt8, _]
+) raises WsError -> Int:
+    """Zero-allocation RFC 4648 Base64 encoding into a caller-provided mutable byte span.
+
+    Returns the number of ASCII bytes written (`base64_encoded_len(len(data))`).
+    Raises `WsError(WsErrorCode.INVALID_CONFIG)` if `len(dst)` is smaller than
+    the required encoded length.
+    """
+    var needed = base64_encoded_len(len(data))
+    if needed == 0:
+        return 0
+    if len(dst) < needed:
+        raise WsError.simple(
+            WsErrorCode.INVALID_CONFIG,
+            "base64 destination buffer too small",
+        )
+    return _base64_encode_unchecked(data, dst)
+
+
+def base64_encode_into(data: Span[UInt8, _], mut dst: BytesMut) -> Int:
+    """Encodes bytes into standard RFC 4648 Base64, appending directly into `dst`.
+
+    Performs zero heap allocations when `dst` already has at least
+    `base64_encoded_len(len(data))` bytes of spare capacity. Returns the number
+    of ASCII bytes appended.
+    """
+    var needed = base64_encoded_len(len(data))
+    if needed == 0:
+        return 0
+    var spare = dst.writable_spare_span(needed)
+    var written = _base64_encode_unchecked(data, spare)
+    dst.commit_written(written)
+    return written
+
+
+def base64_encode(data: Span[UInt8, _]) -> String:
+    """Encodes bytes into standard RFC 4648 Base64 with `=` padding."""
+    var needed = base64_encoded_len(len(data))
+    if needed == 0:
+        return String()
+    if needed <= 256:
+        var stack_buf = Array[UInt8, 256](fill=UInt8(0))
+        var written = _base64_encode_unchecked(data, Span(stack_buf))
+        return String(
+            unsafe_from_utf8=Span(stack_buf).unsafe_subspan(
+                offset=0, length=written
+            )
+        )
+    var out = List[UInt8](unsafe_uninit_length=needed)
+    var written = _base64_encode_unchecked(data, Span(out))
+    return String(
+        unsafe_from_utf8=Span(out).unsafe_subspan(offset=0, length=written)
+    )
 
 
 @inline(.always)

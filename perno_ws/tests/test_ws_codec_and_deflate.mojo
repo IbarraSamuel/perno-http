@@ -8,6 +8,7 @@ from std.testing import (
     assert_true,
 )
 
+from perno import Duration
 from perno.bytes import Bytes, BytesMut
 from perno_http import (
     Body,
@@ -20,7 +21,10 @@ from perno_http import (
     Version,
 )
 from perno_http.spi import H2ExtendedConnectProtocol
-from perno_ws.client import _validate_selected_protocol
+from perno_ws.client import (
+    _per_addr_connect_timeout,
+    _validate_selected_protocol,
+)
 from perno_ws import (
     PERNO_WS_VERSION,
     NegotiatedPerMessageDeflate,
@@ -40,6 +44,8 @@ from perno_ws.spi import (
     WsFrameCodec,
     base64_decode,
     base64_encode,
+    base64_encode_into,
+    base64_encoded_len,
     compute_ws_accept,
     format_client_permessage_deflate_offer,
     format_server_permessage_deflate_response,
@@ -907,6 +913,189 @@ def test_codec_peak_buffer_shrinking_and_protocol_validation() raises:
         assert_equal(err.code, WsErrorCode.HANDSHAKE_FAILED)
         empty_rejected = True
     assert_true(empty_rejected)
+
+
+def test_ws_message_as_text_slice_and_close_stack_encoding() raises:
+    # 1. Zero-copy WsMessage.as_text_slice() matches as_text() & borrows payload
+    var empty_msg = WsMessage.text_static("")
+    assert_equal(empty_msg.as_text_slice(), "")
+    assert_equal(empty_msg.as_text_slice().byte_length(), 0)
+
+    var ascii_msg = WsMessage.text(String("hello websocket slice"))
+    var ascii_slice = ascii_msg.as_text_slice()
+    assert_equal(ascii_slice, "hello websocket slice")
+    assert_equal(String(ascii_slice), ascii_msg.as_text())
+    assert_equal(
+        Int(ascii_slice.unsafe_ptr()),
+        Int(ascii_msg.as_bytes().unsafe_ptr()),
+    )
+
+    var utf8_msg = WsMessage.text(String("café 🚀 日本語"))
+    var utf8_slice = utf8_msg.as_text_slice()
+    assert_equal(utf8_slice, "café 🚀 日本語")
+    assert_equal(String(utf8_slice), utf8_msg.as_text())
+    assert_equal(
+        Int(utf8_slice.unsafe_ptr()),
+        Int(utf8_msg.as_bytes().unsafe_ptr()),
+    )
+
+    # 2. KIND_CLOSE stack encoding round-trip (empty, code-only, reason, 123B max, >123B rejected)
+    var codec = WsFrameCodec(config=WsConfig(), is_server=False)
+    var wire = BytesMut(capacity=256)
+
+    WsFrameCodec.encode_message(
+        wire, WsMessage.close(WsCloseCode.NO_STATUS_RECEIVED, String()), None
+    )
+    codec.feed(wire.as_span())
+    var cl_empty = codec.next_message().value().copy()
+    assert_true(cl_empty.is_close())
+    assert_equal(cl_empty.close_code, WsCloseCode.NO_STATUS_RECEIVED)
+    assert_equal(cl_empty.close_reason, "")
+
+    wire.clear()
+    WsFrameCodec.encode_message(
+        wire, WsMessage.close(WsCloseCode.NORMAL, String()), None
+    )
+    codec.feed(wire.as_span())
+    var cl_code_only = codec.next_message().value().copy()
+    assert_true(cl_code_only.is_close())
+    assert_equal(cl_code_only.close_code, WsCloseCode.NORMAL)
+    assert_equal(cl_code_only.close_reason, "")
+
+    var max_reason = String()
+    for _ in range(123):
+        max_reason += "r"
+    wire.clear()
+    WsFrameCodec.encode_message(
+        wire, WsMessage.close(WsCloseCode.GOING_AWAY, max_reason), None
+    )
+    codec.feed(wire.as_span())
+    var cl_max = codec.next_message().value().copy()
+    assert_true(cl_max.is_close())
+    assert_equal(cl_max.close_code, WsCloseCode.GOING_AWAY)
+    assert_equal(cl_max.close_reason, max_reason)
+
+    var too_long_reason = max_reason + "x"
+    var too_long_err = False
+    try:
+        wire.clear()
+        WsFrameCodec.encode_message(
+            wire, WsMessage.close(WsCloseCode.NORMAL, too_long_reason), None
+        )
+    except err:
+        assert_equal(err.close_code, WsCloseCode.PROTOCOL_ERROR)
+        too_long_err = True
+    assert_true(too_long_err)
+
+
+def test_base64_encode_into_zero_alloc_spi() raises:
+    assert_equal(base64_encoded_len(0), 0)
+    assert_equal(base64_encoded_len(1), 4)
+    assert_equal(base64_encoded_len(2), 4)
+    assert_equal(base64_encoded_len(3), 4)
+    assert_equal(base64_encoded_len(16), 24)
+    assert_equal(base64_encoded_len(20), 28)
+
+    # RFC 4648 §10 test vectors via MutSpan & BytesMut overloads
+    var vectors: List[Tuple[String, String]] = [
+        (String(""), String("")),
+        (String("f"), String("Zg==")),
+        (String("fo"), String("Zm8=")),
+        (String("foo"), String("Zm9v")),
+        (String("foob"), String("Zm9vYg==")),
+        (String("fooba"), String("Zm9vYmE=")),
+        (String("foobar"), String("Zm9vYmFy")),
+        (String("the sample nonce"), String("dGhlIHNhbXBsZSBub25jZQ==")),
+    ]
+    var stack_buf = Array[UInt8, 64](fill=UInt8(0))
+    var bmut = BytesMut(capacity=64)
+    for i in range(len(vectors)):
+        var src = vectors[i][0]
+        var expected = vectors[i][1]
+        var n_span = base64_encode_into(src.as_bytes(), Span(stack_buf))
+        assert_equal(n_span, expected.byte_length())
+        var got_span = StringSpan(
+            unsafe_from_utf8=Span(stack_buf).unsafe_subspan(
+                offset=0, length=n_span
+            )
+        )
+        assert_equal(got_span, expected)
+        assert_equal(base64_encode(src.as_bytes()), expected)
+
+        bmut.clear()
+        var n_bmut = base64_encode_into(src.as_bytes(), bmut)
+        assert_equal(n_bmut, expected.byte_length())
+        assert_equal(
+            StringSpan(unsafe_from_utf8=bmut.as_span()),
+            expected,
+        )
+
+    # Large input (> 256 encoded bytes) exercises heap path of base64_encode + BytesMut/Span parity
+    var large = List[UInt8](capacity=300)
+    for i in range(300):
+        large.append(UInt8((i * 37 + 11) & 0xFF))
+    var large_expected = base64_encode(Span(large))
+    assert_equal(large_expected.byte_length(), base64_encoded_len(300))
+    var large_out = List[UInt8](unsafe_uninit_length=base64_encoded_len(300))
+    var n_large = base64_encode_into(Span(large), Span(large_out))
+    assert_equal(n_large, 400)
+    assert_equal(
+        StringSpan(unsafe_from_utf8=Span(large_out)),
+        large_expected,
+    )
+    var dec_large = base64_decode(Span(large_out))
+    assert_equal(len(dec_large), len(large))
+    for i in range(len(large)):
+        assert_equal(dec_large[i], large[i])
+
+    # Destination span too small raises WsError(INVALID_CONFIG)
+    var tiny = Array[UInt8, 3](fill=UInt8(0))
+    var small_err = False
+    try:
+        _ = base64_encode_into("f".as_bytes(), Span(tiny))
+    except err:
+        assert_equal(err.code, WsErrorCode.INVALID_CONFIG)
+        small_err = True
+    assert_true(small_err)
+
+
+def test_per_addr_connect_timeout_budget_math() raises:
+    assert_false(Bool(_per_addr_connect_timeout(None, 3)))
+    assert_equal(
+        _per_addr_connect_timeout(Optional(Duration.ms(300)), 1)
+        .value()
+        .as_ns(),
+        Duration.ms(300).as_ns(),
+    )
+    assert_equal(
+        _per_addr_connect_timeout(Optional(Duration.ms(300)), 2)
+        .value()
+        .as_ns(),
+        Duration.ms(150).as_ns(),
+    )
+    assert_equal(
+        _per_addr_connect_timeout(Optional(Duration.ms(300)), 3)
+        .value()
+        .as_ns(),
+        Duration.ms(100).as_ns(),
+    )
+    # Tiny remaining ns clamps to 1ns (never 0) without exceeding remaining
+    assert_equal(
+        _per_addr_connect_timeout(Optional(Duration.ns(2)), 5).value().as_ns(),
+        UInt64(1),
+    )
+    # Sequential budget split across 3 addresses consumes exactly total budget
+    var total_ns = Duration.ms(300).as_ns()
+    var rem_ns = total_ns
+    var spent_ns = UInt64(0)
+    for i in range(3):
+        var slice_dur = _per_addr_connect_timeout(
+            Optional(Duration.ns(rem_ns)), 3 - i
+        ).value()
+        assert_equal(slice_dur.as_ns(), Duration.ms(100).as_ns())
+        spent_ns += slice_dur.as_ns()
+        rem_ns -= slice_dur.as_ns()
+    assert_equal(spent_ns, total_ns)
 
 
 def main() raises:

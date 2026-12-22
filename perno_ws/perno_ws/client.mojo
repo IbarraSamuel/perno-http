@@ -448,6 +448,36 @@ def _remaining_timeout[
     return None
 
 
+@inline(.always)
+def _deadline_expired[I: Io](mut io: I, deadline_ns: Optional[UInt64]) -> Bool:
+    if case .some(dl) = deadline_ns:
+        return io.io_now_ns() >= dl
+    return False
+
+
+@inline(.always)
+def _per_addr_connect_timeout(
+    remaining: Optional[Duration], remaining_addrs: Int
+) -> Optional[Duration]:
+    """Splits remaining connect timeout budget fairly across `remaining_addrs`.
+
+    Prevents an unresponsive first address (`addrs[0]`) from consuming 100% of
+    `connect_timeout` while ensuring the final address receives the full
+    remaining budget and total elapsed time never exceeds the overall deadline.
+    """
+    if case .some(dur) = remaining:
+        if remaining_addrs <= 1:
+            return Optional(dur)
+        var rem_ns = dur.as_ns()
+        if rem_ns == 0:
+            return Optional(Duration.ns(0))
+        var share = rem_ns // UInt64(remaining_addrs)
+        if share == 0:
+            share = UInt64(1)
+        return Optional(Duration.ns(share))
+    return None
+
+
 def _parse_ws_url(
     url: StringSpan,
 ) raises WsError -> Tuple[Bool, String, UInt16, String, String]:
@@ -546,6 +576,7 @@ def _dial_ws_stream[
             WsErrorCode.IO, "websocket DNS resolution returned no addresses"
         )
 
+    var n_addrs = len(addrs)
     if is_tls:
         guard case .some(ref connector) = cached_tls else:
             raise WsError.simple(
@@ -554,50 +585,63 @@ def _dial_ws_stream[
             )
 
         var last_tls = TlsError.from_io_error(IoError.CONNREFUSED)
-        for i in range(len(addrs)):
+        for i in range(n_addrs):
             if stop_token.stop_requested():
                 raise WsError.simple(
                     WsErrorCode.CANCELED, "websocket TLS dial stopped"
                 )
             var rem = _remaining_timeout(io, deadline_ns)
+            var attempt_timeout = _per_addr_connect_timeout(rem, n_addrs - i)
             try:
                 var tls = connector.connect_addr(
                     io,
                     addrs[i],
                     host,
-                    timeout=rem,
+                    timeout=attempt_timeout,
                     stop_token=stop_token,
                 )
                 return MaybeTlsStream[TcpStream].tls(tls^)
             except err:
                 last_tls = err
-                if err == TlsError.from_io_error(
-                    IoError.STOPPED
-                ) or err == TlsError.from_io_error(IoError.TIMED_OUT):
+                if err == TlsError.from_io_error(IoError.STOPPED):
                     raise WsError.simple(
-                        WsErrorCode.TIMEOUT if err
-                        == TlsError.from_io_error(
-                            IoError.TIMED_OUT
-                        ) else WsErrorCode.CANCELED,
-                        "websocket TLS handshake failed",
+                        WsErrorCode.CANCELED,
+                        "websocket TLS handshake canceled",
                     )
-        _ = last_tls
+                if err == TlsError.from_io_error(IoError.TIMED_OUT):
+                    if i + 1 >= n_addrs or _deadline_expired(io, deadline_ns):
+                        raise WsError.simple(
+                            WsErrorCode.TIMEOUT,
+                            "websocket TLS connect timed out",
+                        )
+        if last_tls == TlsError.from_io_error(IoError.TIMED_OUT):
+            raise WsError.simple(
+                WsErrorCode.TIMEOUT, "websocket TLS connect timed out"
+            )
         raise WsError.simple(
             WsErrorCode.HANDSHAKE_FAILED, "websocket TLS connect failed"
         )
 
     var last_io = IoError.CONNREFUSED
-    for i in range(len(addrs)):
+    for i in range(n_addrs):
         if stop_token.stop_requested():
             raise WsError.simple(WsErrorCode.CANCELED, "websocket dial stopped")
         var rem = _remaining_timeout(io, deadline_ns)
+        var attempt_timeout = _per_addr_connect_timeout(rem, n_addrs - i)
         try:
-            var tcp = TcpStream.connect_with(io, addrs[i], rem, stop_token)
+            var tcp = TcpStream.connect_with(
+                io, addrs[i], attempt_timeout, stop_token
+            )
             return MaybeTlsStream[TcpStream].plain(tcp^)
         except err:
             last_io = err
-            if err == IoError.STOPPED or err == IoError.TIMED_OUT:
+            if err == IoError.STOPPED:
                 raise WsError.from_io_error(err, "websocket TCP connect failed")
+            if err == IoError.TIMED_OUT:
+                if i + 1 >= n_addrs or _deadline_expired(io, deadline_ns):
+                    raise WsError.from_io_error(
+                        err, "websocket TCP connect failed"
+                    )
     raise WsError.from_io_error(last_io, "websocket TCP connect failed")
 
 

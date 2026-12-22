@@ -215,17 +215,21 @@ def _ws_server_echo_fiber[I: Io](mut io: I, var arg: _WsServerFiberArg) raises:
 
 struct _WsH1UpgradeHandler(Copyable, Deinitable, Movable, Send, UpgradeHandler):
     var deflate_cfg: PerMessageDeflateConfig
-    var silent_close_code_out: Optional[MutPointer[UInt16, MutUntrackedOrigin]]
-    var rsv1_wire_lens_out: Optional[MutPointer[List[Int], MutUntrackedOrigin]]
+    var silent_close_code_out: Optional[
+        MutPointer[UInt16, MutUnsafeUntrackedOrigin]
+    ]
+    var rsv1_wire_lens_out: Optional[
+        MutPointer[List[Int], MutUnsafeUntrackedOrigin]
+    ]
 
     def __init__(
         out self,
         deflate_cfg: PerMessageDeflateConfig,
         silent_close_code_out: Optional[
-            MutPointer[UInt16, MutUntrackedOrigin]
+            MutPointer[UInt16, MutUnsafeUntrackedOrigin]
         ] = None,
         rsv1_wire_lens_out: Optional[
-            MutPointer[List[Int], MutUntrackedOrigin]
+            MutPointer[List[Int], MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.deflate_cfg = deflate_cfg
@@ -391,7 +395,7 @@ struct _H2WsService[P: Proactor](Copyable, Deinitable, Movable, Service):
     comptime Response = Response
     comptime Error = HttpError
 
-    var grp: MutPointer[IoGroup[FiberIo[Self.P]], MutUntrackedOrigin]
+    var grp: MutPointer[IoGroup[FiberIo[Self.P]], MutUnsafeUntrackedOrigin]
     var deflate_cfg: PerMessageDeflateConfig
 
     def call[
@@ -440,7 +444,7 @@ struct _H2WsService[P: Proactor](Copyable, Deinitable, Movable, Service):
                 # Spawn echo fiber in server-scoped IoGroup so 200 OK returns immediately!
                 var fio_ptr = (
                     Pointer(to=io)
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     .unsafe_bitcast[FiberIo[Self.P]]()
                 )
                 var fiber_mode = 0
@@ -495,20 +499,20 @@ struct _H2WsService[P: Proactor](Copyable, Deinitable, Movable, Service):
 
 
 struct _PlainSrvArg[P: Proactor](Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var listener: TcpListener
-    var svc: MutPointer[_WsEchoService, MutUntrackedOrigin]
-    var upg: MutPointer[_WsH1UpgradeHandler, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[_WsEchoService, MutUnsafeUntrackedOrigin]
+    var upg: MutPointer[_WsH1UpgradeHandler, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var listener: TcpListener,
-        svc: MutPointer[_WsEchoService, MutUntrackedOrigin],
-        upg: MutPointer[_WsH1UpgradeHandler, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[_WsEchoService, MutUnsafeUntrackedOrigin],
+        upg: MutPointer[_WsH1UpgradeHandler, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -542,22 +546,22 @@ def _plain_srv_entry[
 
 
 struct _TlsH2SrvArg[P: Proactor](Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var listener: TcpListener
-    var acceptor: MutPointer[TlsAcceptor, MutUntrackedOrigin]
-    var svc: MutPointer[_H2WsService[Self.P], MutUntrackedOrigin]
-    var upg: MutPointer[_WsH1UpgradeHandler, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var acceptor: MutPointer[TlsAcceptor, MutUnsafeUntrackedOrigin]
+    var svc: MutPointer[_H2WsService[Self.P], MutUnsafeUntrackedOrigin]
+    var upg: MutPointer[_WsH1UpgradeHandler, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var listener: TcpListener,
-        acceptor: MutPointer[TlsAcceptor, MutUntrackedOrigin],
-        svc: MutPointer[_H2WsService[Self.P], MutUntrackedOrigin],
-        upg: MutPointer[_WsH1UpgradeHandler, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        acceptor: MutPointer[TlsAcceptor, MutUnsafeUntrackedOrigin],
+        svc: MutPointer[_H2WsService[Self.P], MutUnsafeUntrackedOrigin],
+        upg: MutPointer[_WsH1UpgradeHandler, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -670,11 +674,11 @@ def test_ws_client_h1_upgrade_deflate_and_split_dst() raises:
         grp.spawn(
             io,
             _PlainSrvArg[SimProactor](
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 listener^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=upg).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=upg).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _plain_srv_entry[SimProactor],
@@ -781,7 +785,7 @@ def test_ws_client_h2_extended_connect_tls13_alpn_and_multiplex_dst() raises:
         var srv = HttpServer(srv_cfg^)
         var ws_grp = IoGroup.for_io(io)
         var svc = _H2WsService[SimProactor](
-            Pointer(to=ws_grp).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=ws_grp).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             def_cfg,
         )
         var upg = _WsH1UpgradeHandler(def_cfg)
@@ -795,12 +799,14 @@ def test_ws_client_h2_extended_connect_tls13_alpn_and_multiplex_dst() raises:
         srv_grp.spawn(
             io,
             _TlsH2SrvArg[SimProactor](
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 listener^,
-                Pointer(to=acceptor).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=upg).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=acceptor).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=upg).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _tls_h2_srv_entry[SimProactor],
@@ -928,7 +934,7 @@ def test_ws_client_h2_then_h1_fallback_dst() raises:
         var srv = HttpServer(ServerConfig())
         var ws_grp = IoGroup.for_io(io)
         var svc = _H2WsService[SimProactor](
-            Pointer(to=ws_grp).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=ws_grp).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             PerMessageDeflateConfig(),
         )
         var upg = _WsH1UpgradeHandler(PerMessageDeflateConfig())
@@ -942,12 +948,14 @@ def test_ws_client_h2_then_h1_fallback_dst() raises:
         srv_grp.spawn(
             io,
             _TlsH2SrvArg[SimProactor](
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 listener^,
-                Pointer(to=acceptor).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=upg).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=acceptor).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=upg).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _tls_h2_srv_entry[SimProactor],
@@ -1043,7 +1051,7 @@ def test_ws_heartbeat_virtual_clock_h1_and_h2_dst() raises:
             PerMessageDeflateConfig(),
             silent_close_code_out=Optional(
                 Pointer(to=silent_close_code).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             ),
         )
@@ -1057,11 +1065,11 @@ def test_ws_heartbeat_virtual_clock_h1_and_h2_dst() raises:
         grp.spawn(
             io,
             _PlainSrvArg[SimProactor](
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 listener^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=upg).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=upg).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _plain_srv_entry[SimProactor],
@@ -1139,7 +1147,7 @@ def test_ws_heartbeat_virtual_clock_h1_and_h2_dst() raises:
         var srv2 = HttpServer(ServerConfig(h2=h2_cfg))
         var ws_grp2 = IoGroup.for_io(io)
         var svc2 = _H2WsService[SimProactor](
-            Pointer(to=ws_grp2).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=ws_grp2).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             PerMessageDeflateConfig(),
         )
         var upg2 = _WsH1UpgradeHandler(PerMessageDeflateConfig())
@@ -1153,12 +1161,14 @@ def test_ws_heartbeat_virtual_clock_h1_and_h2_dst() raises:
         srv_grp2.spawn(
             io,
             _TlsH2SrvArg[SimProactor](
-                Pointer(to=srv2).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv2).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 listener2^,
-                Pointer(to=acceptor).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=svc2).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=upg2).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc2).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=acceptor).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=svc2).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=upg2).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc2).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok2,
             ),
             _tls_h2_srv_entry[SimProactor],
@@ -1244,7 +1254,9 @@ struct _LiveWsApp(RuntimeApp):
             var srv = HttpServer(ServerConfig(h2=h2_cfg))
             var ws_grp = IoGroup.for_io(io)
             var svc = _H2WsService[P](
-                Pointer(to=ws_grp).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=ws_grp).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 def_cfg,
             )
             var upg = _WsH1UpgradeHandler(def_cfg)
@@ -1258,14 +1270,22 @@ struct _LiveWsApp(RuntimeApp):
             srv_grp.spawn(
                 io,
                 _TlsH2SrvArg[P](
-                    Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                    Pointer(to=srv).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     listener^,
                     Pointer(to=acceptor).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ](),
-                    Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                    Pointer(to=upg).unsafe_origin_cast[MutUntrackedOrigin](),
-                    Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                    Pointer(to=svc).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
+                    Pointer(to=upg).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
+                    Pointer(to=dc).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     tok,
                 ),
                 _tls_h2_srv_entry[P],
@@ -1386,7 +1406,7 @@ def test_ws_v02_verifier_guards_dst() raises:
         var srv = HttpServer(ServerConfig(h2=h2_cfg))
         var ws_grp = IoGroup.for_io(io)
         var svc = _H2WsService[SimProactor](
-            Pointer(to=ws_grp).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=ws_grp).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             ct_cfg,
         )
         var upg = _WsH1UpgradeHandler(ct_cfg)
@@ -1400,12 +1420,14 @@ def test_ws_v02_verifier_guards_dst() raises:
         srv_grp.spawn(
             io,
             _TlsH2SrvArg[SimProactor](
-                Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 listener^,
-                Pointer(to=acceptor).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=upg).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=acceptor).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=upg).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _tls_h2_srv_entry[SimProactor],
@@ -1530,7 +1552,9 @@ def test_ws_v02_verifier_guards_dst() raises:
         var upg_rsv = _WsH1UpgradeHandler(
             ct_cfg,
             rsv1_wire_lens_out=Optional(
-                Pointer(to=rsv1_lens).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=rsv1_lens).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
             ),
         )
         var dc_rsv = DateCache()
@@ -1542,11 +1566,19 @@ def test_ws_v02_verifier_guards_dst() raises:
         grp_rsv.spawn(
             io,
             _PlainSrvArg[SimProactor](
-                Pointer(to=srv_rsv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv_rsv).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 l_rsv^,
-                Pointer(to=svc_rsv).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=upg_rsv).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc_rsv).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc_rsv).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=upg_rsv).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=dc_rsv).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 tok_rsv,
             ),
             _plain_srv_entry[SimProactor],
@@ -1592,7 +1624,9 @@ def test_ws_v02_verifier_guards_dst() raises:
         var srv_fb = HttpServer(ServerConfig(h2=no_ext_h2))
         var ws_grp_fb = IoGroup.for_io(io)
         var svc_fb = _H2WsService[SimProactor](
-            Pointer(to=ws_grp_fb).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=ws_grp_fb).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
             PerMessageDeflateConfig(),
         )
         var upg_fb = _WsH1UpgradeHandler(PerMessageDeflateConfig())
@@ -1605,12 +1639,22 @@ def test_ws_v02_verifier_guards_dst() raises:
         grp_fb.spawn(
             io,
             _TlsH2SrvArg[SimProactor](
-                Pointer(to=srv_fb).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv_fb).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 l_fb^,
-                Pointer(to=acceptor).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=svc_fb).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=upg_fb).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc_fb).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=acceptor).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=svc_fb).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=upg_fb).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=dc_fb).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 tok_fb,
             ),
             _tls_h2_srv_entry[SimProactor],
@@ -1700,13 +1744,13 @@ def test_ws_v02_verifier_guards_dst() raises:
 struct _RawWsPeerArg(Deinitable, Movable):
     var listener: TcpListener
     var mode: Int
-    var result_out: MutPointer[Int, MutUntrackedOrigin]
+    var result_out: MutPointer[Int, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         var listener: TcpListener,
         mode: Int,
-        result_out: MutPointer[Int, MutUntrackedOrigin],
+        result_out: MutPointer[Int, MutUnsafeUntrackedOrigin],
     ):
         self.listener = listener^
         self.mode = mode
@@ -1714,7 +1758,7 @@ struct _RawWsPeerArg(Deinitable, Movable):
 
     def into_parts(
         deinit self,
-    ) -> Tuple[TcpListener, Int, MutPointer[Int, MutUntrackedOrigin]]:
+    ) -> Tuple[TcpListener, Int, MutPointer[Int, MutUnsafeUntrackedOrigin]]:
         return (self.listener^, self.mode, self.result_out)
 
 
@@ -1933,7 +1977,9 @@ def test_wave2_split_control_linear_guards_drain_2xx_and_tls_cache_dst() raises:
             _RawWsPeerArg(
                 l0^,
                 0,
-                Pointer(to=peer_res0).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=peer_res0).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
             ),
             _raw_ws_peer_server[FiberIo[SimProactor]],
         )
@@ -1975,7 +2021,9 @@ def test_wave2_split_control_linear_guards_drain_2xx_and_tls_cache_dst() raises:
             _RawWsPeerArg(
                 l1^,
                 1,
-                Pointer(to=peer_res1).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=peer_res1).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
             ),
             _raw_ws_peer_server[FiberIo[SimProactor]],
         )
@@ -2004,7 +2052,9 @@ def test_wave2_split_control_linear_guards_drain_2xx_and_tls_cache_dst() raises:
             _RawWsPeerArg(
                 l2^,
                 2,
-                Pointer(to=peer_res2).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=peer_res2).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
             ),
             _raw_ws_peer_server[FiberIo[SimProactor]],
         )
@@ -2028,11 +2078,17 @@ def test_wave2_split_control_linear_guards_drain_2xx_and_tls_cache_dst() raises:
         grp_s.spawn(
             io,
             _PlainSrvArg[SimProactor](
-                Pointer(to=srv_s).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv_s).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 l_s^,
-                Pointer(to=svc_s).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=upg_s).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc_s).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc_s).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=upg_s).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=dc_s).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok_s,
             ),
             _plain_srv_entry[SimProactor],
@@ -2078,7 +2134,9 @@ def test_wave2_split_control_linear_guards_drain_2xx_and_tls_cache_dst() raises:
             _RawWsPeerArg(
                 l3^,
                 3,
-                Pointer(to=peer_res3).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=peer_res3).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
             ),
             _raw_ws_peer_server[FiberIo[SimProactor]],
         )
@@ -2146,7 +2204,9 @@ def test_wave2_split_control_linear_guards_drain_2xx_and_tls_cache_dst() raises:
         var srv_tls = HttpServer(ServerConfig(h2=h2_cfg))
         var ws_grp_tls = IoGroup.for_io(io)
         var svc_tls = _H2WsService[SimProactor](
-            Pointer(to=ws_grp_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=ws_grp_tls).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
             PerMessageDeflateConfig(),
         )
         var upg_tls = _WsH1UpgradeHandler(PerMessageDeflateConfig())
@@ -2159,12 +2219,22 @@ def test_wave2_split_control_linear_guards_drain_2xx_and_tls_cache_dst() raises:
         grp_tls.spawn(
             io,
             _TlsH2SrvArg[SimProactor](
-                Pointer(to=srv_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=srv_tls).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 l_tls^,
-                Pointer(to=acceptor).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=svc_tls).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=upg_tls).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc_tls).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=acceptor).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=svc_tls).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=upg_tls).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=dc_tls).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 tok_tls,
             ),
             _tls_h2_srv_entry[SimProactor],
@@ -2223,6 +2293,251 @@ def test_wave2_split_control_linear_guards_drain_2xx_and_tls_cache_dst() raises:
         return True
 
     assert_true(sim_run(_entry, seed=48, strict_fds=True).into_value())
+
+
+struct _StallThenServeWsArg(Deinitable, Movable):
+    var listener: TcpListener
+    var acceptor: MutPointer[TlsAcceptor, MutUnsafeUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
+    var svc: MutPointer[_WsEchoService, MutUnsafeUntrackedOrigin]
+    var upg: MutPointer[_WsH1UpgradeHandler, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
+    var stall_count: Int
+    var stop_token: StopToken
+
+    def __init__(
+        out self,
+        var listener: TcpListener,
+        acceptor: MutPointer[TlsAcceptor, MutUnsafeUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
+        svc: MutPointer[_WsEchoService, MutUnsafeUntrackedOrigin],
+        upg: MutPointer[_WsH1UpgradeHandler, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
+        stall_count: Int,
+        stop_token: StopToken,
+    ):
+        self.listener = listener^
+        self.acceptor = acceptor
+        self.srv = srv
+        self.svc = svc
+        self.upg = upg
+        self.dc = dc
+        self.stall_count = stall_count
+        self.stop_token = stop_token.copy()
+
+    def into_parts(
+        deinit self,
+    ) -> Tuple[
+        TcpListener,
+        MutPointer[TlsAcceptor, MutUnsafeUntrackedOrigin],
+        MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
+        MutPointer[_WsEchoService, MutUnsafeUntrackedOrigin],
+        MutPointer[_WsH1UpgradeHandler, MutUnsafeUntrackedOrigin],
+        MutPointer[DateCache, MutUnsafeUntrackedOrigin],
+        Int,
+        StopToken,
+    ]:
+        return (
+            self.listener^,
+            self.acceptor,
+            self.srv,
+            self.svc,
+            self.upg,
+            self.dc,
+            self.stall_count,
+            self.stop_token^,
+        )
+
+
+def _stall_then_serve_ws_entry(
+    mut io: FiberIo[SimProactor], var arg: _StallThenServeWsArg
+) raises:
+    """Accepts `stall_count` connections and silently holds them (simulating a blackhole),
+    then serves a real TLS + WebSocket connection on the next accepted socket.
+    """
+    var listener, acceptor, srv, svc, upg, dc, stall_count, stop_token = (
+        arg^.into_parts()
+    )
+    var stalled = List[TcpStream]()
+    try:
+        for _ in range(stall_count):
+            var s = listener.accept_stoppable(io, stop_token)
+            stalled.append(s^)
+        if not stop_token.stop_requested():
+            var good = listener.accept_stoppable(io, stop_token)
+            var tls = acceptor[].accept(io, good^, stop_token=stop_token)
+            srv[].serve_connection(
+                io,
+                MaybeTlsStream[TcpStream].tls(tls^),
+                svc[],
+                dc[],
+                upg[].copy(),
+                stop_token=stop_token,
+            )
+    except:
+        pass
+    while len(stalled) > 0:
+        var s = stalled.pop()
+        s^.close(io)
+    listener^.close(io)
+
+
+def test_ws_client_per_addr_connect_timeout_budget_dst() raises:
+    """P2-11b: Verifies `WsClient` splits `connect_timeout` across `addrs` instead of
+    letting an unresponsive `addrs[0]` consume 100% of the budget, while still
+    enforcing the total deadline when all addresses stall.
+    """
+
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        var alpn_h1 = List[String]()
+        alpn_h1.append(String("http/1.1"))
+        var acceptor, connector = _make_tls_acceptor_and_connector(
+            alpn_h1, alpn_h1
+        )
+        var multi_ips: List[String] = ["127.0.0.1", "127.0.0.2"]
+        io.proactor_ptr()[].add_dns_record("example.com", multi_ips)
+
+        # Case A: addrs[0] blackholes TLS handshake, addrs[1] serves WS echo.
+        # With connect_timeout=200ms across 2 addrs, addrs[0] times out at ~100ms
+        # and addrs[1] succeeds well before the 200ms total deadline!
+        var srv_a = HttpServer(ServerConfig())
+        var svc_a = _WsEchoService(PerMessageDeflateConfig())
+        var upg_a = _WsH1UpgradeHandler(PerMessageDeflateConfig())
+        var dc_a = DateCache()
+        var l_a = TcpListener.bind(io, SockAddr.localhost(0))
+        var p_a = l_a.local_addr().port()
+        var stop_a = StopSource()
+        var tok_a = stop_a.token()
+        var grp_a = IoGroup.for_io(io)
+        grp_a.spawn(
+            io,
+            _StallThenServeWsArg(
+                l_a^,
+                Pointer(to=acceptor).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=srv_a).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=svc_a).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=upg_a).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=dc_a).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                1,
+                tok_a,
+            ),
+            _stall_then_serve_ws_entry,
+            usable_stack_bytes=256 * 1024,
+        )
+        try:
+            var cli_a = WsClient(
+                WsClientConfig(
+                    connect_timeout=Duration.ms(200),
+                    handshake_timeout=Duration.secs(2),
+                    transport_mode=WsTransportMode.H1_ONLY,
+                    tls_connector=Optional(connector.copy()),
+                )
+            )
+            var t0 = io.io_now_ns()
+            var ws_a = cli_a.connect(
+                io, String("wss://example.com:", p_a, "/echo")
+            )
+            var elapsed_a = io.io_now_ns() - t0
+            assert_true(
+                elapsed_a >= Duration.ms(90).as_ns(),
+                "expected addrs[0] to stall for its ~100ms per-addr slice",
+            )
+            assert_true(
+                elapsed_a < Duration.ms(190).as_ns(),
+                "addrs[0] must not burn 100% of 200ms connect_timeout",
+            )
+            ws_a.send_text(io, "budget-ok")
+            var reply = ws_a.recv(io).value().copy()
+            assert_equal(reply.as_text_slice(), "echo:budget-ok")
+            ws_a^.close(io)
+        except err:
+            _ = stop_a.request_stop(io.worker())
+            _ = grp_a^.wait_all(io)
+            raise err^
+        _ = stop_a.request_stop(io.worker())
+        _ = grp_a^.wait_all(io)
+
+        # Case B: BOTH addrs[0] and addrs[1] blackhole -> total 200ms deadline enforced!
+        var srv_b = HttpServer(ServerConfig())
+        var svc_b = _WsEchoService(PerMessageDeflateConfig())
+        var upg_b = _WsH1UpgradeHandler(PerMessageDeflateConfig())
+        var dc_b = DateCache()
+        var l_b = TcpListener.bind(io, SockAddr.localhost(0))
+        var p_b = l_b.local_addr().port()
+        var stop_b = StopSource()
+        var tok_b = stop_b.token()
+        var grp_b = IoGroup.for_io(io)
+        grp_b.spawn(
+            io,
+            _StallThenServeWsArg(
+                l_b^,
+                Pointer(to=acceptor).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=srv_b).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=svc_b).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=upg_b).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=dc_b).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                2,
+                tok_b,
+            ),
+            _stall_then_serve_ws_entry,
+            usable_stack_bytes=256 * 1024,
+        )
+        var cli_b = WsClient(
+            WsClientConfig(
+                connect_timeout=Duration.ms(200),
+                handshake_timeout=Duration.secs(2),
+                transport_mode=WsTransportMode.H1_ONLY,
+                tls_connector=Optional(connector.copy()),
+            )
+        )
+        var t1 = io.io_now_ns()
+        var all_timed_out = False
+        try:
+            var _ws_b = cli_b.connect(
+                io, String("wss://example.com:", p_b, "/echo")
+            )
+            _ws_b^.abort(io)
+        except err:
+            assert_equal(err.code, WsErrorCode.TIMEOUT)
+            all_timed_out = True
+        var elapsed_b = io.io_now_ns() - t1
+        _ = stop_b.request_stop(io.worker())
+        _ = grp_b^.wait_all(io)
+        assert_true(all_timed_out)
+        assert_true(elapsed_b >= Duration.ms(190).as_ns())
+        assert_true(elapsed_b <= Duration.ms(260).as_ns())
+
+        _ = tok_a^
+        _ = tok_b^
+        _ = srv_a^
+        _ = svc_a^
+        _ = upg_a^
+        _ = dc_a^
+        _ = srv_b^
+        _ = svc_b^
+        _ = upg_b^
+        _ = dc_b^
+        _ = acceptor^
+        _ = connector^
+        return True
+
+    assert_true(sim_run(_entry, seed=49, strict_fds=True).into_value())
 
 
 def main() raises:

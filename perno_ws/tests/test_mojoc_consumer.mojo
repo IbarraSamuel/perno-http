@@ -22,6 +22,8 @@ from perno_ws import (
 from perno_ws.spi import (
     WS_OPCODE_TEXT,
     WsFrameCodec,
+    base64_encode_into,
+    base64_encoded_len,
     compute_ws_accept,
     format_client_permessage_deflate_offer,
 )
@@ -64,6 +66,21 @@ def test_perno_ws_mojoc_consumer() raises:
     var msg = codec.next_message().value().copy()
     assert_true(msg.is_text())
     assert_equal(msg.as_text(), text)
+    assert_equal(msg.as_text_slice(), text)
+
+    var b64_buf = Array[UInt8, 32](fill=UInt8(0))
+    var b64_len = base64_encode_into(
+        "the sample nonce".as_bytes(), Span(b64_buf)
+    )
+    assert_equal(b64_len, base64_encoded_len(16))
+    assert_equal(
+        StringSpan(
+            unsafe_from_utf8=Span(b64_buf).unsafe_subspan(
+                offset=0, length=b64_len
+            )
+        ),
+        "dGhlIHNhbXBsZSBub25jZQ==",
+    )
 
     var hb = WsHeartbeat(
         WsHeartbeatConfig(

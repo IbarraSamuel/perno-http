@@ -18,6 +18,8 @@ from perno_ws.crypto import (
     WS_GUID,
     base64_decode,
     base64_encode,
+    base64_encode_into,
+    base64_encoded_len,
     compute_ws_accept,
     sha1,
     validate_ws_key,

@@ -1,4 +1,12 @@
-"""Internal compiler/stdlib version metadata for `perno_ws`."""
+"""Internal Mojo 1.3.0 Compatibility Shim (`perno_ws._compat`).
+
+Centralizes Mojo compiler/stdlib bindings and tested toolchain version metadata
+so toolchain upgrades touch one isolated compatibility layer.
+"""
+
+from std.builtin.rebind import downcast, rebind_var
+from std.memory import forget_deinit
+from std.sys.compile import optimization_level, sanitize_address
 
 comptime PERNO_WS_VERSION: StaticString = "0.2.0"
 comptime TESTED_MOJO_MIN_VERSION: StaticString = "1.3.0"

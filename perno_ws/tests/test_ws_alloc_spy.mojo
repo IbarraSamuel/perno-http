@@ -14,7 +14,12 @@ from perno_ws import (
     WsConfig,
     WsMessage,
 )
-from perno_ws.spi import WS_OPCODE_BINARY, WS_OPCODE_TEXT, WsFrameCodec
+from perno_ws.spi import (
+    WS_OPCODE_BINARY,
+    WS_OPCODE_TEXT,
+    WsFrameCodec,
+    base64_encode_into,
+)
 
 
 def test_ws_codec_alloc_spy_zero_plain_and_deflate() raises:
@@ -65,7 +70,8 @@ def test_ws_codec_alloc_spy_zero_plain_and_deflate() raises:
             plain_codec.feed(wire.as_span())
             var mo = plain_codec.next_message()
             var m = mo.unsafe_take()
-            assert_equal(len(m.data), payload.byte_length())
+            assert_equal(m.as_text_slice().byte_length(), payload.byte_length())
+            assert_equal(m.as_text_slice(), payload)
             _ = m^
             _ = mo^
         assert_equal(
@@ -184,7 +190,7 @@ def test_ws_codec_alloc_spy_zero_plain_and_deflate() raises:
             shrink_codec.feed(wire.as_span())
             var mo = shrink_codec.next_message()
             var m = mo.unsafe_take()
-            assert_equal(len(m.data), payload.byte_length())
+            assert_equal(m.as_text_slice().byte_length(), payload.byte_length())
             _ = m^
             _ = mo^
             wire.clear()
@@ -192,7 +198,27 @@ def test_ws_codec_alloc_spy_zero_plain_and_deflate() raises:
         assert_equal(
             f_count(),
             UInt64(0),
-            "post-shrink steady-state & Close encoding must hit 0 allocs",
+            (
+                "post-shrink steady-state, as_text_slice & Close encoding must"
+                " hit 0 allocs"
+            ),
+        )
+
+        # 4. Zero-alloc base64_encode_into (stack MutSpan + pre-reserved BytesMut)
+        var b64_src = Array[UInt8, 20](fill=UInt8(0x5A))
+        var b64_stack = Array[UInt8, 32](fill=UInt8(0))
+        var b64_bmut = BytesMut(capacity=64)
+        f_reset()
+        for _ in range(128):
+            var n1 = base64_encode_into(Span(b64_src), Span(b64_stack))
+            assert_equal(n1, 28)
+            b64_bmut.clear()
+            var n2 = base64_encode_into(Span(b64_src), b64_bmut)
+            assert_equal(n2, 28)
+        assert_equal(
+            f_count(),
+            UInt64(0),
+            "base64_encode_into must hit 0 allocs",
         )
     _ = dl^
 
