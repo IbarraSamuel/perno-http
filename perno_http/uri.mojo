@@ -1,10 +1,12 @@
 """Zero-copy `Bytes`-backed HTTP `Uri` parser, validator, and RFC 3986 resolver."""
 
-from std.collections import Span
+from std.builtin.globals import global_constant
+from std.collections import Array, Span
 
 from perno.bytes import Bytes, BytesMut
 from perno.spi import Send
 from perno_http.error import HttpError, HttpErrorCode
+from perno_http.spi.simd_scan import _hex_digit_val_lut
 
 
 comptime _FORM_ORIGIN: UInt8 = 0
@@ -51,13 +53,30 @@ struct _ByteRange(
         )
 
 
+def _build_uri_forbidden_lut() -> Array[UInt8, 256]:
+    var lut = Array[UInt8, 256](fill=UInt8(0))
+    for i in range(0x21):
+        lut[i] = UInt8(1)
+    for i in range(0x7F, 256):
+        lut[i] = UInt8(1)
+    lut[ord("<")] = UInt8(1)
+    lut[ord(">")] = UInt8(1)
+    lut[ord('"')] = UInt8(1)
+    lut[ord("\\")] = UInt8(1)
+    lut[ord("^")] = UInt8(1)
+    lut[ord("`")] = UInt8(1)
+    lut[ord("{")] = UInt8(1)
+    lut[ord("|")] = UInt8(1)
+    lut[ord("}")] = UInt8(1)
+    return lut^
+
+
+comptime _URI_FORBIDDEN_LUT: Array[UInt8, 256] = _build_uri_forbidden_lut()
+
+
 @inline(.always)
 def _is_hex(b: UInt8) -> Bool:
-    return (
-        (b >= UInt8(ord("0")) and b <= UInt8(ord("9")))
-        or (b >= UInt8(ord("a")) and b <= UInt8(ord("f")))
-        or (b >= UInt8(ord("A")) and b <= UInt8(ord("F")))
-    )
+    return _hex_digit_val_lut(b) >= 0
 
 
 @inline(.always)
@@ -89,18 +108,7 @@ def _ascii_lower(b: UInt8) -> UInt8:
 def _is_forbidden_uri_byte(b: UInt8) -> Bool:
     """Rejects CTLs, SP, non-ASCII, and RFC 3986 unsafe bytes `< > \" { } | \\ ^ ``.
     """
-    if b <= 0x20 or b >= 0x7F:
-        return True
-    if b >= 0x7B and b <= 0x7D:  # '{', '|', '}'
-        return True
-    return (
-        b == UInt8(ord("<"))
-        or b == UInt8(ord(">"))
-        or b == UInt8(ord('"'))
-        or b == UInt8(ord("\\"))
-        or b == UInt8(ord("^"))
-        or b == UInt8(ord("`"))
-    )
+    return global_constant[_URI_FORBIDDEN_LUT]()[Int(b)] != 0
 
 
 def _validate_uri_bytes(
@@ -1046,13 +1054,7 @@ struct Uri(
 
 @inline(.always)
 def _hex_nibble(b: UInt8) -> Int:
-    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-        return Int(b - UInt8(ord("0")))
-    if b >= UInt8(ord("a")) and b <= UInt8(ord("f")):
-        return Int(b - UInt8(ord("a"))) + 10
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("F")):
-        return Int(b - UInt8(ord("A"))) + 10
-    return -1
+    return _hex_digit_val_lut(b)
 
 
 def percent_decode_into(

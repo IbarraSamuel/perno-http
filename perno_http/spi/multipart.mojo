@@ -9,6 +9,7 @@ Provides:
     or backpressured streaming `BodyChannel` upload for `HttpClient`).
 """
 
+from std.builtin.globals import global_constant
 from std.collections import Array, List, Span
 from std.memory import (
     Allocation,
@@ -34,6 +35,7 @@ from perno_http.headers import (
 )
 from perno_http.method import Method
 from perno_http.request import Request
+from perno_http.spi.simd_scan import _HEX_LOWER_LUT
 from perno_http.uri import Uri
 from perno_http.wire import ascii_eq_ignore_case, trim_ows
 
@@ -71,29 +73,36 @@ struct MultipartLimits(
         self.max_field_bytes = MULTIPART_DEFAULT_MAX_FIELD_BYTES
 
 
+def _build_boundary_char_lut() -> Array[UInt8, 256]:
+    var lut = Array[UInt8, 256](fill=UInt8(0))
+    for i in range(ord("0"), ord("9") + 1):
+        lut[i] = UInt8(1)
+    for i in range(ord("A"), ord("Z") + 1):
+        lut[i] = UInt8(1)
+    for i in range(ord("a"), ord("z") + 1):
+        lut[i] = UInt8(1)
+    lut[ord("'")] = UInt8(1)
+    lut[ord("(")] = UInt8(1)
+    lut[ord(")")] = UInt8(1)
+    lut[ord("+")] = UInt8(1)
+    lut[ord("_")] = UInt8(1)
+    lut[ord(",")] = UInt8(1)
+    lut[ord("-")] = UInt8(1)
+    lut[ord(".")] = UInt8(1)
+    lut[ord("/")] = UInt8(1)
+    lut[ord(":")] = UInt8(1)
+    lut[ord("=")] = UInt8(1)
+    lut[ord("?")] = UInt8(1)
+    lut[ord(" ")] = UInt8(1)
+    return lut^
+
+
+comptime _BOUNDARY_CHAR_LUT: Array[UInt8, 256] = _build_boundary_char_lut()
+
+
 @inline(.always)
 def _is_rfc2046_boundary_char(b: UInt8) -> Bool:
-    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-        return True
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
-        return True
-    if b >= UInt8(ord("a")) and b <= UInt8(ord("z")):
-        return True
-    return (
-        b == UInt8(ord("'"))
-        or b == UInt8(ord("("))
-        or b == UInt8(ord(")"))
-        or b == UInt8(ord("+"))
-        or b == UInt8(ord("_"))
-        or b == UInt8(ord(","))
-        or b == UInt8(ord("-"))
-        or b == UInt8(ord("."))
-        or b == UInt8(ord("/"))
-        or b == UInt8(ord(":"))
-        or b == UInt8(ord("="))
-        or b == UInt8(ord("?"))
-        or b == UInt8(ord(" "))
-    )
+    return global_constant[_BOUNDARY_CHAR_LUT]()[Int(b)] != 0
 
 
 def validate_multipart_boundary(b: Span[UInt8, _]) raises HttpError:
@@ -809,9 +818,6 @@ struct MultipartParser(Deinitable, Movable):
 # ===-----------------------------------------------------------------------===#
 
 
-comptime _HEX_LOWER: StaticString = "0123456789abcdef"
-
-
 def _write_rfc7578_param_escaped(mut dst: BytesMut, raw: Span[UInt8, _]):
     """RFC 7578 §4.2 / WHATWG safe parameter escaping (`"` -> `%22`, CR -> `%0D`, LF -> `%0A`, NUL -> `%00`).
     """
@@ -838,7 +844,7 @@ def _generate_random_boundary[I: Io](mut io: I) raises HttpError -> String:
         raise HttpError.from_io_error(
             err, "failed generating random multipart boundary"
         )
-    var hex = _HEX_LOWER.as_bytes()
+    ref hex = global_constant[_HEX_LOWER_LUT]()
     var out = String(capacity_bytes=49)
     out += "----PernoBoundary"
     for i in range(16):

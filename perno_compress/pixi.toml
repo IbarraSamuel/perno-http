@@ -83,6 +83,19 @@ count=$(awk "
 " perno_compress/__init__.mojo)
 echo "perno_compress Tier-1 prelude export count=$count"
 test "$count" -le 35
+python3 - <<"PY"
+import re, tomllib
+compat = open("perno_compress/_compat/__init__.mojo").read()
+mc = re.search(r"comptime\\s+PERNO_COMPRESS_VERSION\\s*:\\s*StaticString\\s*=\\s*\\\"([^\\\"]+)\\\"", compat)
+assert mc, "Missing PERNO_COMPRESS_VERSION"
+recipe = open("conda.recipe/recipe.yaml").read()
+mr = re.search(r"(?m)^\\s*version:\\s*\\\"([^\\\"]+)\\\"\\s*$", recipe)
+assert mr, "Missing context.version in conda.recipe/recipe.yaml"
+m = tomllib.load(open("pixi.toml", "rb"))
+v = (mc.group(1), mr.group(1), m["workspace"]["version"], m["package"]["version"])
+assert len(set(v)) == 1, f"perno_compress version mismatch: {v}"
+print("perno_compress version sync OK:", v[0])
+PY
 '"""
 test-deflate = "mojo run --Werror -I . tests/test_deflate_rfc7692.mojo"
 test-zstd-brotli = "mojo run --Werror -I . tests/test_zstd_brotli.mojo"

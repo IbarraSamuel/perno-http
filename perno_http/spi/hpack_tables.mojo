@@ -12,98 +12,66 @@ from perno_http.spi.simd_scan import ascii_eq_ignore_case_simd
 comptime HPACK_STATIC_TABLE_LEN: Int = 61
 
 
+def _build_hpack_static_header_ids() -> Array[UInt8, 62]:
+    var ids = Array[UInt8, 62](fill=HeaderId.CUSTOM.code)
+    ids[15] = HeaderId.ACCEPT_CHARSET.code
+    ids[16] = HeaderId.ACCEPT_ENCODING.code
+    ids[17] = HeaderId.ACCEPT_LANGUAGE.code
+    ids[18] = HeaderId.ACCEPT_RANGES.code
+    ids[19] = HeaderId.ACCEPT.code
+    ids[20] = HeaderId.ACCESS_CONTROL_ALLOW_ORIGIN.code
+    ids[21] = HeaderId.AGE.code
+    ids[22] = HeaderId.ALLOW.code
+    ids[23] = HeaderId.AUTHORIZATION.code
+    ids[24] = HeaderId.CACHE_CONTROL.code
+    ids[25] = HeaderId.CONTENT_DISPOSITION.code
+    ids[26] = HeaderId.CONTENT_ENCODING.code
+    ids[27] = HeaderId.CONTENT_LANGUAGE.code
+    ids[28] = HeaderId.CONTENT_LENGTH.code
+    ids[29] = HeaderId.CONTENT_LOCATION.code
+    ids[30] = HeaderId.CONTENT_RANGE.code
+    ids[31] = HeaderId.CONTENT_TYPE.code
+    ids[32] = HeaderId.COOKIE.code
+    ids[33] = HeaderId.DATE.code
+    ids[34] = HeaderId.ETAG.code
+    ids[35] = HeaderId.EXPECT.code
+    ids[36] = HeaderId.EXPIRES.code
+    ids[37] = HeaderId.FROM.code
+    ids[38] = HeaderId.HOST.code
+    ids[39] = HeaderId.IF_MATCH.code
+    ids[40] = HeaderId.IF_MODIFIED_SINCE.code
+    ids[41] = HeaderId.IF_NONE_MATCH.code
+    ids[42] = HeaderId.IF_RANGE.code
+    ids[43] = HeaderId.IF_UNMODIFIED_SINCE.code
+    ids[44] = HeaderId.LAST_MODIFIED.code
+    ids[46] = HeaderId.LOCATION.code
+    ids[48] = HeaderId.PROXY_AUTHENTICATE.code
+    ids[49] = HeaderId.PROXY_AUTHORIZATION.code
+    ids[50] = HeaderId.RANGE.code
+    ids[51] = HeaderId.REFERER.code
+    ids[53] = HeaderId.RETRY_AFTER.code
+    ids[54] = HeaderId.SERVER.code
+    ids[55] = HeaderId.SET_COOKIE.code
+    ids[57] = HeaderId.TRANSFER_ENCODING.code
+    ids[58] = HeaderId.USER_AGENT.code
+    ids[59] = HeaderId.VARY.code
+    ids[60] = HeaderId.VIA.code
+    ids[61] = HeaderId.WWW_AUTHENTICATE.code
+    return ids^
+
+
+comptime _HPACK_STATIC_HEADER_IDS: Array[UInt8, 62] = (
+    _build_hpack_static_header_ids()
+)
+
+
+@inline(.always)
 def hpack_static_header_id(index: Int) -> HeaderId:
     """Returns the interned `HeaderId` for 1-based RFC 7541 static index `1..=61`.
     """
-    match index:
-        case 15:
-            return HeaderId.ACCEPT_CHARSET
-        case 16:
-            return HeaderId.ACCEPT_ENCODING
-        case 17:
-            return HeaderId.ACCEPT_LANGUAGE
-        case 18:
-            return HeaderId.ACCEPT_RANGES
-        case 19:
-            return HeaderId.ACCEPT
-        case 20:
-            return HeaderId.ACCESS_CONTROL_ALLOW_ORIGIN
-        case 21:
-            return HeaderId.AGE
-        case 22:
-            return HeaderId.ALLOW
-        case 23:
-            return HeaderId.AUTHORIZATION
-        case 24:
-            return HeaderId.CACHE_CONTROL
-        case 25:
-            return HeaderId.CONTENT_DISPOSITION
-        case 26:
-            return HeaderId.CONTENT_ENCODING
-        case 27:
-            return HeaderId.CONTENT_LANGUAGE
-        case 28:
-            return HeaderId.CONTENT_LENGTH
-        case 29:
-            return HeaderId.CONTENT_LOCATION
-        case 30:
-            return HeaderId.CONTENT_RANGE
-        case 31:
-            return HeaderId.CONTENT_TYPE
-        case 32:
-            return HeaderId.COOKIE
-        case 33:
-            return HeaderId.DATE
-        case 34:
-            return HeaderId.ETAG
-        case 35:
-            return HeaderId.EXPECT
-        case 36:
-            return HeaderId.EXPIRES
-        case 37:
-            return HeaderId.FROM
-        case 38:
-            return HeaderId.HOST
-        case 39:
-            return HeaderId.IF_MATCH
-        case 40:
-            return HeaderId.IF_MODIFIED_SINCE
-        case 41:
-            return HeaderId.IF_NONE_MATCH
-        case 42:
-            return HeaderId.IF_RANGE
-        case 43:
-            return HeaderId.IF_UNMODIFIED_SINCE
-        case 44:
-            return HeaderId.LAST_MODIFIED
-        case 46:
-            return HeaderId.LOCATION
-        case 48:
-            return HeaderId.PROXY_AUTHENTICATE
-        case 49:
-            return HeaderId.PROXY_AUTHORIZATION
-        case 50:
-            return HeaderId.RANGE
-        case 51:
-            return HeaderId.REFERER
-        case 53:
-            return HeaderId.RETRY_AFTER
-        case 54:
-            return HeaderId.SERVER
-        case 55:
-            return HeaderId.SET_COOKIE
-        case 57:
-            return HeaderId.TRANSFER_ENCODING
-        case 58:
-            return HeaderId.USER_AGENT
-        case 59:
-            return HeaderId.VARY
-        case 60:
-            return HeaderId.VIA
-        case 61:
-            return HeaderId.WWW_AUTHENTICATE
-        case _:
-            return HeaderId.CUSTOM
+    if index < 1 or index > HPACK_STATIC_TABLE_LEN:
+        return HeaderId.CUSTOM
+    return HeaderId(global_constant[_HPACK_STATIC_HEADER_IDS]()[index])
 
 
 def hpack_static_name(index: Int) -> StaticString:

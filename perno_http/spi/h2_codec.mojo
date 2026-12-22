@@ -54,6 +54,7 @@ from perno_http.spi.hpack import (
 from perno_http.spi.simd_scan import (
     H2_CLIENT_PREFACE,
     PrefaceMatch,
+    _is_tchar_scalar,
     ascii_eq_ignore_case_simd,
     is_h2_preface_prefix,
 )
@@ -261,29 +262,7 @@ def _is_digit(b: UInt8) -> Bool:
 
 @inline(.always)
 def _is_tchar(b: UInt8) -> Bool:
-    if b >= UInt8(ord("a")) and b <= UInt8(ord("z")):
-        return True
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
-        return True
-    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-        return True
-    return (
-        b == UInt8(ord("!"))
-        or b == UInt8(ord("#"))
-        or b == UInt8(ord("$"))
-        or b == UInt8(ord("%"))
-        or b == UInt8(ord("&"))
-        or b == UInt8(ord("'"))
-        or b == UInt8(ord("*"))
-        or b == UInt8(ord("+"))
-        or b == UInt8(ord("-"))
-        or b == UInt8(ord("."))
-        or b == UInt8(ord("^"))
-        or b == UInt8(ord("_"))
-        or b == UInt8(ord("`"))
-        or b == UInt8(ord("|"))
-        or b == UInt8(ord("~"))
-    )
+    return _is_tchar_scalar(b)
 
 
 def _parse_h2_cl(headers: HeaderMap) raises HttpError -> Optional[Int64]:

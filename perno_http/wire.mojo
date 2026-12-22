@@ -9,6 +9,7 @@ clients/servers and upper web layers (`perno-web`):
 - RFC 6265 / 6265bis `Cookie` & `SameSite` wire parsing & serialization
 """
 
+from std.builtin.globals import global_constant
 from std.collections import Array, List, Span
 
 from perno.bytes import Bytes, BytesMut
@@ -803,19 +804,26 @@ struct SameSite(
         writer.write(self.as_static_string())
 
 
+def _build_cookie_octet_lut() -> Array[UInt8, 256]:
+    var lut = Array[UInt8, 256](fill=UInt8(0))
+    lut[0x21] = UInt8(1)
+    for i in range(0x23, 0x2C):
+        lut[i] = UInt8(1)
+    for i in range(0x2D, 0x3B):
+        lut[i] = UInt8(1)
+    for i in range(0x3C, 0x5C):
+        lut[i] = UInt8(1)
+    for i in range(0x5D, 0x7F):
+        lut[i] = UInt8(1)
+    return lut^
+
+
+comptime _COOKIE_OCTET_LUT: Array[UInt8, 256] = _build_cookie_octet_lut()
+
+
 @inline(.always)
 def _is_cookie_octet(b: UInt8) -> Bool:
-    if b == 0x21:
-        return True
-    if b >= 0x23 and b <= 0x2B:
-        return True
-    if b >= 0x2D and b <= 0x3A:
-        return True
-    if b >= 0x3C and b <= 0x5B:
-        return True
-    if b >= 0x5D and b <= 0x7E:
-        return True
-    return False
+    return global_constant[_COOKIE_OCTET_LUT]()[Int(b)] != 0
 
 
 def validate_cookie_name(name: Span[UInt8, _]) raises HttpError:

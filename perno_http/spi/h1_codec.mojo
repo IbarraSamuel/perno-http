@@ -8,6 +8,7 @@ rejection, strict `Transfer-Encoding` coding validation, `HEAD` body omission,
 `ConnReadSlab` and `ConnWriteBuf` with zero steady-state allocations.
 """
 
+from std.builtin.globals import global_constant
 from std.collections import Array, Span
 
 from perno.bytes import BufChain, Bytes, BytesBatch, BytesMut, find_crlf_crlf
@@ -25,6 +26,9 @@ from perno_http.request import Request
 from perno_http.response import Response
 from perno_http.slab import ConnReadSlab, ConnWriteBuf
 from perno_http.spi.simd_scan import (
+    _HEX_LOWER_LUT,
+    _hex_digit_val_lut,
+    _is_tchar_scalar,
     ascii_eq_ignore_case_simd,
     find_byte,
     find_cr_or_lf,
@@ -111,40 +115,7 @@ def _is_digit(b: UInt8) -> Bool:
 
 @inline(.always)
 def _hex_digit_val(b: UInt8) -> Int:
-    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-        return Int(b - UInt8(ord("0")))
-    if b >= UInt8(ord("a")) and b <= UInt8(ord("f")):
-        return Int(b - UInt8(ord("a"))) + 10
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("F")):
-        return Int(b - UInt8(ord("A"))) + 10
-    return -1
-
-
-@inline(.always)
-def _is_tchar_scalar(b: UInt8) -> Bool:
-    if b >= UInt8(ord("a")) and b <= UInt8(ord("z")):
-        return True
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
-        return True
-    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-        return True
-    return (
-        b == UInt8(ord("!"))
-        or b == UInt8(ord("#"))
-        or b == UInt8(ord("$"))
-        or b == UInt8(ord("%"))
-        or b == UInt8(ord("&"))
-        or b == UInt8(ord("'"))
-        or b == UInt8(ord("*"))
-        or b == UInt8(ord("+"))
-        or b == UInt8(ord("-"))
-        or b == UInt8(ord("."))
-        or b == UInt8(ord("^"))
-        or b == UInt8(ord("_"))
-        or b == UInt8(ord("`"))
-        or b == UInt8(ord("|"))
-        or b == UInt8(ord("~"))
-    )
+    return _hex_digit_val_lut(b)
 
 
 def _trim_ows_bounds(
@@ -1633,8 +1604,7 @@ def _write_hex(mut dst: BytesMut, val: Int):
     if val == 0:
         dst.push(UInt8(ord("0")))
         return
-    comptime HEX = "0123456789abcdef"
-    var hb = HEX.as_bytes()
+    ref hb = global_constant[_HEX_LOWER_LUT]()
     var digits = Array[UInt8, 20](fill=UInt8(0))
     var v = UInt(val)
     var idx = 0

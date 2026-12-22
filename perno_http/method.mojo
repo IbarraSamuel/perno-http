@@ -6,35 +6,14 @@ from std.hash import Hasher
 from perno.bytes import Bytes
 from perno.spi import Send
 from perno_http.error import HttpError, HttpErrorCode
+from perno_http.spi.simd_scan import _is_tchar_scalar
 
 
 @inline(.always)
 def _is_tchar(b: UInt8) -> Bool:
     """Returns `True` if `b` is a valid HTTP `tchar` per RFC 9110 Section 5.6.2.
     """
-    if b >= UInt8(ord("a")) and b <= UInt8(ord("z")):
-        return True
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
-        return True
-    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-        return True
-    return (
-        b == UInt8(ord("!"))
-        or b == UInt8(ord("#"))
-        or b == UInt8(ord("$"))
-        or b == UInt8(ord("%"))
-        or b == UInt8(ord("&"))
-        or b == UInt8(ord("'"))
-        or b == UInt8(ord("*"))
-        or b == UInt8(ord("+"))
-        or b == UInt8(ord("-"))
-        or b == UInt8(ord("."))
-        or b == UInt8(ord("^"))
-        or b == UInt8(ord("_"))
-        or b == UInt8(ord("`"))
-        or b == UInt8(ord("|"))
-        or b == UInt8(ord("~"))
-    )
+    return _is_tchar_scalar(b)
 
 
 @inline(.always)

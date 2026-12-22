@@ -1,5 +1,6 @@
 """Pure-Mojo RFC 6455 handshake helpers: FIPS 180-4 SHA-1, RFC 4648 Base64, `Sec-WebSocket-Accept`."""
 
+from std.builtin.globals import global_constant
 from std.collections import Array, List, Span
 
 from perno.bytes import BytesMut
@@ -10,6 +11,43 @@ comptime WS_GUID: StaticString = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 comptime _B64_ALPHABET: StaticString = (
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 )
+
+
+def _build_b64_encode_table() -> Array[UInt8, 64]:
+    var tbl = Array[UInt8, 64](fill=UInt8(0))
+    var src = _B64_ALPHABET.as_bytes()
+    for i in range(64):
+        tbl[i] = src[i]
+    return tbl^
+
+
+def _build_b64_decode_table() -> Array[Int8, 256]:
+    var tbl = Array[Int8, 256](fill=Int8(-1))
+    for i in range(26):
+        tbl[ord("A") + i] = Int8(i)
+        tbl[ord("a") + i] = Int8(26 + i)
+    for i in range(10):
+        tbl[ord("0") + i] = Int8(52 + i)
+    tbl[ord("+")] = Int8(62)
+    tbl[ord("/")] = Int8(63)
+    return tbl^
+
+
+comptime _B64_ENCODE_TABLE: Array[UInt8, 64] = _build_b64_encode_table()
+comptime _B64_DECODE_TABLE: Array[Int8, 256] = _build_b64_decode_table()
+comptime _SHA1_INIT: Array[UInt32, 5] = [
+    UInt32(0x67452301),
+    UInt32(0xEFCDAB89),
+    UInt32(0x98BADCFE),
+    UInt32(0x10325476),
+    UInt32(0xC3D2E1F0),
+]
+comptime _SHA1_K: Array[UInt32, 4] = [
+    UInt32(0x5A827999),
+    UInt32(0x6ED9EBA1),
+    UInt32(0x8F1BBCDC),
+    UInt32(0xCA62C1D6),
+]
 
 
 @inline(.always)
@@ -34,11 +72,13 @@ def sha1(data: Span[UInt8, _]) -> Array[UInt8, 20]:
         var b = UInt8((bit_len >> UInt64((7 - shift) * 8)) & 0xFF)
         padded.append(b)
 
-    var h0: UInt32 = 0x67452301
-    var h1: UInt32 = 0xEFCDAB89
-    var h2: UInt32 = 0x98BADCFE
-    var h3: UInt32 = 0x10325476
-    var h4: UInt32 = 0xC3D2E1F0
+    ref sha1_init = global_constant[_SHA1_INIT]()
+    ref sha1_k = global_constant[_SHA1_K]()
+    var h0 = sha1_init[0]
+    var h1 = sha1_init[1]
+    var h2 = sha1_init[2]
+    var h3 = sha1_init[3]
+    var h4 = sha1_init[4]
 
     var w = Array[UInt32, 80](fill=UInt32(0))
     var nblocks = len(padded) // 64
@@ -66,16 +106,16 @@ def sha1(data: Span[UInt8, _]) -> Array[UInt8, 20]:
             var k: UInt32
             if t < 20:
                 f = (b & c) | ((~b) & d)
-                k = 0x5A827999
+                k = sha1_k[0]
             elif t < 40:
                 f = b ^ c ^ d
-                k = 0x6ED9EBA1
+                k = sha1_k[1]
             elif t < 60:
                 f = (b & c) | (b & d) | (c & d)
-                k = 0x8F1BBCDC
+                k = sha1_k[2]
             else:
                 f = b ^ c ^ d
-                k = 0xCA62C1D6
+                k = sha1_k[3]
 
             var temp = _rotl32(a, 5) + f + e + k + w[t]
             e = d
@@ -117,7 +157,7 @@ def _base64_encode_unchecked(
     var n = len(data)
     if n == 0:
         return 0
-    var alpha = _B64_ALPHABET.as_bytes()
+    ref alpha = global_constant[_B64_ENCODE_TABLE]()
     var i = 0
     var o = 0
     while i + 3 <= n:
@@ -210,17 +250,7 @@ def base64_encode(data: Span[UInt8, _]) -> String:
 
 @inline(.always)
 def _b64_val(b: UInt8) -> Int:
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
-        return Int(b - UInt8(ord("A")))
-    if b >= UInt8(ord("a")) and b <= UInt8(ord("z")):
-        return Int(b - UInt8(ord("a"))) + 26
-    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-        return Int(b - UInt8(ord("0"))) + 52
-    if b == UInt8(ord("+")):
-        return 62
-    if b == UInt8(ord("/")):
-        return 63
-    return -1
+    return Int(global_constant[_B64_DECODE_TABLE]()[Int(b)])
 
 
 def base64_decode(data: Span[UInt8, _]) raises WsError -> List[UInt8]:

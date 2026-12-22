@@ -79,6 +79,19 @@ count=$(awk "
 " perno_ws/__init__.mojo)
 echo "perno_ws Tier-1 prelude export count=$count"
 test "$count" -le 35
+python3 - <<"PY"
+import re, tomllib
+compat = open("perno_ws/_compat/__init__.mojo").read()
+mc = re.search(r"comptime\\s+PERNO_WS_VERSION\\s*:\\s*StaticString\\s*=\\s*\\\"([^\\\"]+)\\\"", compat)
+assert mc, "Missing PERNO_WS_VERSION"
+recipe = open("conda.recipe/recipe.yaml").read()
+mr = re.search(r"(?m)^\\s*version:\\s*\\\"([^\\\"]+)\\\"\\s*$", recipe)
+assert mr, "Missing context.version in conda.recipe/recipe.yaml"
+m = tomllib.load(open("pixi.toml", "rb"))
+v = (mc.group(1), mr.group(1), m["workspace"]["version"], m["package"]["version"])
+assert len(set(v)) == 1, f"perno_ws version mismatch: {v}"
+print("perno_ws version sync OK:", v[0])
+PY
 '"""
 test-codec = "mojo run --Werror -I . tests/test_ws_codec_and_deflate.mojo"
 test-session = "mojo run --Werror -I . tests/test_ws_session_heartbeat_client.mojo"

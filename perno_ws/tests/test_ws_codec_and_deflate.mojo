@@ -22,6 +22,7 @@ from perno_http import (
 )
 from perno_http.spi import H2ExtendedConnectProtocol
 from perno_ws.client import (
+    _append_common_ws_headers,
     _per_addr_connect_timeout,
     _validate_selected_protocol,
 )
@@ -29,6 +30,7 @@ from perno_ws import (
     PERNO_WS_VERSION,
     NegotiatedPerMessageDeflate,
     PerMessageDeflateConfig,
+    WsClientConfig,
     WsCloseCode,
     WsConfig,
     WsErrorCode,
@@ -1096,6 +1098,46 @@ def test_per_addr_connect_timeout_budget_math() raises:
         spent_ns += slice_dur.as_ns()
         rem_ns -= slice_dur.as_ns()
     assert_equal(spent_ns, total_ns)
+
+
+def test_append_common_ws_headers_protocols_presized() raises:
+    # 0 protocols: no Sec-WebSocket-Protocol header
+    var h0 = HeaderMap()
+    var cfg0 = WsClientConfig()
+    _append_common_ws_headers(h0, cfg0)
+    if case .some(v0) = h0.get_span(HeaderId.SEC_WEBSOCKET_VERSION):
+        assert_equal(String(unsafe_from_utf8=v0), "13")
+    else:
+        assert_true(False, "expected Sec-WebSocket-Version")
+    assert_false(Bool(h0.get_span(HeaderId.SEC_WEBSOCKET_PROTOCOL)))
+
+    # 1 protocol: exact single token without comma
+    var h1 = HeaderMap()
+    var cfg1 = WsClientConfig()
+    cfg1.protocols.append("chat")
+    _append_common_ws_headers(h1, cfg1)
+    if case .some(p1) = h1.get_span(HeaderId.SEC_WEBSOCKET_PROTOCOL):
+        assert_equal(String(unsafe_from_utf8=p1), "chat")
+    else:
+        assert_true(False, "expected Sec-WebSocket-Protocol for 1 protocol")
+
+    # Multiple protocols: exact pre-sized ", "-joined header
+    var h3 = HeaderMap()
+    var cfg3 = WsClientConfig()
+    cfg3.protocols.append("graphql-transport-ws")
+    cfg3.protocols.append("chat.v2")
+    cfg3.protocols.append("superchat")
+    cfg3.protocols.append("json.v1")
+    _append_common_ws_headers(h3, cfg3)
+    if case .some(p3) = h3.get_span(HeaderId.SEC_WEBSOCKET_PROTOCOL):
+        assert_equal(
+            String(unsafe_from_utf8=p3),
+            "graphql-transport-ws, chat.v2, superchat, json.v1",
+        )
+    else:
+        assert_true(
+            False, "expected Sec-WebSocket-Protocol for multiple protocols"
+        )
 
 
 def main() raises:

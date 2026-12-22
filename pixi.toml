@@ -99,6 +99,19 @@ count=$(awk "
 " perno_compress/perno_compress/__init__.mojo)
 echo "perno_compress Tier-1 prelude export count=$count"
 test "$count" -le 35
+python3 - <<"PY"
+import re, tomllib
+compat = open("perno_compress/perno_compress/_compat/__init__.mojo").read()
+mc = re.search(r"comptime\\s+PERNO_COMPRESS_VERSION\\s*:\\s*StaticString\\s*=\\s*\\\"([^\\\"]+)\\\"", compat)
+assert mc, "Missing PERNO_COMPRESS_VERSION"
+recipe = open("perno_compress/conda.recipe/recipe.yaml").read()
+mr = re.search(r"(?m)^\\s*version:\\s*\\\"([^\\\"]+)\\\"\\s*$", recipe)
+assert mr, "Missing context.version in perno_compress/conda.recipe/recipe.yaml"
+m = tomllib.load(open("perno_compress/pixi.toml", "rb"))
+v = (mc.group(1), mr.group(1), m["workspace"]["version"], m["package"]["version"])
+assert len(set(v)) == 1, f"perno_compress version mismatch: {v}"
+print("perno_compress version sync OK:", v[0])
+PY
 '"""
 test-compress-deflate = { cmd = "mojo run --Werror -I . -I .. tests/test_deflate_rfc7692.mojo", cwd = "perno_compress" }
 test-compress-zstd-brotli = { cmd = "mojo run --Werror -I . -I .. tests/test_zstd_brotli.mojo", cwd = "perno_compress" }
@@ -277,6 +290,19 @@ count=$(awk "
 " perno_ws/perno_ws/__init__.mojo)
 echo "perno_ws Tier-1 prelude export count=$count"
 test "$count" -le 35
+python3 - <<"PY"
+import re, tomllib
+compat = open("perno_ws/perno_ws/_compat/__init__.mojo").read()
+mc = re.search(r"comptime\\s+PERNO_WS_VERSION\\s*:\\s*StaticString\\s*=\\s*\\\"([^\\\"]+)\\\"", compat)
+assert mc, "Missing PERNO_WS_VERSION"
+recipe = open("perno_ws/conda.recipe/recipe.yaml").read()
+mr = re.search(r"(?m)^\\s*version:\\s*\\\"([^\\\"]+)\\\"\\s*$", recipe)
+assert mr, "Missing context.version in perno_ws/conda.recipe/recipe.yaml"
+m = tomllib.load(open("perno_ws/pixi.toml", "rb"))
+v = (mc.group(1), mr.group(1), m["workspace"]["version"], m["package"]["version"])
+assert len(set(v)) == 1, f"perno_ws version mismatch: {v}"
+print("perno_ws version sync OK:", v[0])
+PY
 '"""
 test-ws-codec = { cmd = "mojo run --Werror -I . -I ../perno_compress -I .. tests/test_ws_codec_and_deflate.mojo", cwd = "perno_ws" }
 test-ws-session = { cmd = "mojo run --Werror -I . -I ../perno_compress -I .. tests/test_ws_session_heartbeat_client.mojo", cwd = "perno_ws" }
@@ -433,7 +459,7 @@ test-client = "mojo run --Werror -I . tests/test_client_h1_h2.mojo"
 test-v02-core = "mojo run --Werror -I . tests/test_v02_core.mojo"
 test-sanitizers-lifecycle = "mojo run --Werror -I . tests/test_sanitizers_lifecycle.mojo"
 test-interop = "mojo run --Werror -I . tests/test_curl_h2spec_interop.mojo"
-test = { depends-on = ["test-primitives", "test-simd-h1", "test-hpack", "test-h2-codec", "test-h1-server", "test-h2-server", "test-upgrade", "test-security", "test-server-lifecycle", "test-client", "test-v02-core", "test-dst", "test-alloc-spy", "test-sanitizers-lifecycle", "test-interop"] }
+test = { depends-on = ["test-version-sync", "test-primitives", "test-simd-h1", "test-hpack", "test-h2-codec", "test-h1-server", "test-h2-server", "test-upgrade", "test-security", "test-server-lifecycle", "test-client", "test-v02-core", "test-dst", "test-alloc-spy", "test-sanitizers-lifecycle", "test-interop"] }
 test-alloc-spy = { cmd = "sh -c 'set -e; mojo build --Werror -O2 -I . tests/test_alloc_spy_http.mojo -o /tmp/perno_http_test_alloc_spy && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_http_alloc_spy.dylib /tmp/perno_http_test_alloc_spy; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_http_alloc_spy.so /tmp/perno_http_test_alloc_spy; fi && rm -f /tmp/perno_http_test_alloc_spy'", depends-on = ["build-alloc-spy"] }
 test-dst = "mojo run --Werror -I . tests/test_dst_http.mojo"
 test-compile-fail = "mojo run --Werror -I . tests/compile_fail/runner.mojo"
@@ -477,6 +503,56 @@ count=$(awk "
 " perno_http/__init__.mojo)
 echo "perno_http Tier-1 prelude export count=$count"
 test "$count" -le 55
+python3 - <<"PY"
+import re, tomllib
+compat = open("perno_http/_compat/__init__.mojo").read()
+mc = re.search(r"comptime\\s+PERNO_HTTP_VERSION\\s*:\\s*StaticString\\s*=\\s*\\\"([^\\\"]+)\\\"", compat)
+assert mc, "Missing PERNO_HTTP_VERSION"
+recipe = open("conda.recipe/recipe.yaml").read()
+mr = re.search(r"(?m)^\\s*version:\\s*\\\"([^\\\"]+)\\\"\\s*$", recipe)
+assert mr, "Missing context.version in conda.recipe/recipe.yaml"
+m = tomllib.load(open("pixi.toml", "rb"))
+v = (mc.group(1), mr.group(1), m["workspace"]["version"], m["package"]["version"])
+assert len(set(v)) == 1, f"perno_http version mismatch: {v}"
+print("perno_http version sync OK:", v[0])
+PY
+'"""
+test-version-sync = """sh -eu -c '
+python3 - <<"PY"
+import re, tomllib
+
+specs = [
+    ("perno_http", "PERNO_HTTP_VERSION", "perno_http/_compat/__init__.mojo", "conda.recipe/recipe.yaml", "pixi.toml"),
+    ("perno_compress", "PERNO_COMPRESS_VERSION", "perno_compress/perno_compress/_compat/__init__.mojo", "perno_compress/conda.recipe/recipe.yaml", "perno_compress/pixi.toml"),
+    ("perno_ws", "PERNO_WS_VERSION", "perno_ws/perno_ws/_compat/__init__.mojo", "perno_ws/conda.recipe/recipe.yaml", "perno_ws/pixi.toml"),
+]
+
+seen = {}
+for pkg, const_name, compat_path, recipe_path, pixi_path in specs:
+    compat_txt = open(compat_path).read()
+    m_const = re.search(rf"comptime\\s+{const_name}\\s*:\\s*StaticString\\s*=\\s*\\\"([^\\\"]+)\\\"", compat_txt)
+    assert m_const, f"Missing {const_name} in {compat_path}"
+    ver_const = m_const.group(1)
+
+    recipe_txt = open(recipe_path).read()
+    m_rec = re.search(r"(?m)^\\s*version:\\s*\\\"([^\\\"]+)\\\"\\s*$", recipe_txt)
+    assert m_rec, f"Missing context.version in {recipe_path}"
+    ver_recipe = m_rec.group(1)
+
+    manifest = tomllib.load(open(pixi_path, "rb"))
+    ver_ws = manifest["workspace"]["version"]
+    ver_pkg = manifest["package"]["version"]
+
+    assert ver_const == ver_recipe == ver_ws == ver_pkg, (
+        f"{pkg} version mismatch: {const_name}={ver_const}, "
+        f"{recipe_path}={ver_recipe}, {pixi_path}[workspace]={ver_ws}, "
+        f"{pixi_path}[package]={ver_pkg}"
+    )
+    seen[pkg] = ver_const
+
+assert len(set(seen.values())) == 1, f"Cross-package version mismatch: {seen}"
+print("Version sync PASSED:", seen)
+PY
 '"""
 test-zero-leakage = """sh -eu -c '
 python3 - <<"PY"

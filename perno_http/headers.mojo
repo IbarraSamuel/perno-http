@@ -9,6 +9,7 @@ from perno.spi import Send
 from perno_http._compat import forget_deinit
 from perno_http.error import HttpError, HttpErrorCode
 from perno_http.spi.simd_scan import (
+    _is_tchar_scalar,
     ascii_eq_ignore_case_simd,
     validate_header_name_simd,
     validate_header_value_simd,
@@ -17,29 +18,7 @@ from perno_http.spi.simd_scan import (
 
 @inline(.always)
 def _is_header_tchar(b: UInt8) -> Bool:
-    if b >= UInt8(ord("a")) and b <= UInt8(ord("z")):
-        return True
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
-        return True
-    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-        return True
-    return (
-        b == UInt8(ord("!"))
-        or b == UInt8(ord("#"))
-        or b == UInt8(ord("$"))
-        or b == UInt8(ord("%"))
-        or b == UInt8(ord("&"))
-        or b == UInt8(ord("'"))
-        or b == UInt8(ord("*"))
-        or b == UInt8(ord("+"))
-        or b == UInt8(ord("-"))
-        or b == UInt8(ord("."))
-        or b == UInt8(ord("^"))
-        or b == UInt8(ord("_"))
-        or b == UInt8(ord("`"))
-        or b == UInt8(ord("|"))
-        or b == UInt8(ord("~"))
-    )
+    return _is_tchar_scalar(b)
 
 
 @inline(.always)

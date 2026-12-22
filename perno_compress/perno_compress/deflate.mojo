@@ -189,7 +189,7 @@ struct Adler32(
 # ===-----------------------------------------------------------------------===#
 
 
-comptime _CL_ORDER = [
+comptime _CL_ORDER: Array[UInt8, 19] = [
     16,
     17,
     18,
@@ -211,7 +211,7 @@ comptime _CL_ORDER = [
     15,
 ]
 
-comptime _LEN_BASE = [
+comptime _LEN_BASE: Array[UInt16, 29] = [
     3,
     4,
     5,
@@ -243,7 +243,7 @@ comptime _LEN_BASE = [
     258,
 ]
 
-comptime _LEN_EXTRA = [
+comptime _LEN_EXTRA: Array[UInt8, 29] = [
     0,
     0,
     0,
@@ -275,7 +275,7 @@ comptime _LEN_EXTRA = [
     0,
 ]
 
-comptime _DIST_BASE = [
+comptime _DIST_BASE: Array[UInt16, 30] = [
     1,
     2,
     3,
@@ -308,7 +308,7 @@ comptime _DIST_BASE = [
     24577,
 ]
 
-comptime _DIST_EXTRA = [
+comptime _DIST_EXTRA: Array[UInt8, 30] = [
     0,
     0,
     0,
@@ -785,11 +785,11 @@ struct _InflateCore(Deinitable, Movable):
 
         ref fixed_lt = global_constant[_FIXED_LIT_TABLE]()
         ref fixed_dt = global_constant[_FIXED_DIST_TABLE]()
-        var cl_ord = materialize[_CL_ORDER]()
-        var len_base = materialize[_LEN_BASE]()
-        var len_extra = materialize[_LEN_EXTRA]()
-        var dist_base_tbl = materialize[_DIST_BASE]()
-        var dist_extra_tbl = materialize[_DIST_EXTRA]()
+        ref cl_ord = global_constant[_CL_ORDER]()
+        ref len_base = global_constant[_LEN_BASE]()
+        ref len_extra = global_constant[_LEN_EXTRA]()
+        ref dist_base_tbl = global_constant[_DIST_BASE]()
+        ref dist_extra_tbl = global_constant[_DIST_EXTRA]()
 
         var pos = 0
         while self.state != _INF_DONE:
@@ -948,7 +948,7 @@ struct _InflateCore(Deinitable, Movable):
                                 "unexpected EOF in code length table"
                             )
                         break
-                    self.cl_lens[cl_ord[self.cl_idx]] = UInt8(
+                    self.cl_lens[Int(cl_ord[self.cl_idx])] = UInt8(
                         self.bitbuf & UInt64(7)
                     )
                     self.bitbuf >>= UInt64(3)
@@ -1081,8 +1081,8 @@ struct _InflateCore(Deinitable, Movable):
                     var lidx = sym - 257
                     if lidx < 0 or lidx >= 29:
                         raise CompressError.corrupt("invalid length symbol")
-                    self.match_base = len_base[lidx]
-                    self.match_extra_bits = len_extra[lidx]
+                    self.match_base = Int(len_base[lidx])
+                    self.match_extra_bits = Int(len_extra[lidx])
                     if self.match_extra_bits == 0:
                         self.match_len = self.match_base
                         self.state = _INF_HUFF_DIST
@@ -1121,8 +1121,8 @@ struct _InflateCore(Deinitable, Movable):
                     break
                 if dsym < 0 or dsym >= 30:
                     raise CompressError.corrupt("invalid distance symbol")
-                self.dist_base = dist_base_tbl[dsym]
-                self.dist_extra_bits = dist_extra_tbl[dsym]
+                self.dist_base = Int(dist_base_tbl[dsym])
+                self.dist_extra_bits = Int(dist_extra_tbl[dsym])
                 self.state = _INF_HUFF_DIST_EXTRA
 
             elif self.state == _INF_HUFF_DIST_EXTRA:
@@ -1332,9 +1332,9 @@ def _hash3(src: Span[UInt8, _], pos: Int) -> Int:
 def _length_to_code(length: Int) -> Int:
     if length == 258:
         return 285
-    var len_base = materialize[_LEN_BASE]()
+    ref len_base = global_constant[_LEN_BASE]()
     for i in range(28):
-        if length < len_base[i + 1]:
+        if length < Int(len_base[i + 1]):
             return 257 + i
     return 285
 
@@ -1343,9 +1343,9 @@ def _length_to_code(length: Int) -> Int:
 def _dist_to_code(dist: Int) -> Int:
     if dist <= 4:
         return dist - 1
-    var dist_base = materialize[_DIST_BASE]()
+    ref dist_base = global_constant[_DIST_BASE]()
     for i in range(4, 29):
-        if dist < dist_base[i + 1]:
+        if dist < Int(dist_base[i + 1]):
             return i
     return 29
 
@@ -1505,11 +1505,11 @@ struct _DeflateEncoderCore(Deinitable, Movable):
         is_final: Bool,
     ):
         var raw_len = block_end - block_start
-        var len_base = materialize[_LEN_BASE]()
-        var len_extra = materialize[_LEN_EXTRA]()
-        var dist_base = materialize[_DIST_BASE]()
-        var dist_extra = materialize[_DIST_EXTRA]()
-        var cl_ord = materialize[_CL_ORDER]()
+        ref len_base = global_constant[_LEN_BASE]()
+        ref len_extra = global_constant[_LEN_EXTRA]()
+        ref dist_base = global_constant[_DIST_BASE]()
+        ref dist_extra = global_constant[_DIST_EXTRA]()
+        ref cl_ord = global_constant[_CL_ORDER]()
 
         # 1. Fixed Huffman bit size
         var fixed_bits = 3
@@ -1524,11 +1524,11 @@ struct _DeflateEncoderCore(Deinitable, Movable):
                 b = 7
             fixed_bits += f * b
             if s >= 257 and s <= 285:
-                fixed_bits += f * len_extra[s - 257]
+                fixed_bits += f * Int(len_extra[s - 257])
         for d in range(30):
             var f = Int(dist_freqs[d])
             if f > 0:
-                fixed_bits += f * (5 + dist_extra[d])
+                fixed_bits += f * (5 + Int(dist_extra[d]))
 
         # 2. Dynamic Huffman lengths + codes
         var lit_lens = Array[UInt8, 286](fill=UInt8(0))
@@ -1610,7 +1610,7 @@ struct _DeflateEncoderCore(Deinitable, Movable):
         var cl_lens = Array[UInt8, 19](fill=UInt8(0))
         _build_limited_huffman_lengths(Span(cl_freqs), 19, 7, cl_lens, self)
         var hclen = 19
-        while hclen > 4 and cl_lens[cl_ord[hclen - 1]] == 0:
+        while hclen > 4 and cl_lens[Int(cl_ord[hclen - 1])] == 0:
             hclen -= 1
 
         var dyn_bits = 3 + 5 + 5 + 4 + hclen * 3
@@ -1623,11 +1623,11 @@ struct _DeflateEncoderCore(Deinitable, Movable):
             if f > 0:
                 dyn_bits += f * Int(lit_lens[s])
                 if s >= 257 and s <= 285:
-                    dyn_bits += f * len_extra[s - 257]
+                    dyn_bits += f * Int(len_extra[s - 257])
         for d in range(hdist):
             var f = Int(dist_freqs[d])
             if f > 0:
-                dyn_bits += f * (Int(dist_lens[d]) + dist_extra[d])
+                dyn_bits += f * (Int(dist_lens[d]) + Int(dist_extra[d]))
 
         var stored_chunks = (raw_len + 65534) // 65535
         if stored_chunks == 0:
@@ -1652,7 +1652,7 @@ struct _DeflateEncoderCore(Deinitable, Movable):
             self.sink.write_bits(UInt32(hdist - 1), 5, out)
             self.sink.write_bits(UInt32(hclen - 4), 4, out)
             for i in range(hclen):
-                self.sink.write_bits(UInt32(cl_lens[cl_ord[i]]), 3, out)
+                self.sink.write_bits(UInt32(cl_lens[Int(cl_ord[i])]), 3, out)
 
             var cl_codes = Array[UInt32, 19](fill=UInt32(0))
             _assign_canonical_codes(Span(cl_lens), 19, cl_codes)
@@ -1684,8 +1684,8 @@ struct _DeflateEncoderCore(Deinitable, Movable):
                     )
                     if len_extra[lidx] > 0:
                         self.sink.write_bits(
-                            UInt32(Int(tok.raw_len) - len_base[lidx]),
-                            len_extra[lidx],
+                            UInt32(Int(tok.raw_len) - Int(len_base[lidx])),
+                            Int(len_extra[lidx]),
                             out,
                         )
                     var dsym = _dist_to_code(Int(tok.dist))
@@ -1694,8 +1694,8 @@ struct _DeflateEncoderCore(Deinitable, Movable):
                     )
                     if dist_extra[dsym] > 0:
                         self.sink.write_bits(
-                            UInt32(Int(tok.dist) - dist_base[dsym]),
-                            dist_extra[dsym],
+                            UInt32(Int(tok.dist) - Int(dist_base[dsym])),
+                            Int(dist_extra[dsym]),
                             out,
                         )
             self.sink.write_bits(lit_codes[256], Int(lit_lens[256]), out)
@@ -1720,16 +1720,16 @@ struct _DeflateEncoderCore(Deinitable, Movable):
                     )
                     if len_extra[lidx] > 0:
                         self.sink.write_bits(
-                            UInt32(Int(tok.raw_len) - len_base[lidx]),
-                            len_extra[lidx],
+                            UInt32(Int(tok.raw_len) - Int(len_base[lidx])),
+                            Int(len_extra[lidx]),
                             out,
                         )
                     var dsym = _dist_to_code(Int(tok.dist))
                     self.sink.write_bits(_bit_reverse(UInt32(dsym), 5), 5, out)
                     if dist_extra[dsym] > 0:
                         self.sink.write_bits(
-                            UInt32(Int(tok.dist) - dist_base[dsym]),
-                            dist_extra[dsym],
+                            UInt32(Int(tok.dist) - Int(dist_base[dsym])),
+                            Int(dist_extra[dsym]),
                             out,
                         )
             self.sink.write_bits(fix_codes[256], Int(fix_lens[256]), out)

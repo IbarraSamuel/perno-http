@@ -3,7 +3,7 @@
 from std.collections import Array, List, Span
 
 from perno import Duration, IoError, SockAddr, StopToken, TcpStream
-from perno.bytes import Bytes, validate_utf8
+from perno.bytes import Bytes, BytesMut, validate_utf8
 from perno.spi import (
     AsyncDnsResolver,
     Io,
@@ -691,15 +691,24 @@ def _append_common_ws_headers(
             var entry = config.extra_headers.entry_at(i)
             hdrs.append(entry.name_bytes(), entry.value.copy())
         hdrs.append(HeaderId.SEC_WEBSOCKET_VERSION, Bytes.from_static("13"))
-        if len(config.protocols) > 0:
-            var joined = String()
-            for i in range(len(config.protocols)):
-                if i > 0:
-                    joined += ", "
-                joined += config.protocols[i]
+        var n_protos = len(config.protocols)
+        if n_protos == 1:
             hdrs.append(
                 HeaderId.SEC_WEBSOCKET_PROTOCOL,
-                Bytes.copy_from(joined.as_bytes()),
+                Bytes.copy_from(config.protocols[0].as_bytes()),
+            )
+        elif n_protos > 1:
+            var total_len = (n_protos - 1) * 2
+            for i in range(n_protos):
+                total_len += config.protocols[i].byte_length()
+            var buf = BytesMut(capacity=total_len)
+            for i in range(n_protos):
+                if i > 0:
+                    buf.extend(StringSpan(", ").as_bytes())
+                buf.extend(config.protocols[i].as_bytes())
+            hdrs.append(
+                HeaderId.SEC_WEBSOCKET_PROTOCOL,
+                buf^.freeze(),
             )
     except err:
         raise WsError.from_http_error(err, "invalid WebSocket request header")

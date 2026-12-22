@@ -6,7 +6,8 @@ handling for `0..SIMD_WIDTH-1` unaligned lengths and arbitrary chunk splits.
 
 from std.benchmark import keep
 from std.bit import count_trailing_zeros
-from std.collections import MutSpan, Span
+from std.builtin.globals import global_constant
+from std.collections import Array, MutSpan, Span
 from std.memory import ImmPointer, MutPointer, pack_bits
 from std.sys.info import simd_width_of
 
@@ -42,31 +43,72 @@ struct PrefaceMatch(Equatable, TrivialRegisterPassable, Writable):
             writer.write("MISMATCH")
 
 
+def _build_tchar_lut() -> Array[UInt8, 256]:
+    var lut = Array[UInt8, 256](fill=UInt8(0))
+    for i in range(ord("a"), ord("z") + 1):
+        lut[i] = UInt8(1)
+    for i in range(ord("A"), ord("Z") + 1):
+        lut[i] = UInt8(1)
+    for i in range(ord("0"), ord("9") + 1):
+        lut[i] = UInt8(1)
+    lut[ord("!")] = UInt8(1)
+    lut[ord("#")] = UInt8(1)
+    lut[ord("$")] = UInt8(1)
+    lut[ord("%")] = UInt8(1)
+    lut[ord("&")] = UInt8(1)
+    lut[ord("'")] = UInt8(1)
+    lut[ord("*")] = UInt8(1)
+    lut[ord("+")] = UInt8(1)
+    lut[ord("-")] = UInt8(1)
+    lut[ord(".")] = UInt8(1)
+    lut[ord("^")] = UInt8(1)
+    lut[ord("_")] = UInt8(1)
+    lut[ord("`")] = UInt8(1)
+    lut[ord("|")] = UInt8(1)
+    lut[ord("~")] = UInt8(1)
+    return lut^
+
+
+def _build_hex_val_lut() -> Array[Int8, 256]:
+    var lut = Array[Int8, 256](fill=Int8(-1))
+    for i in range(10):
+        lut[ord("0") + i] = Int8(i)
+    for i in range(6):
+        lut[ord("a") + i] = Int8(10 + i)
+        lut[ord("A") + i] = Int8(10 + i)
+    return lut^
+
+
+comptime _TCHAR_LUT: Array[UInt8, 256] = _build_tchar_lut()
+comptime _HEX_VAL_LUT: Array[Int8, 256] = _build_hex_val_lut()
+comptime _HEX_LOWER_LUT: Array[UInt8, 16] = [
+    UInt8(ord("0")),
+    UInt8(ord("1")),
+    UInt8(ord("2")),
+    UInt8(ord("3")),
+    UInt8(ord("4")),
+    UInt8(ord("5")),
+    UInt8(ord("6")),
+    UInt8(ord("7")),
+    UInt8(ord("8")),
+    UInt8(ord("9")),
+    UInt8(ord("a")),
+    UInt8(ord("b")),
+    UInt8(ord("c")),
+    UInt8(ord("d")),
+    UInt8(ord("e")),
+    UInt8(ord("f")),
+]
+
+
 @inline(.always)
 def _is_tchar_scalar(b: UInt8) -> Bool:
-    if b >= UInt8(ord("a")) and b <= UInt8(ord("z")):
-        return True
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
-        return True
-    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-        return True
-    return (
-        b == UInt8(ord("!"))
-        or b == UInt8(ord("#"))
-        or b == UInt8(ord("$"))
-        or b == UInt8(ord("%"))
-        or b == UInt8(ord("&"))
-        or b == UInt8(ord("'"))
-        or b == UInt8(ord("*"))
-        or b == UInt8(ord("+"))
-        or b == UInt8(ord("-"))
-        or b == UInt8(ord("."))
-        or b == UInt8(ord("^"))
-        or b == UInt8(ord("_"))
-        or b == UInt8(ord("`"))
-        or b == UInt8(ord("|"))
-        or b == UInt8(ord("~"))
-    )
+    return global_constant[_TCHAR_LUT]()[Int(b)] != 0
+
+
+@inline(.always)
+def _hex_digit_val_lut(b: UInt8) -> Int:
+    return Int(global_constant[_HEX_VAL_LUT]()[Int(b)])
 
 
 @inline(.always)
