@@ -17,28 +17,29 @@ documentation = "https://github.com/IbarraSamuel/perno-http/tree/main/docs"
 readme = "README.md"
 
 [package.build]
-backend = { name = "pixi-build-mojo", version = ">=0.2.10,<1" }
+backend = { name = "pixi-build-mojo", version = ">=0.3.0,<1" }
 
 [package.build.config.pkg]
 name = "perno_http"
 path = "perno_http"
+format = "precompiled"
 extra-args = ["--Werror"]
 
 [package.host-dependencies]
 mojo-compiler = "==1.3.0"
-perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.0" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.0" }
+perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.1" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.1" }
 
 [package.run-dependencies]
 openssl = ">=3.0,<4"
 ca-certificates = "*"
-perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.0" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.0" }
+perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.1" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.1" }
 
 [dependencies]
 mojo = "==1.3.0"
-perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.0" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.0" }
+perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.1" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.1" }
 
 [feature.bench.dependencies]
 go = ">=1.23"

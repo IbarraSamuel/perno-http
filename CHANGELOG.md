@@ -5,6 +5,16 @@ Perno-HTTP follows semantic versioning across lockstep `0.x` ecosystem releases 
 
 ## [Unreleased]
 
+## [v1.3.1] - 2026-12-22
+
+Patch release for Mojo `1.3.0` (`package.version = "0.2.0"` across `perno-http`, `perno-compress`, and `perno-ws`).
+
+### Changed
+
+- **Packaging & Upstream Pins (`pixi-build-mojo >=0.3.0,<1`, `v1.3.1` stack)**:
+  - Updated `pixi.toml`, `perno_compress/pixi.toml`, and `perno_ws/pixi.toml` to require `pixi-build-mojo >=0.3.0,<1` with explicit `format = "precompiled"` under `[package.build.config.pkg]`.
+  - Updated pinned upstream `perno` and `perno-tls` dependencies (and CI packaging checkouts) from `v1.3.0` to `v1.3.1` and refreshed `pixi.lock`.
+
 ### Added
 
 - **Configurable Connection Metadata & Multi-Shard Observability (`perno_http`)**:

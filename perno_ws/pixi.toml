@@ -16,11 +16,12 @@ documentation = "https://github.com/IbarraSamuel/perno-http/tree/main/perno_ws"
 readme = "README.md"
 
 [package.build]
-backend = { name = "pixi-build-mojo", version = ">=0.2.10,<1" }
+backend = { name = "pixi-build-mojo", version = ">=0.3.0,<1" }
 
 [package.build.config.pkg]
 name = "perno_ws"
 path = "perno_ws"
+format = "precompiled"
 extra-args = ["--Werror"]
 
 [package.host-dependencies]

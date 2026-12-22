@@ -17,11 +17,12 @@ documentation = "https://github.com/IbarraSamuel/perno-http/tree/main/perno_comp
 readme = "README.md"
 
 [package.build]
-backend = { name = "pixi-build-mojo", version = ">=0.2.10,<1" }
+backend = { name = "pixi-build-mojo", version = ">=0.3.0,<1" }
 
 [package.build.config.pkg]
 name = "perno_compress"
 path = "perno_compress"
+format = "precompiled"
 extra-args = ["--Werror"]
 
 [package.host-dependencies]
