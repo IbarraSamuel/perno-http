@@ -5,6 +5,15 @@ Perno-HTTP follows semantic versioning across lockstep `0.x` ecosystem releases 
 
 ## [Unreleased]
 
+## [v1.3.2] - 2026-12-22
+
+Patch release for Mojo `1.3.0` (`package.version = "0.2.0"` across `perno-http`, `perno-compress`, and `perno-ws`).
+
+### Changed
+
+- **Upstream Pins (`v1.3.2` stack)**:
+  - Updated pinned upstream `perno` (`be7a4b2`) and `perno-tls` (`8777e02`) dependencies (and CI packaging checkouts) from `v1.3.1` to `v1.3.2` and refreshed `pixi.lock`.
+
 ## [v1.3.1] - 2026-12-22
 
 Patch release for Mojo `1.3.0` (`package.version = "0.2.0"` across `perno-http`, `perno-compress`, and `perno-ws`).
