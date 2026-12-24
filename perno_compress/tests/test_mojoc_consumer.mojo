@@ -88,7 +88,7 @@ struct _MojocMockSvc(Copyable, Deinitable, Movable, Send, Service):
 
 
 def test_mojoc_tier1_and_spi_surface() raises:
-    assert_equal(PERNO_COMPRESS_VERSION, "0.2.0")
+    assert_equal(PERNO_COMPRESS_VERSION, "1.3.3")
     assert_equal(ZSTD_DEFAULT_LEVEL, 3)
     assert_equal(BROTLI_DEFAULT_QUALITY, 4)
 

@@ -30,7 +30,7 @@ from perno_ws.spi import (
 
 
 def test_perno_ws_mojoc_consumer() raises:
-    assert_equal(PERNO_WS_VERSION, "0.2.0")
+    assert_equal(PERNO_WS_VERSION, "1.3.3")
     assert_equal(
         compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ==".as_bytes()),
         "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",

@@ -194,7 +194,7 @@ def test_consumer_tiers_primitives_and_extensions() raises:
     _ = hd^
 
     # Exercise v0.2.0 core APIs across `.mojoc` boundary
-    assert_equal(PERNO_HTTP_VERSION, "0.2.0")
+    assert_equal(PERNO_HTTP_VERSION, "1.3.3")
     assert_equal(H2SettingId.ENABLE_CONNECT_PROTOCOL, UInt16(0x8))
     var h2_cfg = H2SettingsConfig()
     h2_cfg.enable_connect_protocol = True

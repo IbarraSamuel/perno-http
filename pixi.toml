@@ -1,13 +1,13 @@
 [workspace]
 name = "perno-http"
-version = "0.2.0"
+version = "1.3.3"
 channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [package]
 name = "perno-http"
-version = "0.2.0"
+version = "1.3.3"
 description = "Zero-allocation HTTP/1.1 & HTTP/2 multi-shard server, pooled client & Sans-I/O SIMD protocol engine in Mojo."
 license = "Apache-2.0"
 license-file = "LICENSE"

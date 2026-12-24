@@ -109,7 +109,7 @@ from tests.support.test_certs import (
 
 
 def test_version_request_size_and_new_header_ids() raises:
-    assert_equal(String(PERNO_HTTP_VERSION), "0.2.0")
+    assert_equal(String(PERNO_HTTP_VERSION), "1.3.3")
     assert_true(size_of[Request]() <= 1152)
 
     assert_equal(
