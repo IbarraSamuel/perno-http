@@ -1,5 +1,5 @@
 context:
-  version: "1.3.3"
+  version: "1.3.4"
 
 package:
   name: perno-http
@@ -54,6 +54,15 @@ about:
   license: Apache-2.0
   license_file: LICENSE
   summary: Zero-allocation HTTP/1.1 & HTTP/2 multi-shard server, pooled client & Sans-I/O SIMD protocol engine in Mojo.
+  description: |
+    **Perno-HTTP** is a memory-safe, low-latency HTTP/1.1 and HTTP/2 engine for Mojo—combining a multi-core server, a smart pooled client, and a Sans-I/O SIMD protocol core. Whether you are building high-throughput proxies, microservices, or custom web infrastructure, it delivers speed and security without hidden overhead.
+
+    ### Key Strengths
+    - **Zero-allocation hot paths:** Reuses connection buffers and inline headers so busy HTTP/1.1 and HTTP/2 workloads run smoothly with minimal latency jitter.
+    - **Full-featured multi-shard server:** Serves HTTP/1.1 and HTTP/2 (over TLS ALPN or cleartext `h2c`) across all CPU cores with streaming bodies, `Upgrade` / `CONNECT` tunnels, and HTTP/2 Extended CONNECT.
+    - **Smart pooled client:** Reuses HTTP/1.1 connections and multiplexes HTTP/2 requests automatically, with TLS session resumption, redirects, cookies, and streaming multipart uploads.
+    - **Hardened against protocol attacks:** Protects against HTTP/1.1 request smuggling and HTTP/2 flood/DoS vectors out of the box, with compile-time leak guards and deterministic simulation testing.
+    - **Modular footprint:** Core `perno-http` stays lightweight—add the optional compression or WebSocket companion packages, or start with `perno-web` for a full ergonomic web framework.
 
 extra:
   maintainers:

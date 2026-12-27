@@ -71,7 +71,7 @@ def _hex_of(data: Span[UInt8, _]) -> String:
 
 
 def test_version_sha1_base64_and_rfc6455_accept() raises:
-    assert_equal(PERNO_WS_VERSION, "1.3.3")
+    assert_equal(PERNO_WS_VERSION, "1.3.4")
 
     # FIPS 180-4 SHA-1("abc")
     var d_abc = sha1("abc".as_bytes())
