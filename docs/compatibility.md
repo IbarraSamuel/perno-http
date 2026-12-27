@@ -51,7 +51,7 @@ Install prebuilt `.conda` packages for `perno-http` (and optional `perno-compres
 [workspace]
 name = "my-http-service"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]
@@ -70,12 +70,12 @@ Build `perno-http` and its optional siblings against prebuilt `perno` and `perno
 
 ```bash
 pixi exec rattler-build build --recipe conda.recipe/recipe.yaml \
-  -c https://prefix.dev/mojo-forge -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
+  -c https://prefix.dev/mojo-forge -c https://prefix.dev/max -c https://prefix.dev/conda-forge --output-dir dist-conda
 
 # Optional siblings:
 pixi exec rattler-build build --recipe perno_compress/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://prefix.dev/mojo-forge -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://prefix.dev/mojo-forge -c https://prefix.dev/max -c https://prefix.dev/conda-forge --output-dir dist-conda
 
 pixi exec rattler-build build --recipe perno_ws/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://prefix.dev/mojo-forge -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://prefix.dev/mojo-forge -c https://prefix.dev/max -c https://prefix.dev/conda-forge --output-dir dist-conda
 ```

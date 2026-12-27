@@ -19,7 +19,7 @@ Add `perno-ws` alongside `perno-http` and `perno-compress` in your `pixi.toml` f
 [workspace]
 name = "my-ws-app"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]

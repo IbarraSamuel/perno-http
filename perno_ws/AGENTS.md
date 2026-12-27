@@ -8,7 +8,7 @@ Optional RFC 6455, RFC 7692 (`permessage-deflate`), and RFC 8441 (HTTP/2 Extende
 
 ```toml
 [workspace]
-channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]

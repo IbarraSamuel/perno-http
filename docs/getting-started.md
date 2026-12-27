@@ -14,7 +14,7 @@ Pin Mojo to the exact tested release **`==1.3.0`** (no version ranges):
 [workspace]
 name = "my-http-service"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]
