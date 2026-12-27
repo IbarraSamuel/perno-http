@@ -785,7 +785,7 @@ jobs:
 
           comp_deps = json.load(open(sys.argv[2])).get("depends", [])
           assert any((d == "mojo-compiler ==1.3.0" or d.startswith("mojo-compiler ==1.3.0 ")) and ".dev" not in d for d in comp_deps), f"missing mojo-compiler ==1.3.0 in {comp_deps}"
-          assert any(d.startswith("perno-http ==1.3.3") for d in comp_deps), f"missing perno-http ==1.3.3 in {comp_deps}"
+          assert any(d.startswith("perno-http ==1.3.4") for d in comp_deps), f"missing perno-http ==1.3.4 in {comp_deps}"
           assert any(d.startswith("zstd >=1.5,<2") for d in comp_deps), f"missing zstd >=1.5,<2 in {comp_deps}"
           assert any(d.startswith("libbrotlidec >=1.0,<2") for d in comp_deps), f"missing libbrotlidec >=1.0,<2 in {comp_deps}"
           assert any(d.startswith("libbrotlienc >=1.0,<2") for d in comp_deps), f"missing libbrotlienc >=1.0,<2 in {comp_deps}"
@@ -793,8 +793,8 @@ jobs:
 
           ws_deps = json.load(open(sys.argv[3])).get("depends", [])
           assert any((d == "mojo-compiler ==1.3.0" or d.startswith("mojo-compiler ==1.3.0 ")) and ".dev" not in d for d in ws_deps), f"missing mojo-compiler ==1.3.0 in {ws_deps}"
-          assert any(d.startswith("perno-http ==1.3.3") for d in ws_deps), f"missing perno-http ==1.3.3 in {ws_deps}"
-          assert any(d.startswith("perno-compress ==1.3.3") for d in ws_deps), f"missing perno-compress ==1.3.3 in {ws_deps}"
+          assert any(d.startswith("perno-http ==1.3.4") for d in ws_deps), f"missing perno-http ==1.3.4 in {ws_deps}"
+          assert any(d.startswith("perno-compress ==1.3.4") for d in ws_deps), f"missing perno-compress ==1.3.4 in {ws_deps}"
           print("Verified perno-ws runtime deps:", ws_deps)
           PY
 
