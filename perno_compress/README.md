@@ -1,19 +1,19 @@
 # Perno-Compress (`perno_compress`)
 
-**Optional, zero-allocation HTTP & WebSocket compression sibling package for [Perno-HTTP](../README.md).**
+**Optional HTTP & WebSocket compression for [Perno-HTTP](../README.md).**
 
-`perno-compress` (`0.2.0`) lives in the `perno_compress/` subdirectory of `perno-http`. Core `perno-http` remains **100% free** of `zstd`, `libbrotli*`, and `perno_compress` dependencies — users who do not need compression pay zero native library overhead.
+`perno-compress` adds Gzip, Deflate, Zlib, Zstd, and Brotli support plus automatic client response decompression. Keeping it in a separate package means core `perno-http` stays lightweight — you only pull in Zstd and Brotli libraries when you opt in.
 
-## Features
+## What It Offers
 
-- **Pure-Mojo DEFLATE / Gzip / Zlib & RFC 7692 Sync-Flush:** Pooled encoders/decoders (`alloc_spy == 0`) with zero `dlopen` cost; consumed by [`perno-ws`](../perno_ws/README.md) without loading `libzstd` or `libbrotli`.
-- **Lazy Versioned Zstd & Brotli FFI:** Loads `libzstd.1` (default level `3`, `windowLogMax = 23`) and `libbrotli*` (default quality `4`, shard-local slab arena with large-window fallback) lazily on first use with `alloc_spy == 0` steady state.
-- **Incremental Decompression Bomb Protection:** `DecompressionLimits` (`16 MiB` output cap, `100:1` ratio cap after `64 KiB`, max `2` layers) checks every chunk before growth.
-- **Transparent Client Middleware:** `DecompressionClientLayer` advertises `Accept-Encoding` and streams decompressed responses over `BodyChannel` while passing `HEAD`, `Range`, `206`, and empty bodies untouched.
+- **Built-in pure-Mojo compression:** Pooled DEFLATE, Gzip, and Zlib codecs with no native library loading (also reused by [`perno-ws`](../perno_ws/README.md)).
+- **Lazy Zstd & Brotli support:** Loads `libzstd` and `libbrotli` only when first used, with steady zero-allocation streaming after warmup.
+- **Decompression-bomb protection:** Enforces output size, expansion ratio, and layer caps on every incoming chunk.
+- **Automatic client decompression:** Drop-in middleware advertises `Accept-Encoding` and streams decoded response bodies transparently.
 
 ## Installation
 
-Add `perno-compress` alongside `perno-http` in your `pixi.toml` (`mojo ==1.3.0`):
+Add `perno-compress` alongside `perno-http` in your `pixi.toml`:
 
 ```toml
 [workspace]
@@ -25,15 +25,15 @@ preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0" }
-perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0", subdirectory = "perno_compress" }
+perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3" }
+perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3", subdirectory = "perno_compress" }
 ```
 
-Pixi resolves `zstd >=1.5,<2`, `libbrotlidec >=1.0,<2`, and `libbrotlienc >=1.0,<2` automatically without touching core `perno-http`.
+Pixi installs `zstd` and `libbrotli` automatically without modifying core `perno-http`.
 
 ## Quickstart
 
-One-shot Zstd/Brotli and streaming bomb-guarded Gzip compression:
+One-shot Zstd and Brotli plus streaming, size-guarded Gzip:
 
 ```mojo
 from std.testing import assert_equal, assert_true
@@ -85,13 +85,8 @@ def main() raises:
     )
 ```
 
-## API Surface
+## Learn More
 
-| Tier | Import Path | Primary Symbols |
-| :---: | :--- | :--- |
-| **Tier 1** *(Application Prelude, `26 <= 35` gated)* | `perno_compress` | `StreamEncoder`, `StreamDecoder`, `compress`, `decompress`, `ContentEncoding`, `CompressionConfig`, `DecompressionLimits`, `DecompressionClientLayer`, `Deflate*`/`Gzip*`/`Zlib*`/`Zstd*`/`Brotli*` encoders & decoders, `has_no_transform`, `negotiate_content_encoding`, `CompressError` |
-| **Tier 2** *(Systems Interface)* | `perno_compress.spi` | `RawDeflateStreamEncoder`, `RawDeflateStreamDecoder`, `Crc32`/`Adler32`, `ZstdLib`, `BrotliLib`, `check_decompression_limits`, default level/window constants |
-
-## See Also
-
-- [Perno-HTTP README](../README.md) · [Compatibility & Packaging](../docs/compatibility.md) · [Contributing & Test Commands](../CONTRIBUTING.md) · [Security Policy](../SECURITY.md) · [Apache-2.0 License](../LICENSE)
+- [Technical Reference (`REFERENCE.md`)](REFERENCE.md) — Default compression settings, bomb-protection limits, middleware behavior, and complete API list.
+- [Agent Guide (`AGENTS.md`)](AGENTS.md) — Quick reference for AI coding agents working with `perno-compress`.
+- [Perno-HTTP README](../README.md) · [Compatibility & Packaging](../docs/compatibility.md) · [Contributing](../CONTRIBUTING.md) · [Security Policy](../SECURITY.md) · [License](../LICENSE)
