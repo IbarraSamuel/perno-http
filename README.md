@@ -20,19 +20,18 @@ Perno-HTTP gives you a memory-safe, low-latency HTTP stack built on [Perno](http
 
 ## Installation
 
-Add `perno-http` to your `pixi.toml`:
+Add `perno-http` to your `pixi.toml` from [Mojo Forge](https://prefix.dev/mojo-forge):
 
 ```toml
 [workspace]
 name = "my-http-app"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3" }
+perno-http = ">=1.3.3,<1.4"
 ```
 
 ```bash

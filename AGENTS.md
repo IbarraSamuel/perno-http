@@ -23,13 +23,12 @@ Optional siblings inside this repo (NEVER leak into core `perno-http`):
 [workspace]
 name = "my-http-app"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3" }
+perno-http = ">=1.3.3,<1.4"
 ```
 
 - **Exact compiler pin:** `.mojoc` archives require `mojo ==1.3.0`. Never replace `==1.3.0` with ranges.

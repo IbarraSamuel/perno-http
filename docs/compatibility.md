@@ -43,26 +43,39 @@
 
 ---
 
-## 4. Multi-Package Local Conda Build (`rattler-build`)
+## 4. Downstream Installation (Mojo Forge)
+
+Install prebuilt `.conda` packages for `perno-http` (and optional `perno-compress` / `perno-ws`) from [Mojo Forge](https://prefix.dev/mojo-forge):
+
+```toml
+[workspace]
+name = "my-http-service"
+version = "0.1.0"
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+mojo = "==1.3.0"
+perno-http = ">=1.3.3,<1.4"
+# Optional siblings:
+# perno-compress = ">=1.3.3,<1.4"
+# perno-ws = ">=1.3.3,<1.4"
+```
+
+---
+
+## 5. Multi-Package Local Conda Build (`rattler-build`)
+
+Build `perno-http` and its optional siblings against prebuilt `perno` and `perno-tls` from `https://prefix.dev/mojo-forge`:
 
 ```bash
-git clone https://github.com/IbarraSamuel/perno.git /tmp/_perno
-git -C /tmp/_perno checkout v1.3.0
-pixi exec rattler-build build --recipe /tmp/_perno/conda.recipe/recipe.yaml \
-  -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
-
-git clone https://github.com/IbarraSamuel/perno-tls.git /tmp/_perno_tls
-git -C /tmp/_perno_tls checkout v1.3.0
-pixi exec rattler-build build --recipe /tmp/_perno_tls/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
-
 pixi exec rattler-build build --recipe conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
+  -c https://prefix.dev/mojo-forge -c https://prefix.dev/max -c https://prefix.dev/conda-forge --output-dir dist-conda
 
 # Optional siblings:
 pixi exec rattler-build build --recipe perno_compress/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://prefix.dev/mojo-forge -c https://prefix.dev/max -c https://prefix.dev/conda-forge --output-dir dist-conda
 
 pixi exec rattler-build build --recipe perno_ws/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://prefix.dev/mojo-forge -c https://prefix.dev/max -c https://prefix.dev/conda-forge --output-dir dist-conda
 ```

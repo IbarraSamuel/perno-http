@@ -13,20 +13,19 @@
 
 ## Installation
 
-Add `perno-compress` alongside `perno-http` in your `pixi.toml`:
+Add `perno-compress` alongside `perno-http` in your `pixi.toml` from [Mojo Forge](https://prefix.dev/mojo-forge):
 
 ```toml
 [workspace]
 name = "my-compress-app"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3" }
-perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3", subdirectory = "perno_compress" }
+perno-http = ">=1.3.3,<1.4"
+perno-compress = ">=1.3.3,<1.4"
 ```
 
 Pixi installs `zstd` and `libbrotli` automatically without modifying core `perno-http`.
