@@ -13,21 +13,20 @@
 
 ## Installation
 
-Add `perno-ws` alongside `perno-http` and `perno-compress` in your `pixi.toml`:
+Add `perno-ws` alongside `perno-http` and `perno-compress` in your `pixi.toml` from [Mojo Forge](https://prefix.dev/mojo-forge):
 
 ```toml
 [workspace]
 name = "my-ws-app"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3" }
-perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3", subdirectory = "perno_compress" }
-perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3", subdirectory = "perno_ws" }
+perno-http = ">=1.3.3,<1.4"
+perno-compress = ">=1.3.3,<1.4"
+perno-ws = ">=1.3.3,<1.4"
 ```
 
 ## Quickstart

@@ -6,7 +6,7 @@
 
 ---
 
-## 1. Installation (`pixi-build-mojo`)
+## 1. Installation (Mojo Forge)
 
 Pin Mojo to the exact tested release **`==1.3.0`** (no version ranges):
 
@@ -14,19 +14,18 @@ Pin Mojo to the exact tested release **`==1.3.0`** (no version ranges):
 [workspace]
 name = "my-http-service"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0" }
+perno-http = ">=1.3.3,<1.4"
 # Optional opt-in sibling packages (never pulled by core perno-http):
-# perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0", subdirectory = "perno_compress" }
-# perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0", subdirectory = "perno_ws" }
+# perno-compress = ">=1.3.3,<1.4"
+# perno-ws = ">=1.3.3,<1.4"
 ```
 
-`pixi install` compiles `perno_http.mojoc`, `perno_tls.mojoc`, and `perno.mojoc`, and resolves OpenSSL 3.x (`openssl >=3.0,<4`) and `ca-certificates` automatically. Core `perno-http` never pulls `zstd` or `libbrotli*`; see [`perno_compress/README.md`](../perno_compress/README.md) and [`perno_ws/README.md`](../perno_ws/README.md) when opting into compression or WebSockets.
+`pixi install` downloads prebuilt `perno_http.mojoc`, `perno_tls.mojoc`, and `perno.mojoc` from [Mojo Forge](https://prefix.dev/mojo-forge), and resolves OpenSSL 3.x (`openssl >=3.0,<4`) and `ca-certificates` automatically. Core `perno-http` never pulls `zstd` or `libbrotli*`; see [`perno_compress/README.md`](../perno_compress/README.md) and [`perno_ws/README.md`](../perno_ws/README.md) when opting into compression or WebSockets.
 
 ---
 

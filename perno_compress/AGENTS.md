@@ -7,10 +7,14 @@ Concise guide for AI coding agents using or editing `perno_compress/`. See [`../
 Optional HTTP & WebSocket compression package providing pooled pure-Mojo DEFLATE/Gzip/Zlib (RFC 7692 sync-flush), lazy `OwnedDLHandle` Zstd (`libzstd.1`) & Brotli (`libbrotli*`), bomb-guarded streaming limits (`DecompressionLimits`), and `DecompressionClientLayer`.
 
 ```toml
+[workspace]
+channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
 [dependencies]
 mojo = "==1.3.0"
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3" }
-perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3", subdirectory = "perno_compress" }
+perno-http = ">=1.3.3,<1.4"
+perno-compress = ">=1.3.3,<1.4"
 ```
 
 ## Public Imports

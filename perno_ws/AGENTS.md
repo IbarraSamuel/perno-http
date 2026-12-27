@@ -7,11 +7,15 @@ Concise guide for AI coding agents using or editing `perno_ws/`. See [`../AGENTS
 Optional RFC 6455, RFC 7692 (`permessage-deflate`), and RFC 8441 (HTTP/2 Extended CONNECT) WebSocket engine & client over HTTP/1.1 `UpgradedIo` and HTTP/2 `H2StreamIo`.
 
 ```toml
+[workspace]
+channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
 [dependencies]
 mojo = "==1.3.0"
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3" }
-perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3", subdirectory = "perno_compress" }
-perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3", subdirectory = "perno_ws" }
+perno-http = ">=1.3.3,<1.4"
+perno-compress = ">=1.3.3,<1.4"
+perno-ws = ">=1.3.3,<1.4"
 ```
 
 ## Public Imports
