@@ -6,24 +6,21 @@
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20arm64%20%7C%20Linux%20x86__64%20%7C%20Linux%20arm64-lightgrey)](docs/compatibility.md)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-**Zero-allocation HTTP/1.1 & HTTP/2 multi-shard server, pooled client, and Sans-I/O SIMD protocol engine for Mojo.**
+**A fast HTTP/1.1 & HTTP/2 server, pooled client, and protocol engine for Mojo.**
 
-Perno-HTTP gives Mojo services and frameworks a fast, memory-safe HTTP/1.1 and HTTP/2 stack built on [**Perno**](https://github.com/IbarraSamuel/perno) and [**Perno-TLS**](https://github.com/IbarraSamuel/perno-tls) — scaling shared-nothing across CPU cores with RFC 9112/9113 smuggling and DoS hardening, deterministic simulation testing (`SimProactor`), and opt-in compression and WebSocket sibling packages.
+Perno-HTTP gives you a memory-safe, low-latency HTTP stack built on [Perno](https://github.com/IbarraSamuel/perno) and [Perno-TLS](https://github.com/IbarraSamuel/perno-tls). It scales cleanly across CPU cores with built-in protection against request smuggling and flood attacks. If you are building a web API with routing, typed extractors, and middleware, start with [Perno-Web](https://github.com/IbarraSamuel/perno-web) instead.
 
-> **Building a web API with routing, typed extractors, and middleware?** Start with [**Perno-Web**](https://github.com/IbarraSamuel/perno-web) (built directly on `perno-http`).
+## Why Perno-HTTP
 
-## Features
-
-- **Zero steady-state heap allocations:** Recycled connection slabs, inline header storage, and batched refcounts achieve `alloc_spy == 0` across HTTP/1.1 and HTTP/2 hot paths.
-- **Multi-shard HTTP/1.1 & HTTP/2 server:** Unified TLS 1.3 ALPN (`h2` / `http/1.1`) and `h2c` prior knowledge, pipelined batch-flush, streaming `BodyChannel`, raw `101 Upgrade` / `CONNECT`, and RFC 8441 HTTP/2 Extended CONNECT.
-- **Shard-local pooled HTTP client:** Lock-free HTTP/1.1 LIFO pooling, HTTP/2 single-flight multiplexing, TLS 1.3 session resumption, opt-in RFC 6265 `CookieJar`, streaming `MultipartForm`, and RFC-compliant redirects.
-- **SIMD Sans-I/O codecs & wire helpers (`perno_http.spi`):** Portable SIMD scanners, incremental HTTP/1.1, HPACK, HTTP/2, and Multipart codecs plus RFC 9110/6265 date, range, ETag, cookie, and query helpers.
-- **Hardened & deterministic by design:** RFC 9112/9113 smuggling and CVE-2023-44487 / CVE-2024-27316 flood defenses, compile-time linear connection guards (`Closing*`), and full `SimProactor` DST support.
-- **Zero-leakage modular siblings:** Core `perno-http` never pulls `zstd` or `libbrotli*`; opt into [`perno-compress`](perno_compress/README.md) or [`perno-ws`](perno_ws/README.md) only when needed.
+- **Built for speed:** Reuses connection buffers and inline headers to avoid heap allocations on busy HTTP/1.1 and HTTP/2 paths.
+- **Full-featured server:** Serves HTTP/1.1 and HTTP/2 (over TLS ALPN or cleartext `h2c`) across all CPU cores, with streaming bodies, `Upgrade` / `CONNECT` tunnels, and HTTP/2 Extended CONNECT.
+- **Smart pooled client:** Reuses HTTP/1.1 connections and multiplexes HTTP/2 requests automatically, with TLS session resumption, redirects, cookies, and streaming multipart uploads.
+- **Hardened by default:** Guards against common HTTP/1.1 smuggling and HTTP/2 DoS attacks, prevents leaked connections at compile time, and supports deterministic simulation testing.
+- **Pay only for what you use:** Core `perno-http` has no compression or WebSocket native libraries — add them as optional packages whenever you need them.
 
 ## Installation
 
-Add `perno-http` to your `pixi.toml` (requires exact `mojo ==1.3.0` for `.mojoc` IR compatibility; supported on macOS ARM64, Linux `x86_64`, and Linux ARM64):
+Add `perno-http` to your `pixi.toml`:
 
 ```toml
 [workspace]
@@ -35,7 +32,7 @@ preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0" }
+perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3" }
 ```
 
 ```bash
@@ -44,22 +41,20 @@ pixi run mojo run --Werror main.mojo
 pixi run mojo build --Werror -O3 main.mojo -o my-http-app
 ```
 
-OpenSSL 3.x and CA certificates resolve automatically via Pixi. See [docs/compatibility.md](docs/compatibility.md) for platform details, exact upstream pins, and local `rattler-build` packaging.
+OpenSSL 3.x and CA certificates resolve automatically on macOS Apple Silicon and Linux (`x86_64` and `arm64`). Because precompiled Mojo archives require an exact compiler match, keep `mojo = "==1.3.0"` — see [Compatibility & Packaging](docs/compatibility.md) for details.
 
-### Optional Sibling Packages
+### Optional Add-Ons
 
-Core `perno-http` stays free of native compression and WebSocket dependencies. Opt in from the same repository with `subdirectory`:
-
-| Package | Subdirectory | Provides | Guide |
-| :--- | :--- | :--- | :--- |
-| **`perno-compress`** | `perno_compress` | Pure-Mojo DEFLATE/Gzip/Zlib + lazy `libzstd`/`libbrotli` + `DecompressionClientLayer` | [perno_compress/README.md](perno_compress/README.md) |
-| **`perno-ws`** | `perno_ws` | RFC 6455 WebSockets over H1 & RFC 8441 H2, RFC 7692 `permessage-deflate`, `WsHeartbeat`, `WsClient` | [perno_ws/README.md](perno_ws/README.md) |
+| Package | What It Adds | Guide |
+| :--- | :--- | :--- |
+| **`perno-compress`** | Gzip, Deflate, Zlib, Zstd, and Brotli compression plus automatic client decompression | [perno_compress/README.md](perno_compress/README.md) |
+| **`perno-ws`** | WebSocket server & client support over HTTP/1.1 and HTTP/2 with compression and heartbeats | [perno_ws/README.md](perno_ws/README.md) |
 
 ## Quickstart
 
 ### Multi-Shard HTTP Server
 
-Serves HTTP/1.1 and `h2c` across all CPU shards with graceful `SIGINT`/`SIGTERM` shutdown:
+Start an HTTP/1.1 and `h2c` server across all CPU cores with graceful shutdown on `SIGINT`/`SIGTERM`:
 
 ```mojo
 from perno import Runtime, RuntimeConfig, SockAddr
@@ -94,7 +89,7 @@ def main() raises:
 
 ### Pooled HTTPS / HTTP/2 Client
 
-Negotiates TLS 1.3 + ALPN (`h2` / `http/1.1`) automatically with linear connection-pool teardown:
+Fetch a URL with automatic TLS 1.3 + HTTP/2 negotiation, redirects, and safe connection-pool cleanup:
 
 ```mojo
 from perno import FiberIo, run
@@ -117,19 +112,17 @@ def main() raises:
     _ = run(_fetch)
 ```
 
-## Performance Highlights
+## Performance at a Glance
 
-Measured on Apple M1 (4 P-cores, Mojo `1.3.0` `-O3`, OpenSSL 3.x, `0` errors across all workloads; full 9-workload tables, streaming/TLS trade-offs, and reproduction commands in [docs/benchmarks.md](docs/benchmarks.md) and [bench/BENCHMARK_REPORT.md](bench/BENCHMARK_REPORT.md)):
+Measured on Apple Silicon M1 (4 P-cores, Mojo `1.3.0`, `-O3`, zero errors):
 
-| Workload | `perno-http` (`-O3`) | Rust (`hyper` / `actix`) | Go (`fasthttp` / `net/http`) | C (`nghttp2`) |
-| :--- | :---: | :---: | :---: | :---: |
-| **H1.1 Plaintext (1-Core P=1)** | **`268,599 RPS`** | `222,701` / `200,350` | `217,098` / `118,067` | — |
-| **H1.1 Plaintext (4-Core P=16)** | **`2,290,357 RPS`** | `637,870` / `2,113,560` | `1,783,967` / `274,531` | — |
-| **H2 Multiplexed (TLS 1.3 ALPN `h2`, 4-Core)** | **`727,920 RPS`** | `457,782` (`hyper`) | `139,173` (`net/http`) | `286,122` |
-| **H2 Multiplexed (`h2c` Prior Knowledge, 4-Core)** | **`757,116 RPS`** | `532,299` (`hyper`) | `147,625` (`net/http`) | `304,850` |
-| **Pooled Client H2 TLS 1.3 (`16` conns)** | **`246,749 RPS`** (`106.5 µs` p99) | `165,635` (`173.9 µs` p99) | `120,054` (`433.8 µs` p99) | — |
+- **HTTP/1.1 plaintext (4 cores, pipelined):** `2.29M RPS` (vs. `2.11M` Actix, `1.78M` fasthttp, `638k` Hyper).
+- **HTTP/2 over TLS 1.3 (4 cores):** `728k RPS` (vs. `458k` Hyper, `286k` nghttp2, `139k` Go `net/http`).
+- **Pooled client over HTTP/2 TLS 1.3:** `247k RPS` with `106.5 µs` p99 (vs. `166k` Rust, `120k` Go).
 
-## Perno Ecosystem
+See [Benchmarks](docs/benchmarks.md) and the [full benchmark report](bench/BENCHMARK_REPORT.md) for all 9 workloads, methodology, and reproduction commands.
+
+## The Perno Ecosystem
 
 ```mermaid
 flowchart BT
@@ -151,45 +144,34 @@ flowchart BT
     mojn["perno-web-mojn (opt-in)"] -.-> web
 ```
 
-| Package | Layer | Use When You Need | Optional Siblings |
-| :--- | :--- | :--- | :--- |
-| [**`perno`**](https://github.com/IbarraSamuel/perno) | Async Runtime | Thread-per-core `io_uring`/`kqueue`/`epoll`, stackful fibers, DST (`SimProactor`), sync primitives | [`perno-compute`](https://github.com/IbarraSamuel/perno/tree/main/perno_compute), [`perno-gpu`](https://github.com/IbarraSamuel/perno/tree/main/perno_gpu) |
-| [**`perno-tls`**](https://github.com/IbarraSamuel/perno-tls) | Transport Security | Zero-alloc OpenSSL 3.x TLS 1.2/1.3, mTLS, ALPN, SNI hot reload, `MaybeTlsStream` | — |
-| [**`perno-http`**](https://github.com/IbarraSamuel/perno-http) *(this repo)* | Protocol Engine | Raw HTTP/1.1 & HTTP/2 multi-shard server, pooled client, Sans-I/O SIMD codecs | [`perno-compress`](perno_compress/README.md), [`perno-ws`](perno_ws/README.md) |
-| [**`perno-web`**](https://github.com/IbarraSamuel/perno-web) | Web Framework | Radix routing, typed extractors, middleware, JSON, WS/SSE, OpenAPI 3.1, auth, metrics | [`perno-web-mojn`](https://github.com/IbarraSamuel/perno-web/tree/main/perno_web_mojn) |
+| Package | Role | Best For |
+| :--- | :--- | :--- |
+| [**`perno`**](https://github.com/IbarraSamuel/perno) | Async runtime | Custom network servers, RPC engines, deterministic testing, and parallel compute |
+| [**`perno-tls`**](https://github.com/IbarraSamuel/perno-tls) | Transport security | Adding TLS 1.2/1.3, mTLS, ALPN, and hot certificate reloads to TCP streams |
+| [**`perno-http`**](https://github.com/IbarraSamuel/perno-http) *(this repo)* | Protocol engine | High-speed HTTP/1.1 and HTTP/2 servers, pooled clients, and raw protocol codecs |
+| [**`perno-web`**](https://github.com/IbarraSamuel/perno-web) | Web framework | REST APIs, routing, typed extractors, middleware, WebSockets, SSE, and auth |
 
-## API Stability
+## Documentation & Resources
 
-- **Tier 1 (`perno_http`):** Curated application prelude (`55` symbols, CI-gated `<= 55`) — `HttpServer`, `HttpClient`, `ClientBuilder`, `Request`/`Response`/`Body`/`HeaderMap`, `UpgradedIo`, and linear `Closing*` guards.
-- **Tier 2 (`perno_http.spi`):** Sans-I/O SIMD codecs (`H1Parser`, `H2Codec`, HPACK, Multipart), RFC 8441 Extended CONNECT (`H2StreamIo`), RFC 6265 `CookieJar`, and RFC 9110/6265 wire helpers.
-- **Tier 3 (`perno_http.experimental`):** Opt-in shard-local runtime diagnostics (`HttpRuntimeStats`).
+Perno-HTTP keeps its everyday server and client API in `perno_http`, low-level protocol parsers and wire helpers in `perno_http.spi`, and runtime diagnostics in `perno_http.experimental`. See [Compatibility & Packaging](docs/compatibility.md) for the full stability contract.
 
-See [docs/compatibility.md](docs/compatibility.md) for the complete symbol inventory and stability contract.
-
-## Documentation & Examples
-
-| Guide | Topic |
-| :--- | :--- |
-| [Getting Started](docs/getting-started.md) | Installation, core primitives, `Uri` spans, and first server & client |
-| [Server, Sharding & Upgrades](docs/server.md) | Multi-shard `serve_all_shards`, H1/H2 drivers, `UpgradedIo`, RFC 8441 Extended CONNECT |
-| [Pooled Client, Cookies & Multipart](docs/client.md) | `ClientBuilder`, H1/H2 pooling, redirects, `CookieJar`, and `MultipartForm` |
-| [Architecture & Zero-Alloc Memory](docs/architecture.md) | Slab recycling, inline `HeaderMap`, `BodyChannel`, SIMD codecs, and sibling boundary |
-| [Security & Smuggling Defenses](docs/security-and-smuggling.md) | RFC 9112/9113 hardening, CVE-2023-44487 / CVE-2024-27316, and linear safety guards |
-| [Testing, DST & Sanitizers](docs/testing-dst-and-sanitizers.md) | `SimProactor` DST, `alloc_spy == 0`, ASan/TSan, `curl`/`h2spec`, and Docker seccomp |
-| [Benchmarks](docs/benchmarks.md) | Methodology, reproduction commands, and [full report](bench/BENCHMARK_REPORT.md) |
-| [Compatibility & Packaging](docs/compatibility.md) | Platform matrix, exact `==1.3.0` pin policy, full API surface, and `rattler-build` |
-| [Changelog](CHANGELOG.md) & [Contributing](CONTRIBUTING.md) | Release history and contributor verification matrix |
-
-Every example is standalone and copy-pasteable into any Pixi project (or run directly from a repo checkout via `pixi run mojo run --Werror -I . examples/h1_server.mojo`):
-
-| Example | Demonstrates |
-| :--- | :--- |
-| [`examples/h1_server.mojo`](examples/h1_server.mojo) | HTTP/1.1 keep-alive server, shard-aware `MakeService`, `on_shard_shutdown`, and `ClientConnection` |
-| [`examples/h2_tls_server.mojo`](examples/h2_tls_server.mojo) | HTTP/2 + TLS 1.3 ALPN (`h2`) server & client with `ArcConnectionInfo` |
-| [`examples/pooled_client.mojo`](examples/pooled_client.mojo) | Pooled `HttpClient` over TLS ALPN and plaintext `no_tls()` with redirects |
-| [`examples/upgrade_tunnel.mojo`](examples/upgrade_tunnel.mojo) | HTTP/1.1 `101 Switching Protocols` preserving `req.extensions` and split `UpgradedIo` |
-| [`examples/streaming.mojo`](examples/streaming.mojo) | Streaming `BodyChannel` with trailers, `peer_stop_token()`, and `LinearBody` |
-| [`examples/v02_cookies_multipart_h2_connect.mojo`](examples/v02_cookies_multipart_h2_connect.mojo) | `SimProactor` showcase: `CookieJar`, streaming `MultipartForm`, and RFC 8441 Extended CONNECT |
+- **Guides**
+  - [Getting Started](docs/getting-started.md) — Core request/response types, URI handling, and your first server and client.
+  - [Examples](examples/README.md) — 6 runnable examples covering HTTP/1.1, HTTP/2 TLS, pooled clients, upgrades, streaming, cookies, and multipart.
+- **Deep Dives**
+  - [Server, Sharding & Upgrades](docs/server.md) — Multi-shard serving, HTTP/1.1 and HTTP/2 drivers, raw upgrades, and Extended CONNECT.
+  - [Pooled Client, Cookies & Multipart](docs/client.md) — Connection pooling, redirects, cookies, and streaming uploads.
+  - [Architecture & Memory](docs/architecture.md) — Buffer recycling, inline headers, streaming bodies, and protocol parsers.
+  - [Security & Smuggling Defenses](docs/security-and-smuggling.md) — Request-smuggling hardening, HTTP/2 flood limits, and compile-time safety guards.
+  - [Testing, DST & Sanitizers](docs/testing-dst-and-sanitizers.md) — Deterministic simulation, allocation checks, sanitizers, and interop tests.
+  - [Benchmarks](docs/benchmarks.md) — Methodology, reproduction commands, and [full report](bench/BENCHMARK_REPORT.md).
+  - [Compatibility & Packaging](docs/compatibility.md) — Supported platforms, version pinning, full API list, and Conda packaging.
+- **Optional Add-On Packages**
+  - [`perno-compress`](perno_compress/README.md) — HTTP and WebSocket compression (`zstd`, `brotli`, `gzip`, `deflate`, `zlib`).
+  - [`perno-ws`](perno_ws/README.md) — WebSockets over HTTP/1.1 and HTTP/2 with compression and heartbeats.
+- **For AI Coding Agents & Contributors**
+  - [`AGENTS.md`](AGENTS.md) — Concise guide for AI coding agents consuming or contributing to `perno-http` (also referenced by [`CLAUDE.md`](CLAUDE.md)).
+  - [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Security Policy](SECURITY.md)
 
 ## Development
 
@@ -198,7 +180,7 @@ pixi install --frozen
 pixi run --frozen test-all
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full test, sanitizer, `alloc_spy`, sibling, and formatting command matrix.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full test, sanitizer, sibling-package, and formatting workflow.
 
 ## License
 
